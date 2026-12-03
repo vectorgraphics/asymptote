@@ -523,7 +523,7 @@ install-man: man
 install-info:
 	cd doc && $(MAKE) install-info
 
-install-prebuilt: install-asy
+install-prebuilt: install-asy install-licenses
 	cd doc && $(MAKE) install-prebuilt
 
 uninstall: uninstall-all

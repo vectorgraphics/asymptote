@@ -104,6 +104,12 @@ Include the `licenses/` folder alongside the binary, plus
 command reads from this folder and is suitable for auditing and convenience
 but is not a substitute for distributing the actual `licenses/` folder.
 
+### TeX Live
+TeX Live imports Asymptote's runtime files (everything except the binaries)
+with `make install-prebuilt`. That target runs `install-licenses`, so it
+installs the license files into `$(licensedir)` and `LICENSES-THIRD-PARTY.md`
+into `$(docdir)`; this is how the license files reach TeX Live.
+
 ### OS Package Managers (apt, yum, brew, macports)
 - SPDX license metadata: `LGPL-3.0-or-later AND Unlicense AND MIT AND Boost-1.0 AND BSD-3-Clause AND GPL-2.0-only`
 - Place license files using the distro-standard location (see
