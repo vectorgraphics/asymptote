@@ -172,6 +172,10 @@ endif
 
 export prefix docdir exampledir mandir infodir INSTALL MAKE DESTDIR TEXI2DVI PYTHON
 
+# Appended to a post-link step: if the step fails, the binary it was meant to
+# accompany is removed with it, so a rerun of make knows asy is not done.
+UNDO_LINK = || { rm -f $(NAME); exit 1; }
+
 asy: base/version.asy $(FILES:=.o) $(XNAME) revision.o $(GCLIB) @LSPLIB@ $(SHIMLIBS)
 	$(CXX) $(OPTS) -rdynamic -o $(NAME) $(FILES:=.o) revision.o $(LIBS)
 ifeq ($(BUNDLE_VULKAN),yes)
@@ -181,6 +185,9 @@ ifeq ($(BUNDLE_VULKAN),yes)
 	# relinked on every subsequent make.  touch leaves the new signature valid.
 	@touch $(NAME)
 endif
+# A build that is never installed, such as TeX Live's, ships doc/licenses/,
+# and a build-tree asy reads its license files there.
+	@$(MAKE) --no-print-directory copy-licenses $(UNDO_LINK)
 
 portability-check-macos:
 	@if [ "$$(uname -s)" != "Darwin" ]; then \
