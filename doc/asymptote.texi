@@ -12290,6 +12290,9 @@ Type @code{asy -licenses} to see the license and third-party attribution
 information for @code{Asymptote} and its bundled components. Type
 @code{asy -licenses=full} or @code{asy --licenses=full} to print the
 full license texts (read from the installed @file{licenses/} directory).
+A binary built with @code{--enable-texlive-build} also looks for the license
+files in @file{doc/asymptote/licenses} under the @code{TEXMFMAIN} tree
+reported by @code{kpsewhich}.
 
 @node Interactive mode
 @chapter Interactive mode
