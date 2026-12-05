@@ -50,8 +50,9 @@ scriptable in-suite (a deployed texmf tree) are SKIPped.
 
 A TeXLive build (KPSEWHICH, e.g. configured --enable-texlive-build) never calls
 resolveSysdir(): kpathsea alone supplies its sysdir.  When --asy is one, the
-core matrix, the route axis and ovr/dir, which all expect <exedir>/base, are
-SKIPped; the other overrides apply to it, and the ctan axis tests it.
+core matrix and the route axis, which expect <exedir>/base, are SKIPped; ovr/dir
+expects kpathsea's answer instead, the other overrides apply unchanged, and the
+ctan axis tests it.
 
 Three asy paths are named apart throughout: ``asy_under_test`` is the binary
 given on the command line, ``staged_asy`` a copy placed into a staged layout,
@@ -709,17 +710,18 @@ def windows_docdir() -> str:
 
 
 def kpathsea_sysdir() -> Optional[str]:
-    """The sysdir initDir() derives from kpathsea, or None if kpsewhich is
-    unavailable here.
+    """The sysdir initDir() derives from kpathsea, or None if the kpsewhich on
+    PATH could not be run.
 
     Mirrors settings.cc: lookup() asks ``kpsewhich --var-value=TEXMFMAIN``, and
     initDir() appends asymptote/ only to an answer longer than one character,
-    leaving the sysdir empty otherwise.  lookup() would prefer a kpsewhich
-    beside the binary, but the staged copies have none, so PATH decides.
+    leaving the sysdir empty otherwise -- as it is when there is no kpsewhich
+    at all, which is no answer.  lookup() would prefer a kpsewhich beside the
+    binary, but the binaries probed have none, so PATH decides.
     """
     kpsewhich = shutil.which("kpsewhich")
     if kpsewhich is None:
-        return None
+        return ""
     try:
         run = subprocess.run(
             [kpsewhich, "--var-value=TEXMFMAIN"],
@@ -735,6 +737,35 @@ def kpathsea_sysdir() -> Optional[str]:
     words = run.stdout.split()
     texmf = words[0] if words else ""
     return texmf + os.sep + "asymptote" if len(texmf) > 1 else ""
+
+
+def expect_kpathsea(scenario: str, asy_to_run: str, note: str, **kw: Any) -> None:
+    """Assert that a TeXLive build resolves the sysdir kpathsea_sysdir() predicts.
+
+    Only the path is asserted, not whether asy starts: that would load whatever
+    base/ a TeXLive-installed Asymptote left in the texmf tree, making the row
+    depend on that version's compatibility with this one.  Without a
+    ``rescue_base``, though, the path is recovered only from a run that started.
+
+    ``**kw`` is forwarded verbatim to ``probe``, whose signature is the
+    authority on the accepted keys.
+    """
+    expected = kpathsea_sysdir()
+    if expected is None:
+        record(scenario, Status.SKIP, "kpsewhich would not run to predict the sysdir")
+        return
+    _, val, resolved = probe(asy_to_run, **kw)
+    if resolved is None:
+        record(scenario, Status.FAIL, f"sysdir not recoverable: {brief(val)}")
+    elif norm(resolved) != norm(expected):
+        record(
+            scenario,
+            Status.FAIL,
+            f"expected kpathsea sysdir {expected!r}, got {resolved!r}",
+        )
+    else:
+        shown = resolved if resolved else "<empty>"
+        record(scenario, Status.PASS, f"{shown} ({note})")
 
 
 def fallback_sysdir(compiled_in: Optional[str]) -> Optional[str]:
@@ -839,8 +870,8 @@ def check_layout(ctx: Ctx, scenario: str, states: States) -> None:
         record(scenario, Status.PASS, f"fell through to {resolved!r} (unverified)")
 
 
-# Why the scenarios that stage --asy beside a base/, or expect the build tree's
-# base/ when it runs in place, are skipped for a TeXLive build.
+# Why the scenarios that stage --asy beside a base/ are skipped for a TeXLive
+# build.
 KPSEWHICH_SKIP = (
     "a TeXLive (kpsewhich) build takes its sysdir from kpathsea, not <exedir>/base"
 )
@@ -956,7 +987,7 @@ def run_override_axis(ctx: Ctx, kpsewhich: bool) -> None:
     Each override points somewhere resolution would not have chosen, so that
     "applied" and "ignored" are distinguishable.  Layout is held fixed: these
     act on the result of resolution, not on its inputs.  ``kpsewhich`` says
-    that --asy is a TeXLive build, for which ovr/dir does not apply.
+    that --asy is a TeXLive build, whose sysdir ovr/dir expects from kpathsea.
     """
     alt = os.path.join(ctx.work, "altbase")
     materialize(alt, State.VALID, ctx.base_dir)
@@ -979,10 +1010,17 @@ def run_override_axis(ctx: Ctx, kpsewhich: bool) -> None:
 
     # -dir only prepends to the import search path.  This row is what licenses
     # the rescue -dir probe() uses elsewhere, so it takes no rescue itself.
-    # It expects the sysdir asy resolves in place, the build tree's base/,
-    # which a TeXLive build never resolves.
+    # It expects the sysdir asy resolves in place: the build tree's base/, or
+    # for a TeXLive build kpathsea's answer.  Without a rescue, recovering that
+    # answer at all shows -dir let asy start.
     if kpsewhich:
-        record("ovr/dir", Status.SKIP, KPSEWHICH_SKIP)
+        expect_kpathsea(
+            "ovr/dir",
+            ctx.asy_under_test,
+            "kpathsea, not altered by -dir",
+            cwd=ctx.work,
+            extra_args=("-dir", alt),
+        )
     else:
         ctx.expect(
             "ovr/dir",
@@ -1090,31 +1128,13 @@ def run_ctan_axis(ctx: Ctx, asy_ctan: str) -> None:
     answer; at MISS the answer must not be a build or staging path.
     """
     staged_hit, _ = ctx.stage("ctan-hit", HIT, asy_under_test=asy_ctan)
-    expected = kpathsea_sysdir()
-    if expected is None:
-        record("ctan/hit", Status.SKIP, "no kpsewhich to predict the sysdir")
-    else:
-        # Only the path is asserted, not whether asy starts: that would load
-        # whatever base/ a TeXLive-installed Asymptote left in the texmf tree,
-        # making the row depend on that version's compatibility with this one.
-        _, val, resolved = probe(staged_hit, cwd=ctx.work, rescue_base=ctx.base_dir)
-        if resolved is None:
-            record(
-                "ctan/hit",
-                Status.FAIL,
-                f"sysdir not recoverable even with -dir: {brief(val)}",
-            )
-        elif norm(resolved) != norm(expected):
-            record(
-                "ctan/hit",
-                Status.FAIL,
-                f"expected kpathsea sysdir {expected!r}, got {resolved!r}",
-            )
-        else:
-            shown = resolved if resolved else "<empty>"
-            record(
-                "ctan/hit", Status.PASS, f"{shown} (kpathsea, not the adjacent base/)"
-            )
+    expect_kpathsea(
+        "ctan/hit",
+        staged_hit,
+        "kpathsea, not the adjacent base/",
+        cwd=ctx.work,
+        rescue_base=ctx.base_dir,
+    )
 
     # Deployed TeXLive shape: bin/<platform>/asy, no adjacent base/.  Where the
     # texmf tree has no asymptote/ the binary cannot start, but the rescue -dir
