@@ -1,6 +1,7 @@
 #include "renderBase.h"
 #include "glfw.h"
 #include "settings.h"
+#include "fpu.h"
 #include "drawelement.h"
 #include "interact.h"
 #include "picture.h"
@@ -17,7 +18,10 @@ double pixelsPerBp()
   if(ppb == 0) {
     double ppi = 96.0;
 #ifdef HAVE_LIBGLFW
-    glfwInit();
+    {
+      fpu_mask mask;
+      glfwInit();
+    }
     GLFWmonitor* monitor = glfwGetPrimaryMonitor();
     if(monitor) {
       int wmm, hmm;
@@ -751,8 +755,10 @@ void AsyRender::swapBuffers()
 void AsyRender::showWindow()
 {
   GLFWwindow* win = glfwWindow;
-  if(View && !hideWindow && !glfwGetWindowAttrib(win, GLFW_VISIBLE))
+  if(View && !hideWindow && !glfwGetWindowAttrib(win, GLFW_VISIBLE)) {
+    fpu_mask mask;
     ::glfwShowWindow(win);
+  }
 }
 #else
 // Stub for when GLFW is unavailable (satisfies vtable)
@@ -982,7 +988,10 @@ void AsyRender::initDisplay(int contentWidth, int contentHeight)
   oWidth = contentWidth;
   oHeight = contentHeight;
 
-  glfwInit();
+  {
+    fpu_mask mask;
+    glfwInit();
+  }
   GLFWmonitor* monitor = glfwGetPrimaryMonitor();
   if (monitor) {
     int mx, my;
@@ -1058,7 +1067,10 @@ void AsyRender::setsize(int w, int h, bool reposition)
   capsize(w, h);
   if (View && glfwWindow != nullptr) {
     GLFWwindow* win = glfwWindow;
-    ::glfwSetWindowSize(win, w, h);
+    {
+      fpu_mask mask;
+      ::glfwSetWindowSize(win, w, h);
+    }
     if (reposition) {
       int x, y;
       windowposition(x, y, w, h);
