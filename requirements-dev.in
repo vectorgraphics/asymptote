@@ -1,3 +1,6 @@
+# Compile the lockfile with Python 3.10, the python3 of CI's ubuntu-22.04 runner:
+#    pip-compile --output-file=requirements-dev.txt requirements-dev.in
+# Under a newer Python, pip-compile pins releases that 3.10 cannot install.
 black~=26.10.1
 isort~=5.13.2
 # Pinned to 1.8.x deliberately: the last mypy that can target Python 3.7, which
