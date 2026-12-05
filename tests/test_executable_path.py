@@ -22,6 +22,10 @@ Run this before any wider sysdir test, which a broken exedir would invalidate
 throughout.  It is straight-line code so that what it asserts reads off in one
 pass; ``-v`` adds the three paths the assertion is made of.  A failing run
 leaves the staged tree behind for inspection.
+
+A TeX Live build (KPSEWHICH, e.g. configured --enable-texlive-build) never looks
+for <exedir>/base: kpathsea alone supplies its sysdir.  Given one, this test
+prints SKIP and exits 0.
 """
 
 import argparse
@@ -31,6 +35,8 @@ import subprocess
 import sys
 import tempfile
 from typing import List, Set
+
+from asy_test_common import is_kpsewhich_build
 
 
 def _ignore_unsafe(dirpath: str, names: List[str]) -> Set[str]:
@@ -65,9 +71,34 @@ args = ap.parse_args()
 asy = os.path.abspath(args.asy)
 base_dir = os.path.abspath(args.base_dir)
 
+work = tempfile.mkdtemp(prefix="asy-exedir-")
+
+# The answer has to come from executablePath(), so the probe does not inherit
+# the variables that would answer for it.  ASYMPTOTE_SYSDIR is an envSetting
+# (settings.cc) and replaces the resolved value outright; ASYMPTOTE_DIR is
+# the same hazard one step removed.  Both are dropped from a copy of os.environ,
+# never from os.environ itself.  ASYMPTOTE_HOME is redirected rather than
+# dropped: it cannot reach sysdir, but it names the directory config.asy comes
+# from, and unset it would fall back to the likelier $HOME/.asy.
+child_env = {
+    k: v
+    for k, v in os.environ.items()
+    if k not in ("ASYMPTOTE_SYSDIR", "ASYMPTOTE_DIR")
+}
+child_env["ASYMPTOTE_HOME"] = work
+
+# Asked with child_env, so that no config.asy of the caller's runs first.  None
+# (-version unreadable) carries on, so that such a binary still fails.
+if is_kpsewhich_build(asy, env=child_env):
+    os.rmdir(work)  # still empty: nothing is staged yet
+    print(
+        f"SKIP: {asy} is a TeX Live (kpsewhich) build, which takes its sysdir "
+        "from kpathsea, not <exedir>/base"
+    )
+    sys.exit(0)
+
 # <work>/bin/asy with <work>/bin/base beside it: the build-tree shape, in a
 # directory whose name did not exist when asy was compiled.
-work = tempfile.mkdtemp(prefix="asy-exedir-")
 bindir = os.path.join(work, "bin")
 expected = os.path.join(bindir, "base")
 shutil.copytree(base_dir, expected, ignore=_ignore_unsafe)  # creates bindir on the way
@@ -103,20 +134,6 @@ for name in os.listdir(srcdir):
 libdir = os.path.join(srcdir, "lib")
 if os.path.isdir(libdir):
     shutil.copytree(libdir, os.path.join(bindir, "lib"))
-
-# The answer has to come from executablePath(), so the probe does not inherit
-# the variables that would answer for it.  ASYMPTOTE_SYSDIR is an envSetting
-# (settings.cc:1933) and replaces the resolved value outright; ASYMPTOTE_DIR is
-# the same hazard one step removed.  Both are dropped from a copy of os.environ,
-# never from os.environ itself.  ASYMPTOTE_HOME is redirected rather than
-# dropped: it cannot reach sysdir, but it names the directory config.asy comes
-# from, and unset it would fall back to the likelier $HOME/.asy.
-child_env = {
-    k: v
-    for k, v in os.environ.items()
-    if k not in ("ASYMPTOTE_SYSDIR", "ASYMPTOTE_DIR")
-}
-child_env["ASYMPTOTE_HOME"] = work
 
 # The cwd is <work>, one level above the staged binary, so a resolver that used
 # the working directory instead of the executable's would answer differently.

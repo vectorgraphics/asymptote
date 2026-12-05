@@ -48,6 +48,11 @@ Scenario IDs are ``core/<states>`` -- B = holds plain.asy, D = decoy, A =
 absent, in K1 K2 K3 order -- and ``<axis>/<case>`` elsewhere.  Requirements not
 scriptable in-suite (a deployed texmf tree) are SKIPped.
 
+A TeXLive build (KPSEWHICH, e.g. configured --enable-texlive-build) never calls
+resolveSysdir(): kpathsea alone supplies its sysdir.  When --asy is one, the
+core matrix, the route axis and ovr/dir, which all expect <exedir>/base, are
+SKIPped; the other overrides apply to it, and the ctan axis tests it.
+
 Three asy paths are named apart throughout: ``asy_under_test`` is the binary
 given on the command line, ``staged_asy`` a copy placed into a staged layout,
 and ``asy_to_run`` the probe layer's parameter, which takes either.
@@ -75,6 +80,8 @@ from typing import (
     Sequence,
     Tuple,
 )
+
+from asy_test_common import is_kpsewhich_build
 
 # Annotations are written in the 3.7-compatible spelling (see py-version in
 # .pylintrc): typing aliases rather than builtin generics (3.9) or PEP 604
@@ -832,6 +839,13 @@ def check_layout(ctx: Ctx, scenario: str, states: States) -> None:
         record(scenario, Status.PASS, f"fell through to {resolved!r} (unverified)")
 
 
+# Why the scenarios that stage --asy beside a base/, or expect the build tree's
+# base/ when it runs in place, are skipped for a TeXLive build.
+KPSEWHICH_SKIP = (
+    "a TeXLive (kpsewhich) build takes its sysdir from kpathsea, not <exedir>/base"
+)
+
+
 def run_core_matrix(ctx: Ctx) -> None:
     """All 3x3x2 layout states, exhaustively.
 
@@ -936,12 +950,13 @@ def run_route_axis(ctx: Ctx) -> None:
 # ---------------------------------------------------------------------------
 
 
-def run_override_axis(ctx: Ctx) -> None:
+def run_override_axis(ctx: Ctx, kpsewhich: bool) -> None:
     """-sysdir / -dir / ASYMPTOTE_SYSDIR, applied on top of the resolved value.
 
     Each override points somewhere resolution would not have chosen, so that
     "applied" and "ignored" are distinguishable.  Layout is held fixed: these
-    act on the result of resolution, not on its inputs.
+    act on the result of resolution, not on its inputs.  ``kpsewhich`` says
+    that --asy is a TeXLive build, for which ovr/dir does not apply.
     """
     alt = os.path.join(ctx.work, "altbase")
     materialize(alt, State.VALID, ctx.base_dir)
@@ -964,14 +979,19 @@ def run_override_axis(ctx: Ctx) -> None:
 
     # -dir only prepends to the import search path.  This row is what licenses
     # the rescue -dir probe() uses elsewhere, so it takes no rescue itself.
-    ctx.expect(
-        "ovr/dir",
-        ctx.asy_under_test,
-        ctx.base_dir,  # sysdir, not dir
-        runs=True,
-        extra_args=("-dir", alt),
-        rescue_base=None,
-    )
+    # It expects the sysdir asy resolves in place, the build tree's base/,
+    # which a TeXLive build never resolves.
+    if kpsewhich:
+        record("ovr/dir", Status.SKIP, KPSEWHICH_SKIP)
+    else:
+        ctx.expect(
+            "ovr/dir",
+            ctx.asy_under_test,
+            ctx.base_dir,  # sysdir, not dir
+            runs=True,
+            extra_args=("-dir", alt),
+            rescue_base=None,
+        )
 
     # The environment variable overrides everything (envSetting, settings.cc).
     # The one row that puts ASYMPTOTE_SYSDIR back, which is what makes its
@@ -1060,32 +1080,6 @@ def run_compiled_in_axis(ctx: Ctx) -> None:
             ctx.expect(
                 f"C/{state.label}-hit", staged_hit, hit_paths[Location.K1], runs=True
             )
-
-
-def is_kpsewhich_build(asy_to_run: str) -> Optional[bool]:
-    """Whether ``asy -version`` lists kpsewhich among its ENABLED OPTIONS, i.e.
-    the binary was compiled with KPSEWHICH; None if -version could not be read.
-
-    Asked of the binary itself so the build system need not relay how it was
-    configured -- and so a stale binary cannot be mistaken for a fresh one.
-    """
-    try:
-        run = subprocess.run(
-            [asy_to_run, "-version"],
-            capture_output=True,
-            text=True,
-            env=_CHILD_ENV,
-            timeout=120,
-            check=False,
-        )
-    except OSError:
-        return None
-    # -version writes to stderr; ENABLED precedes DISABLED.
-    _, sep, tail = run.stderr.partition("ENABLED OPTIONS:")
-    if not sep:
-        return None
-    enabled = tail.split("DISABLED OPTIONS:")[0]
-    return any(line.split()[:1] == ["kpsewhich"] for line in enabled.splitlines())
 
 
 def run_ctan_axis(ctx: Ctx, asy_ctan: str) -> None:
@@ -1240,16 +1234,24 @@ def banner(ctx: Ctx) -> None:
 
 def run_all(ctx: Ctx, asy_ctan: Optional[str]) -> None:
     banner(ctx)
+    # None (-version unreadable) runs everything, so that such a binary fails.
+    under_test_kpsewhich = is_kpsewhich_build(ctx.asy_under_test, env=_CHILD_ENV)
     section("core matrix")
-    run_core_matrix(ctx)
+    if under_test_kpsewhich:
+        record("core/*", Status.SKIP, KPSEWHICH_SKIP)
+    else:
+        run_core_matrix(ctx)
 
     section("route")
-    with removing_additions(ctx.work):
-        run_route_axis(ctx)
+    if under_test_kpsewhich:
+        record("route/*", Status.SKIP, KPSEWHICH_SKIP)
+    else:
+        with removing_additions(ctx.work):
+            run_route_axis(ctx)
 
     section("overrides")
     with removing_additions(ctx.work):
-        run_override_axis(ctx)
+        run_override_axis(ctx, bool(under_test_kpsewhich))
 
     # C and REG are one section: both are about what happens when no candidate
     # fires, and exactly one of them applies on any given OS.
@@ -1261,14 +1263,17 @@ def run_all(ctx: Ctx, asy_ctan: Optional[str]) -> None:
 
     section("ctan")
     # Without --asy-ctan, --asy stands in when it is itself the TeXLive binary
-    # (an autotools build configured --enable-texlive-build).  Skips are
-    # reported rather than passed over: a silently absent axis reads like a
-    # passing one.
+    # (an autotools build configured --enable-texlive-build), whose answer was
+    # asked above.  Skips are reported rather than passed over: a silently
+    # absent axis reads like a passing one.
     candidate = asy_ctan or ctx.asy_under_test
     if not os.path.exists(candidate):
         record("ctan/*", Status.SKIP, f"asy-ctan not found: {candidate}")
         return
-    kpsewhich = is_kpsewhich_build(candidate)
+    if candidate == ctx.asy_under_test:
+        kpsewhich = under_test_kpsewhich
+    else:
+        kpsewhich = is_kpsewhich_build(candidate, env=_CHILD_ENV)
     if kpsewhich is None:
         record("ctan/*", Status.FAIL, f"could not read {candidate} -version")
     elif kpsewhich:
