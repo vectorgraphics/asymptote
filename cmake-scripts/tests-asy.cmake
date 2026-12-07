@@ -90,6 +90,22 @@ set_property(
         PROPERTY LABELS asy-check-tests
 )
 
+# ---- TeX Live license lookup ------
+# asy-ctan finds its license files under kpsewhich's TEXMFMAIN.  Needs
+# asy-check-test-deps for asy-ctan; without it the test reports a skip.
+add_test(
+        NAME bundled.asy.texlive_licenses
+        COMMAND ${PY3_INTERPRETER} ${ASY_ASYLANG_TEST_ROOT}/test_texlive_licenses.py
+            --asy $<TARGET_FILE:asy>
+            --asy-ctan $<TARGET_FILE:asy-ctan>
+            --licenses ${ASY_BUILD_LICENSES_DIR}
+        WORKING_DIRECTORY ${ASY_ASYLANG_TEST_ROOT}
+)
+set_tests_properties(
+        bundled.asy.texlive_licenses
+        PROPERTIES LABELS asy-check-tests SKIP_RETURN_CODE 77
+)
+
 add_test(
         NAME bundled.asy.render3d
         COMMAND ${PY3_INTERPRETER} ${ASY_ASYLANG_TEST_ROOT}/test_render3d.py

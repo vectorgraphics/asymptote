@@ -65,7 +65,6 @@ import itertools
 import ntpath
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -82,7 +81,12 @@ from typing import (
     Tuple,
 )
 
-from asy_test_common import is_kpsewhich_build
+from asy_test_common import (
+    copy_bundled_libs,
+    copytree_writable,
+    is_kpsewhich_build,
+    stage_binary,
+)
 
 # Annotations are written in the 3.7-compatible spelling (see py-version in
 # .pylintrc): typing aliases rather than builtin generics (3.9) or PEP 604
@@ -450,18 +454,6 @@ def _skip_unsafe(dirpath: str, names: List[str]) -> set:
     return {n for n in names if not os.path.exists(os.path.join(dirpath, n))}
 
 
-def _copytree_writable(src: str, dst: str, **kwargs: Any) -> None:
-    """shutil.copytree, then give the owner write permission on every copied
-    directory.  copytree copies directory modes, so a read-only source (an
-    installed or Nix-store base/) would yield a copy whose contents rmtree
-    cannot delete -- and ignore_errors would hide that."""
-    shutil.copytree(src, dst, **kwargs)
-    for dirpath, _, _ in os.walk(dst):
-        mode = os.stat(dirpath).st_mode
-        if not mode & stat.S_IWUSR:
-            os.chmod(dirpath, stat.S_IMODE(mode) | stat.S_IWUSR)
-
-
 def copy_base_into(base_dir: str, dst: str, with_plain: bool = True) -> None:
     """Copy the base files into ``dst``, creating it if need be.
 
@@ -479,7 +471,7 @@ def copy_base_into(base_dir: str, dst: str, with_plain: bool = True) -> None:
         src = os.path.join(base_dir, name)
         tgt = os.path.join(dst, name)
         if os.path.isdir(src):
-            _copytree_writable(src, tgt, ignore=_skip_unsafe)
+            copytree_writable(src, tgt, ignore=_skip_unsafe)
         elif os.path.isfile(src):
             shutil.copy2(src, tgt)
 
@@ -490,77 +482,6 @@ def materialize(path: str, state: State, base_dir: str) -> None:
         return
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     copy_base_into(base_dir, path, with_plain=state is State.VALID)
-
-
-# Shared libraries a deployment bundles *beside* the executable, by platform.
-# Carrying its own runtime this way is part of what "relocatable" means, so they
-# are staged with the binary: otherwise the copy is not the deployment shape the
-# matrix claims to test, and on Windows it does not start at all (0xC0000135,
-# before main()).  macOS lists both suffixes since dyld loads either; everything
-# else takes the ELF .so default, FreeBSD included (its sys.platform carries the
-# major version, so it could not be a key here anyway).
-_LIB_SUFFIXES = {"win32": (".dll",), "darwin": (".dylib", ".so")}
-_lib_suffixes: Tuple[str, ...] = _LIB_SUFFIXES.get(sys.platform, (".so",))
-
-
-def is_bundled_lib(name: str) -> bool:
-    """Is ``name`` a shared library that travels with the executable?
-
-    Matched on suffix, not an exact list, so a changed dependency needs no edit
-    here; the ``.so.`` test catches the versioned ``libfoo.so.1.2`` spelling.
-    """
-    lower = name.lower()
-    if lower.endswith(_lib_suffixes):
-        return True
-    if ".so" in _lib_suffixes and ".so." in lower:
-        return True
-    return False
-
-
-def _symlink_or_copy(src: str, dst: str) -> None:
-    """Create dst pointing at src; fall back to a copy where symlinks are
-    unavailable (Windows without Developer Mode or admin)."""
-    try:
-        os.symlink(src, dst)
-    except (OSError, NotImplementedError, AttributeError):
-        shutil.copy2(src, dst)
-
-
-def copy_bundled_libs(asy_under_test: str, dst_dir: str) -> None:
-    """Symlink the shared libraries bundled beside ``asy_under_test`` into dst_dir.
-
-    None of them is plain.asy, so staging them cannot change which candidate
-    resolveSysdir() selects -- only whether the process gets far enough to
-    report.  Symlinks keep the dynamic linker satisfied without consuming
-    space on (possibly small) tmpfs mounts; a copy is the fallback for
-    platforms without symlink permission.
-    """
-    os.makedirs(dst_dir, exist_ok=True)
-    srcdir = os.path.dirname(asy_under_test)
-    for name in os.listdir(srcdir):
-        src = os.path.join(srcdir, name)
-        if is_bundled_lib(name) and os.path.isfile(src):
-            dst = os.path.join(dst_dir, name)
-            if not os.path.exists(dst):
-                _symlink_or_copy(src, dst)
-    # A macOS bundle collects them into lib/ beside the binary instead, with the
-    # references rewritten to @executable_path/lib/, so that directory travels
-    # whole.  The guard keeps the destination fresh, so copytree needs no
-    # dirs_exist_ok (3.8+).
-    libdir = os.path.join(srcdir, "lib")
-    staged_libdir = os.path.join(dst_dir, "lib")
-    if os.path.isdir(libdir) and not os.path.exists(staged_libdir):
-        _copytree_writable(libdir, staged_libdir)
-
-
-def stage_binary(dst_dir: str, asy_under_test: str) -> str:
-    """Copy the asy binary, and its bundled libraries, into dst_dir; return the
-    path to the copy."""
-    os.makedirs(dst_dir, exist_ok=True)
-    staged_asy = os.path.join(dst_dir, os.path.basename(asy_under_test))
-    shutil.copy2(asy_under_test, staged_asy)
-    copy_bundled_libs(asy_under_test, dst_dir)
-    return staged_asy
 
 
 def stage_layout(

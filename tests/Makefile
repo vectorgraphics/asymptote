@@ -9,7 +9,7 @@ PYTHON ?= python3
 # scratch directory (gitignored) with no .asy files.
 TESTDIRS = $(filter-out __pycache__/ idir/,$(wildcard */))
 
-test: $(TESTDIRS) test_collections_errors test_surface_errors test_executable_path test_relocatable test_render3d
+test: $(TESTDIRS) test_collections_errors test_surface_errors test_executable_path test_relocatable test_texlive_licenses test_render3d
 
 $(TESTDIRS)::
 	@echo
@@ -34,6 +34,12 @@ test_executable_path:
 test_relocatable:
 	@echo
 	$(PYTHON) test_relocatable.py --asy ../asy --asy-base-dir ../base
+
+# Skips (exit 77) unless ../asy is a TeX Live (--enable-texlive-build) binary.
+# The top-level test: depends on asy, which stages ../doc/licenses.
+test_texlive_licenses:
+	@echo
+	$(PYTHON) test_texlive_licenses.py --asy ../asy --licenses ../doc/licenses || test $$? -eq 77
 
 test_render3d:
 	@echo
