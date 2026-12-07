@@ -1286,8 +1286,12 @@ void displayFeatures(bool enabled)
     feature("kpsewhich Lookup system directory with kpsewhich",kpsewhich);
 }
 
+string lookup(const string& symbol); // defined below, near initDir()
+
+namespace {
+
 // Short license summary printed by asy --licenses.
-static const char *const licensesSummary =
+const char *const licensesSummary =
   "\n"
 #if defined(_WIN32)
   "Asymptote is free software under the GNU General Public\n"
@@ -1320,31 +1324,29 @@ static const char *const licensesSummary =
   "Use --licenses=full for complete copyright notices and license texts.\n"
   "Source: https://github.com/vectorgraphics/asymptote/\n";
 
-string lookup(const string& symbol); // defined below, near initDir()
-
 #ifdef KPSEWHICH
 // The TeX Live tree that kpsewhich reports as TEXMFMAIN, with a trailing
 // separator; empty if kpsewhich gives no answer.
-static string texmfMain() {
+string texmfMain() {
   string s = lookup("TEXMFMAIN");
   return s.size() > 1 ? s + dirsep : "";
 }
 
 // Asymptote's documentation directory in that tree, where the asymptote doc
 // package unpacks.
-static string texmfDocdir(const string& texmf) {
+string texmfDocdir(const string& texmf) {
   return texmf + "doc" + dirsep + "asymptote";
 }
 #endif
 
 // True if dir holds the LICENSE sentinel of a staged license directory.
-static bool isLicenseDir(const string& dir) {
+bool isLicenseDir(const string& dir) {
   struct stat st;
   return stat((dir + dirsep + "LICENSE").c_str(), &st) == 0;
 }
 
 // The compile-time install path of the license files.
-static string compiledLicenseDir() {
+string compiledLicenseDir() {
 #ifdef ASYMPTOTE_LICENSEDIR
   return ASYMPTOTE_LICENSEDIR;
 #else
@@ -1362,7 +1364,7 @@ static string compiledLicenseDir() {
 // If none does, the result is the directory whose missing files get reported:
 // the texmf one if kpsewhich answered, since for a TeX Live binary the
 // compiled-in path is a path on the build machine; otherwise the compiled-in one.
-static string resolveLicenseDir() {
+string resolveLicenseDir() {
   string texmfDir;
   if (argv0) {
     string local = stripFile(string(argv0)) + "doc" + dirsep + "licenses";
@@ -1386,7 +1388,7 @@ static string resolveLicenseDir() {
 }
 
 // Print the contents of a file to out. Returns true on success.
-static bool printLicenseFile(const string& path, ostream& out) {
+bool printLicenseFile(const string& path, ostream& out) {
   std::ifstream f(path.c_str());
   if (!f.is_open()) return false;
   out << f.rdbuf();
@@ -1395,7 +1397,7 @@ static bool printLicenseFile(const string& path, ostream& out) {
 
 // Print the full license text, reading from license files at runtime.
 // Returns true if all files were found and printed, false otherwise.
-static bool printLicensesFull(ostream& out) {
+bool printLicensesFull(ostream& out) {
   string ldir = resolveLicenseDir();
   int missing = 0;
 
@@ -1544,6 +1546,8 @@ static bool printLicensesFull(ostream& out) {
 
   return missing == 0;
 }
+
+} // namespace
 
 struct licensesOption : public option {
   licensesOption(string name, char code, string desc)
