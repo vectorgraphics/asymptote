@@ -21,7 +21,7 @@ The canonical mapping (source path -> installed name) lives in
 The same files are also listed in the `copy-licenses` / `uninstall-docdir`
 targets of [Makefile.in](Makefile.in).
 
-At build time (plain `make`, `make asy` or a CMake build), all license files
+At build time (`make all`, `make check` or a CMake build), all license files
 are copied into `doc/licenses/` in the build tree so that a locally built `asy`
 binary can find them without being installed.
 

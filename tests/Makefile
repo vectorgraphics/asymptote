@@ -36,7 +36,7 @@ test_relocatable:
 	$(PYTHON) test_relocatable.py --asy ../asy --asy-base-dir ../base
 
 # Skips (exit 77) unless ../asy is a TeX Live (--enable-texlive-build) binary.
-# The top-level test: depends on asy, which stages ../doc/licenses.
+# The top-level test: depends on copy-licenses, which stages ../doc/licenses.
 test_texlive_licenses:
 	@echo
 	$(PYTHON) test_texlive_licenses.py --asy ../asy --licenses ../doc/licenses || test $$? -eq 77
