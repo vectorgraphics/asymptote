@@ -10,16 +10,26 @@
   "scripts": {
     "build": "../build-scripts/build-asygl",
     "prettier": "npx prettier src --check",
-    "eslint": "npx eslint \"src/**\""
+    "eslint": "npx eslint \"src/**\"",
+    "lint": "npm run eslint && npm run prettier",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:contract": "vitest run tests/contract",
+    "test:golden": "playwright test",
+    "gate": "npm run typecheck && npm run test && npm run test:golden && npm run lint"
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",
+    "@playwright/test": "^1.65.2",
     "@typescript-eslint/eslint-plugin": "^8.34.1",
     "@typescript-eslint/parser": "^8.34.1",
     "esbuild": "^0.28.1",
     "eslint": "^9.0.0",
+    "jsdom": "^31.0.1",
     "typescript": "^5.8.3",
-    "typescript-eslint": "^8.34.1"
+    "typescript-eslint": "^8.34.1",
+    "vitest": "^5.1.2"
   },
   "browser": {
     "fs": false,

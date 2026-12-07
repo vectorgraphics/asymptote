@@ -105,5 +105,10 @@
     /* Completeness */
     // "skipDefaultLibCheck": true,                      /* Skip type checking .d.ts files that are included with TypeScript. */
     "skipLibCheck": true                                 /* Skip type checking all .d.ts files. */
-  }
+  },
+  // Scope the renderer typecheck/build to src only. Test files and the
+  // vitest/playwright configs are type-checked by their own tooling (vitest,
+  // Playwright) and must not be part of the renderer program (rootDir is src).
+  "include": ["src"],
+  "exclude": ["node_modules", "dist", "tests"]
 }
