@@ -110,5 +110,5 @@
   // vitest/playwright configs are type-checked by their own tooling (vitest,
   // Playwright) and must not be part of the renderer program (rootDir is src).
   "include": ["src"],
-  "exclude": ["node_modules", "dist", "tests"]
+  "exclude": ["node_modules", "dist", "tests", "src/**/__tests__/**"]
 }
