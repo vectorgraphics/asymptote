@@ -1,7 +1,13 @@
 
 // AsyGL -- draw-order orchestration + CPU-side transparency prep
+//
+// Core only decides *what* to draw in what order; the engine (via the
+// injected Renderer) decides *how*. `drawBuffers()` is the ordered sequence
+// of renderer.drawBatch(...) calls, and the flush callbacks handed to
+// geometry (drawMaterial0/1/Material/Color/Triangle/Transparent) do one
+// drawBatch + clear each.
 
-import { viewMat } from "./camera";
+import { wireframe, remesh, viewMat } from "./camera";
 import {
   material0Data,
   material1Data,
@@ -10,7 +16,19 @@ import {
   transparentData,
   triangleData,
 } from "./geometry";
-import { drawBuffer, pixelShader, materialShader, colorShader, transparentShader } from "../gl";
+import type { Renderer, DrawMode } from "../engine/renderer";
+
+// The engine instance (supplied by the orchestrator).
+let renderer: Renderer;
+export function setRenderer(r: Renderer) {
+  renderer = r;
+}
+
+// The compiled-in per-batch material cap, as exposed by the renderer
+// (was the module `Nmaterials` read in core/geometry.ts).
+export function maxMaterials() {
+  return renderer.capabilities.maxMaterials;
+}
 
 export let zbuffer: number[] = [];
 
@@ -59,45 +77,84 @@ export function sortTransparentIndices(indices) {
   return Indices;
 }
 
+function mode(): DrawMode {
+  return wireframe == 0 ? "fill" : "wireframe";
+}
+
 // ---------------------------------------------------------------------------
-// Individual draw calls (thin wrappers around drawBuffer + clear)
+// Individual draw calls (one renderer.drawBatch + clear; these are also the
+// flush callbacks geometry uses when a batch overflows maxMaterials)
 // ---------------------------------------------------------------------------
 export function drawMaterial0() {
-  drawBuffer(material0Data, pixelShader);
+  renderer.drawBatch(material0Data, "points", mode());
   material0Data.clear();
 }
 
 export function drawMaterial1() {
-  drawBuffer(material1Data, materialShader);
+  renderer.drawBatch(material1Data, "lines", mode());
   material1Data.clear();
 }
 
 export function drawMaterial() {
-  drawBuffer(materialData, materialShader);
+  renderer.drawBatch(materialData, "material", mode());
   materialData.clear();
 }
 
 export function drawColor() {
-  drawBuffer(colorData, colorShader);
+  renderer.drawBatch(colorData, "colored", mode());
   colorData.clear();
 }
 
 export function drawTriangle() {
-  drawBuffer(triangleData, transparentShader);
+  renderer.drawBatch(triangleData, "triangles", mode());
   triangleData.rendered = false;
   triangleData.clear();
 }
 
-// gl.ts has a wrapper for drawTransparent that adds gl.depthMask calls.
-// This is the core logic; the wrapper in gl.ts handles the GL state.
-export function drawTransparentCore() {
-  const indices = transparentData.indices;
-  if (indices.length > 0) {
-    transformVertices(transparentData.vertices);
-    const Indices = sortTransparentIndices(indices);
-    drawBuffer(transparentData, transparentShader, Indices);
-    transparentData.rendered = false;
+// Transparency: the z-sort + index reorder stays in core; the engine only
+// gets the pre-sorted batch plus the depthMask toggle.
+export function drawTransparent() {
+  let indices = transparentData.indices;
+  if (wireframe > 0) {
+    renderer.drawBatch(transparentData, "transparent", "wireframe");
+    transparentData.clear();
+    return;
   }
-  transparentData.clear();
+  if (indices.length > 0) {
+    renderer.beginTransparentSort();
+    transformVertices(transparentData.vertices);
+    transparentData.indices = sortTransparentIndices(indices);
+    renderer.drawBatch(transparentData, "transparent", "fill");
+    transparentData.rendered = false;
+    renderer.endTransparentSort();
+    transparentData.clear();
+  } else {
+    transparentData.clear();
+  }
 }
 
+// ---------------------------------------------------------------------------
+// Draw-order orchestration (was the legacy drawBuffers in the entry file)
+// ---------------------------------------------------------------------------
+export function drawBuffers() {
+  // Fold the legacy `copy = remesh || data.partial || !data.rendered` upload
+  // decision into the dirty flags before any batch is drawn (including the
+  // mid-geometry flushes, which read the same flags): a remesh means the CPU
+  // data was fully reprocessed, so every batch must be re-uploaded.
+  if (remesh) {
+    material0Data.rendered = false;
+    material1Data.rendered = false;
+    materialData.rendered = false;
+    colorData.rendered = false;
+    transparentData.rendered = false;
+    triangleData.rendered = false;
+  }
+
+  drawMaterial0();
+  drawMaterial1();
+  drawMaterial();
+  drawColor();
+  drawTriangle();
+  drawTransparent();
+  requestAnimationFrame(drawBuffers);
+}

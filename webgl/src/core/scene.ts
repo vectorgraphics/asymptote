@@ -10,14 +10,15 @@ import {
   Triangles,
 } from "./geometry";
 import { animatedGeometry, animatedColor } from "./animate";
-import { Light, Material } from "../gl";
+import type { MaterialData, LightData } from "../engine/renderer";
 
 // ---------------------------------------------------------------------------
-// Scene state
+// Scene state (plain MaterialData/LightData objects; the engine uploads
+// them as uniforms, so no GL-aware classes live in core)
 // ---------------------------------------------------------------------------
 export let P: any[] = [];
-export let Lights: any[] = [];
-export let Materials: any[] = [];
+export let Lights: LightData[] = [];
+export let Materials: MaterialData[] = [];
 
 // Indexed triangle data (set by C++ code, consumed by Triangles)
 export let Positions: any[] = [];
@@ -29,11 +30,19 @@ export let Indices: any[] = [];
 // Public constructors
 // ---------------------------------------------------------------------------
 export function light(direction, color) {
-  Lights.push(new Light(direction, color));
+  Lights.push({ direction: direction, color: color });
 }
 
-export function material(diffuse, emissive, specular, shininess, metallic, fresnel0, lightOn) {
-  Materials.push(new Material(diffuse, emissive, specular, shininess, metallic, fresnel0, lightOn));
+export function material(diffuse, emissive, specular, shininess, metallic, fresnel0, lightOn = true) {
+  Materials.push({
+    diffuse: diffuse,
+    emissive: emissive,
+    specular: specular,
+    shininess: shininess,
+    metallic: metallic,
+    fresnel0: fresnel0,
+    lightOn: lightOn,
+  });
 }
 
 export function patch(controlpoints, CenterIndex, MaterialIndex, color) {

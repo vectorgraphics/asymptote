@@ -198,5 +198,11 @@ export function endTransform() {
 // Cross-module imports (circular imports are safe: usage is at runtime only)
 // ---------------------------------------------------------------------------
 import { slider } from "../dom/slider";
-import { drawScene } from "../gl";
+
+// The orchestrator's drawScene (engine frame), injected to keep core
+// engine-agnostic.
+let drawScene: () => void;
+export function setDrawScene(fn: () => void) {
+  drawScene = fn;
+}
 

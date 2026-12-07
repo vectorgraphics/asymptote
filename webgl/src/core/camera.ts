@@ -356,7 +356,8 @@ export function setsize(w, h) {
   W.canvasWidth = w;
   W.canvasHeight = h;
   setCanvas();
-  setViewport(); // TODO(plan-2): move to engine
+  // The engine viewport is set by the orchestrator (renderer.setViewport())
+  // at the top of every drawScene, which covers this point.
 
   setProjection();
   remesh = true;
@@ -528,10 +529,16 @@ export function inflatePixelBounds(minB, maxB, width, height) {
 // ---------------------------------------------------------------------------
 // Cross-module imports (circular imports are safe: usage is at runtime only)
 // ---------------------------------------------------------------------------
-import { drawScene, setViewport } from "../gl";
 import { P } from "./scene";
 import { Pixel } from "./geometry";
 import { setCanvas } from "../dom/canvas";
+
+// The orchestrator's drawScene (engine frame), injected to keep core
+// engine-agnostic.
+let drawScene: () => void;
+export function setDrawScene(fn: () => void) {
+  drawScene = fn;
+}
 
 export function redrawScene() {
   initProjection();

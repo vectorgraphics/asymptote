@@ -29,7 +29,13 @@ import {
   Temp,
 } from "../core/camera";
 import { W } from "../core/types";
-import { drawScene } from "../gl";
+
+// The orchestrator's drawScene (engine frame), injected to keep dom
+// engine-agnostic.
+let drawScene: () => void;
+export function setDrawScene(fn: () => void) {
+  drawScene = fn;
+}
 import {
   playbackDirection,
   setPlaybackDirection,

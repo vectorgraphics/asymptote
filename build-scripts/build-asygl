@@ -31,7 +31,7 @@ npm ci --prefix "$REPO_ROOT/webgl"
 
 ASYGL_OUTPUT="$REPO_ROOT/base/webgl/asygl.js"
 
-ESBUILD_ARGS="src/gl.ts --bundle --format=iife --target=es2017 --loader:.glsl=text"
+ESBUILD_ARGS="src/index.ts --bundle --format=iife --target=es2017 --loader:.glsl=text"
 
 # debug: unminified, no sourcemap (clean file for debugging/editing)
 # debug-source-map: unminified, with inline sourcemap

@@ -1,0 +1,234 @@
+
+// AsyGL -- orchestrator + contract owner (entry point; replaces gl.ts)
+//
+// Owns the Renderer lifecycle: creates the engine via the factory
+// (createRenderer), wires the input/slider/resize/IBL machinery from dom/*,
+// drives the render loop (beginFrame -> core geometry render -> drawBuffers ->
+// present -> composite), and exposes the frozen window.* contract
+// (Invariant 1: names unchanged).
+
+import { mat4 } from "gl-matrix";
+import { createRenderer, Renderer } from "./engine/renderer";
+import { initIBLOnceEXRLoaderReady } from "./engine/webgl/ibl";
+
+// ---------------------------------------------------------------------------
+// Core / DOM imports
+// ---------------------------------------------------------------------------
+import { W } from "./core/types";
+import {
+  setProjection,
+  resize,
+  initProjection,
+  home,
+  updateSceneBounds,
+  rotMat,
+  viewMat,
+  normMat,
+  projViewMat,
+  wireframe,
+  setRemesh,
+  remesh,
+  setDrawScene as setCameraDrawScene,
+} from "./core/camera";
+import {
+  P,
+  Lights,
+  Materials,
+  Positions,
+  Normals,
+  Colors,
+  Indices,
+  light,
+  material,
+  patch,
+  curve,
+  pixel,
+  triangles,
+  sphere,
+  disk,
+  cylinder,
+  tube,
+} from "./core/scene";
+import {
+  material0Data,
+  material1Data,
+  materialData,
+  colorData,
+  transparentData,
+  triangleData,
+} from "./core/geometry";
+import {
+  drawBuffers,
+  setRenderer as setBatchRenderer,
+} from "./core/batch";
+import {
+  animate,
+  initTransform,
+  beginTransform,
+  endTransform,
+  setNow,
+  setDrawScene as setAnimateDrawScene,
+} from "./core/animate";
+import { interp } from "./core/math";
+import {
+  handleMouseDown,
+  handleMouseMove,
+  handleTouchStart,
+  handleTouchMove,
+  handleMouseUpOrTouchEnd,
+  handleKey,
+  enableZoom,
+  stopAnimation,
+  setDrawScene as setInputDrawScene,
+} from "./dom/input";
+import {
+  setContext,
+  compositeEmbedding,
+  setRenderer as setCanvasRenderer,
+} from "./dom/canvas";
+
+// The webpack build bundled ./src/glmat.ts as a second entry; keep it in the
+// esbuild bundle too (it defines the globalThis.glmat helper for page scripts).
+// Last import on purpose: it was evaluated after the main entry.
+import "./glmat";
+
+declare var Module: any;
+
+// ---------------------------------------------------------------------------
+// Engine state
+// ---------------------------------------------------------------------------
+let renderer: Renderer;
+
+// ---------------------------------------------------------------------------
+// Draw orchestration
+// ---------------------------------------------------------------------------
+export function drawScene() {
+  if (W.embedded) renderer.resize(W.canvasWidth, W.canvasHeight);
+  renderer.setViewport();
+  renderer.beginFrame();
+
+  // The legacy per-buffer upload decision was `remesh || partial || !rendered`;
+  // fold the remesh term into the dirty flags before any batch (including
+  // mid-geometry flushes) is drawn.
+  if (remesh) {
+    material0Data.rendered = false;
+    material1Data.rendered = false;
+    materialData.rendered = false;
+    colorData.rendered = false;
+    transparentData.rendered = false;
+    triangleData.rendered = false;
+  }
+
+  renderer.setCamera(projViewMat, viewMat, normMat);
+  renderer.setScene(Lights, Materials, Lights.length, W.ibl, W.orthographic);
+
+  setNow(performance.now());
+
+  for (const p of P) p.render();
+
+  drawBuffers();
+
+  renderer.present();
+
+  compositeEmbedding();
+
+  if (wireframe == 0) setRemesh(false);
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+export function webGLStart() {
+  W.canvas = document.getElementById("Asymptote") as HTMLCanvasElement;
+  W.embedded = window.top.document != document;
+
+  const alpha = W.background[3] < 1;
+  renderer = createRenderer();
+  renderer.init(W.canvas, alpha);
+
+  if (W.embedded) setContext(W.canvas.getContext("2d"));
+
+  // Inject the engine + this frame function into the core/dom layers.
+  setBatchRenderer(renderer);
+  setCanvasRenderer(renderer);
+  setCameraDrawScene(drawScene);
+  setAnimateDrawScene(drawScene);
+  setInputDrawScene(drawScene);
+
+  W.canvas.onmousedown = handleMouseDown;
+  document.onmouseup = handleMouseUpOrTouchEnd;
+  document.onmousemove = handleMouseMove;
+  W.canvas.onkeydown = handleKey;
+
+  if (!W.embedded) enableZoom();
+  W.canvas.addEventListener("touchstart", handleTouchStart, false);
+  W.canvas.addEventListener("touchend", handleMouseUpOrTouchEnd, false);
+  W.canvas.addEventListener("touchcancel", handleMouseUpOrTouchEnd, false);
+  W.canvas.addEventListener("touchleave", handleMouseUpOrTouchEnd, false);
+  W.canvas.addEventListener("touchmove", handleTouchMove, false);
+  document.addEventListener("keydown", handleKey, false);
+  document.addEventListener("keyup", stopAnimation, false);
+
+  W.canvasWidth0 = W.canvasWidth;
+  W.canvasHeight0 = W.canvasHeight;
+
+  updateSceneBounds();
+
+  mat4.identity(rotMat);
+
+  if (window.innerWidth != 0 && window.innerHeight != 0) resize();
+
+  window.addEventListener("resize", resize, false);
+
+  if (W.ibl && renderer.capabilities.supportsIBL)
+    (Module as any).onRuntimeInitialized = async () => {
+      await initIBLOnceEXRLoaderReady(renderer);
+      redrawScene();
+    };
+  if (W.ibl && (Module as any).EXRLoader) {
+    initIBLOnceEXRLoaderReady(renderer).then(() => {
+      redrawScene();
+    });
+  }
+
+  home();
+  requestAnimationFrame(animate);
+}
+
+function redrawScene() {
+  initProjection();
+  setProjection();
+  setRemesh(true);
+  drawScene();
+}
+
+function updateScene() {
+  setRemesh(true);
+  drawScene();
+}
+
+// ---------------------------------------------------------------------------
+// Window assignments (frozen contract; names unchanged)
+// ---------------------------------------------------------------------------
+if (typeof window !== "undefined") {
+globalThis.window.webGLStart = webGLStart;
+globalThis.window.light = light;
+globalThis.window.material = material;
+globalThis.window.patch = patch;
+globalThis.window.curve = curve;
+globalThis.window.pixel = pixel;
+globalThis.window.triangles = triangles;
+globalThis.window.sphere = sphere;
+globalThis.window.disk = disk;
+globalThis.window.cylinder = cylinder;
+globalThis.window.tube = tube;
+globalThis.window.Positions = Positions;
+globalThis.window.Normals = Normals;
+globalThis.window.Colors = Colors;
+globalThis.window.Indices = Indices;
+globalThis.window.initTransform = initTransform;
+globalThis.window.beginTransform = beginTransform;
+globalThis.window.endTransform = endTransform;
+globalThis.window.interp = interp;
+globalThis.window.updateScene = updateScene;
+}

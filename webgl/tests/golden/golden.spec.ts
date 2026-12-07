@@ -7,7 +7,7 @@ import path from 'node:path';
 // the <canvas> pixels match the committed baseline *exactly*.
 const fixturesDir = path.join(__dirname, 'fixtures');
 
-const fixtures = ['cube', 'sphere', 'tube', 'colored', 'points', 'ortho'];
+const fixtures = ['cube', 'sphere', 'tube', 'colored', 'points', 'ortho', 'beziertriangle'];
 
 for (const name of fixtures) {
   test(`golden: ${name}`, async ({ page }) => {

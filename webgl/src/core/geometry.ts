@@ -41,40 +41,42 @@ import {
   wireframe,
 } from "./camera";
 import { Materials } from "./scene";
-import { Nmaterials } from "../gl";
-import { drawMaterial0, drawMaterial1, drawMaterial, drawColor, drawTriangle } from "./batch";
-import { drawTransparent } from "../gl";
+import {
+  maxMaterials,
+  drawMaterial0,
+  drawMaterial1,
+  drawMaterial,
+  drawColor,
+  drawTriangle,
+  drawTransparent,
+} from "./batch";
 import { animatedGeometry, animatedColor } from "./animate";
+import type { MaterialData } from "../engine/renderer";
 
 // ---------------------------------------------------------------------------
-// Vertex buffer (CPU-side arrays)
+// Vertex buffer (CPU-side arrays only; the GPU-side buffer IDs live inside
+// the engine, keyed by these batch objects)
 // ---------------------------------------------------------------------------
-let TRIANGLES: any; // set from gl.TRIANGLES in gl.ts initGL
-export function setTRIANGLES(v: any) {
-  TRIANGLES = v;
-}
-
 export class vertexBuffer {
-  private verticesBuffer: number = 0;
-  private materialsBuffer: number = 0;
-  private colorsBuffer: number = 0;
-  private indicesBuffer: number = 0;
+  /** Are all patches in this buffer fully rendered? (dirty flag for the
+   *  engine's upload strategy) */
+  rendered: boolean = false;
 
-  /** Are all patches in this buffer fully rendered? */
-  private rendered: boolean = false;
-
-  /** Does buffer contain incomplete data? */
-  private partial: boolean = false;
+  /** Does buffer contain incomplete data? (dirty flag for the engine's
+   *  upload strategy) */
+  partial: boolean = false;
 
   public readonly vertices: any[] = [];
-  protected materialIndices: any[] = [];
-  private colors: any[] = [];
+  public materialIndices: any[] = [];
+  public colors: any[] = [];
   public indices: any[] = [];
-  private materials: any[] = [];
+  public materials: MaterialData[] = [];
   private materialTable: any[] = [];
   public nvertices: number = 0;
 
-  constructor(public type = TRIANGLES) {
+  /** The primitive this batch draws in fill mode (GL constants never leak
+   *  into core; the engine maps this + DrawMode to a GL primitive). */
+  constructor(public type: "points" | "lines" | "triangles" = "triangles") {
     this.clear();
   }
 
@@ -153,21 +155,14 @@ export class vertexBuffer {
   }
 }
 
-// The six module-level batch instances
-export let material0Data; // pixels
-export let material1Data; // material Bezier curves
-export let materialData; // material Bezier patches & triangles
-export let colorData; // colored Bezier patches & triangles
-export let transparentData; // transparent patches & triangles
-export let triangleData; // opaque indexed triangles
-
-// Setters for cross-module assignment (ES module imports are read-only)
-export function setMaterial0Data(v: any) { material0Data = v; }
-export function setMaterial1Data(v: any) { material1Data = v; }
-export function setMaterialData(v: any) { materialData = v; }
-export function setColorData(v: any) { colorData = v; }
-export function setTransparentData(v: any) { transparentData = v; }
-export function setTriangleData(v: any) { triangleData = v; }
+// The six module-level batch instances (plain CPU data; the engine keeps
+// the matching GPU buffer IDs in its own map, keyed by these objects)
+export const material0Data = new vertexBuffer("points"); // pixels
+export const material1Data = new vertexBuffer("lines"); // material Bezier curves
+export const materialData = new vertexBuffer(); // material Bezier patches & triangles
+export const colorData = new vertexBuffer(); // colored Bezier patches & triangles
+export const transparentData = new vertexBuffer(); // transparent patches & triangles
+export const triangleData = new vertexBuffer(); // opaque indexed triangles
 
 export let materialIndex;
 
@@ -284,7 +279,12 @@ export abstract class Geometry {
 
   setMaterial(data, draw) {
     if (data.materialTable[this.MaterialIndex] == null) {
-      if (data.materials.length >= Nmaterials) {
+      // The compiled-in per-batch material cap comes from the renderer's
+      // capabilities. The flush-on-overflow decision stays in core; the
+      // `draw` callback (supplied through batch.ts) does the actual
+      // renderer.drawBatch + clear, so core never issues engine calls
+      // inline.
+      if (data.materials.length >= maxMaterials()) {
         data.partial = true;
         draw();
       }
