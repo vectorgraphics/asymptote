@@ -1080,7 +1080,7 @@ interp(a,b,c);
 
 Asymptote includes an optional facility to do automatic scaling of pictures to achieve a given overall picture size, whereas Metapost only supports manual scaling. Asymptote defers drawing of objects drawn to pictures and distinguishes between true-size objects and objects that should scale with the picture size. The resulting linear programming problem is solved via the Simplex method.  
 
-See the @uref{https://asymptote.sourceforge.io/gallery/dimension.asy} example for an example of how deferred drawing is used to accomodate both user and true-size (PostScript) coordinates.
+See the @uref{https://asymptote.sourceforge.io/gallery/dimension.asy} example for an example of how deferred drawing is used to accommodate both user and true-size (PostScript) coordinates.
 
 @node manualscaling
 @section How can I avoid automatic scaling of a picture?
