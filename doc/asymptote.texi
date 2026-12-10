@@ -844,8 +844,8 @@ sudo make install
 @end verbatim
 
 @noindent
-To compile without optimization
-on @code{Ubuntu} systems, you may need to first install the required
+To compile without optimization, use the command @code{make CFLAGS=-g}.
+On @code{Ubuntu} systems, you may need to first install the required
 dependencies:
 @verbatim
 apt-get build-dep asymptote
@@ -870,7 +870,7 @@ in the documentation.
 @section Uninstall
 @cindex uninstall
 
-To uninstall a @code{Linux x86_64} binary distribution
+To uninstall a @code{Linux x86_64} binary distribution, use the commands
 @verbatim
 tar -zxvf asymptote-x.xx.x86_64.tgz | xargs --replace=% rm /%
 texhash
@@ -3618,7 +3618,7 @@ is an isometry (preserves distance).
 @cindex @code{max}
 Frames are canvases for drawing in @code{PostScript} coordinates. While working
 with frames directly is occasionally necessary for constructing deferred
-drawing routines.
+drawing routines, pictures are usually more convenient to work with.
 The implicit initializer for frames is @code{newframe}. The function
 @code{bool empty(frame f)} returns @code{true} only if the frame @code{f}
 is empty. A frame may be erased with the @code{erase(frame)} routine.
@@ -4144,7 +4144,7 @@ binary files.
 @cindex @code{input}
 An input file can be opened with
 @verbatim
-input(string name=""
+input(string name="", bool check=true, string comment="#", string mode="");
 @end verbatim
 reading is then done by assignment:
 @cindex open
@@ -4453,7 +4453,7 @@ from the strings @code{file} and @code{format}.
 @cindex @code{operator init}
 @cindex initializers
 
-A variable can be assigned a value when it is declared
+A variable can be assigned a value when it is declared, as in
 @code{int x=3;} where the variable @code{x} is assigned the value @code{3}.
 As well as literal constants such as @code{3}, arbitrary expressions can be used
 as initializers, as in @code{real x=2*sin(pi/2);}.
@@ -6618,8 +6618,8 @@ Imported global functions and variables are also listed if
 @subsection Templated imports
 @cindex template
 
-In Asymptote
-types are specified when they are imported. The first executable line of any such
+In Asymptote, it is possible to create modules that must have one or more
+types specified when they are imported. The first executable line of any such
 module must be of the form @code{typedef import(<types>)}, where
 @code{<types>} is a list of required type parameters. For instance,
 @verbatim
@@ -12041,7 +12041,7 @@ These modules are for @code{Asymptote} developers.
 @section @code{plain}
 @cindex @code{plain}
 
-This is the default @code{Asymptote} base file
+This is the default @code{Asymptote} base file, which defines key parts of the
 drawing language (such as the @code{picture} structure).
 
 By default, an implicit @code{private import plain;} occurs before
