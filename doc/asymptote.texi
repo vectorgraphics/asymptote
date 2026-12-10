@@ -1940,7 +1940,7 @@ with those of C, C++, and Java:
 @verbatim
 // This is a comment.
 
-// Declaration: declare x as a real variable;
+// Declaration: Declare x as a real variable;
 real x;
 
 // Assignment: Assign the real variable x the value 1.
@@ -4455,7 +4455,7 @@ from the strings @code{file} and @code{format}.
 
 A variable can be assigned a value when it is declared
 @code{int x=3;} where the variable @code{x} is assigned the value @code{3}.
-As well as literal constants such as @code{3}, arbitary expressions can be used
+As well as literal constants such as @code{3}, arbitrary expressions can be used
 as initializers, as in @code{real x=2*sin(pi/2);}.
 
 A variable is not added to the namespace until after the initializer is
@@ -12925,7 +12925,7 @@ developed the @code{Asymptote Web Application} hosted at
 @c  LocalWords:  slopeb nonperiodic circlescale MarkFill ScaleX ScaleY xformat
 @c  LocalWords:  onecontour multicontour irregularcontour dvipsOptions saveline
 @c  LocalWords:  dirSpecifier controlSpecifier tensionSpecifier atleastflag bsp
-@c  LocalWords:  curlSpecifier cputimeformat initializers arbitary redeclaring
+@c  LocalWords:  curlSpecifier cputimeformat initializers redeclaring
 @c  LocalWords:  firstname lastname multdiagonal Raphson OmitTick OmitFormat sp
 @c  LocalWords:  NoZero NoZeroFormat abbrevation gsOptions namespace redeclared
 @c  LocalWords:  atLeast intMin globalwrite quarticroots deconsruct substrings
