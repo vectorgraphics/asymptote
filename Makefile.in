@@ -320,7 +320,10 @@ $(LSP_ROOT)/build/liblspcpp.a: $(GCLIB)
 	@LSP_CMAKE_OPTIONS@
 	$(MAKE) -C $(LSP_ROOT)/build
 
-all:	asy sty man faq asy-keywords.el
+# A build that is never installed ships doc/licenses/, and a build-tree asy
+# reads its license files there.  Not part of asy, the default goal, which
+# stays just the build.
+all:	asy copy-licenses sty man faq asy-keywords.el
 
 # Rewritten only when the settings actually change, so that gc is left alone
 # on an ordinary rebuild.
@@ -523,7 +526,7 @@ install-man: man
 install-info:
 	cd doc && $(MAKE) install-info
 
-install-prebuilt: install-asy
+install-prebuilt: install-asy install-licenses
 	cd doc && $(MAKE) install-prebuilt
 
 uninstall: uninstall-all
@@ -634,7 +637,7 @@ cleanest: FORCE
 distclean: FORCE cleaner
 maintainer-clean: FORCE cleanest
 
-test: asy FORCE
+test: asy copy-licenses FORCE
 	./wce
 	$(MAKE) -C tests
 
