@@ -50,7 +50,8 @@ scriptable in-suite (a deployed texmf tree) are SKIPped.
 
 A TeXLive build (KPSEWHICH, e.g. configured --enable-texlive-build) never calls
 resolveSysdir(): kpathsea alone supplies its sysdir.  When --asy is one, the
-core matrix and the route axis, which expect <exedir>/base, are SKIPped; ovr/dir
+core matrix, the route axis and the fallback axis (C, REG), which expect
+<exedir>/base, the compiled-in path or the registry docdir, are SKIPped; ovr/dir
 expects kpathsea's answer instead, the other overrides apply unchanged, and the
 ctan axis tests it.
 
@@ -709,6 +710,11 @@ def windows_docdir() -> str:
     return default
 
 
+# Why the axes that predict a sysdir other than kpathsea's are skipped for a
+# TeXLive build.
+KPSEWHICH_SKIP = "a TeXLive (kpsewhich) build takes its sysdir from kpathsea alone"
+
+
 def kpathsea_sysdir() -> Optional[str]:
     """The sysdir initDir() derives from kpathsea, or None if the kpsewhich on
     PATH could not be run.
@@ -870,13 +876,6 @@ def check_layout(ctx: Ctx, scenario: str, states: States) -> None:
         record(scenario, Status.PASS, f"fell through to {resolved!r} (unverified)")
 
 
-# Why the scenarios that stage --asy beside a base/ are skipped for a TeXLive
-# build.
-KPSEWHICH_SKIP = (
-    "a TeXLive (kpsewhich) build takes its sysdir from kpathsea, not <exedir>/base"
-)
-
-
 def run_core_matrix(ctx: Ctx) -> None:
     """All 3x3x2 layout states, exhaustively.
 
@@ -981,13 +980,13 @@ def run_route_axis(ctx: Ctx) -> None:
 # ---------------------------------------------------------------------------
 
 
-def run_override_axis(ctx: Ctx, kpsewhich: bool) -> None:
+def run_override_axis(ctx: Ctx, *, texlive: bool) -> None:
     """-sysdir / -dir / ASYMPTOTE_SYSDIR, applied on top of the resolved value.
 
     Each override points somewhere resolution would not have chosen, so that
     "applied" and "ignored" are distinguishable.  Layout is held fixed: these
-    act on the result of resolution, not on its inputs.  ``kpsewhich`` says
-    that --asy is a TeXLive build, whose sysdir ovr/dir expects from kpathsea.
+    act on the result of resolution, not on its inputs.  ``texlive`` says that
+    --asy is a TeXLive build, whose sysdir ovr/dir expects from kpathsea.
     """
     alt = os.path.join(ctx.work, "altbase")
     materialize(alt, State.VALID, ctx.base_dir)
@@ -1013,7 +1012,7 @@ def run_override_axis(ctx: Ctx, kpsewhich: bool) -> None:
     # It expects the sysdir asy resolves in place: the build tree's base/, or
     # for a TeXLive build kpathsea's answer.  Without a rescue, recovering that
     # answer at all shows -dir let asy start.
-    if kpsewhich:
+    if texlive:
         expect_kpathsea(
             "ovr/dir",
             ctx.asy_under_test,
@@ -1057,15 +1056,21 @@ MISS = (State.ABSENT, State.ABSENT, State.DECOY)
 HIT = (State.VALID, State.ABSENT, State.DECOY)
 
 
-def run_compiled_in_axis(ctx: Ctx) -> None:
+def run_compiled_in_axis(ctx: Ctx, *, texlive: bool) -> None:
     """C = absent / valid / decoy, at MISS and at HIT.
 
     The compiled-in path is mutated only when that is safe: the caller named
     it, it does not already exist (never delete a real install), and its parent
     is writable.  Otherwise this reports what the host happens to provide.
+    ``texlive`` says that --asy is a TeXLive build, which has no compiled-in
+    sysdir to fall back on.
     """
     if os.name == "nt":
         record("C/*", Status.SKIP, "on Windows the fallback is the registry docdir")
+        return
+    # Before the --compiled-in guard: no flag would make this axis apply.
+    if texlive:
+        record("C/*", Status.SKIP, KPSEWHICH_SKIP)
         return
     if ctx.compiled_in is None:
         record("C/*", Status.SKIP, "no --compiled-in given")
@@ -1123,9 +1128,13 @@ def run_compiled_in_axis(ctx: Ctx) -> None:
 def run_ctan_axis(ctx: Ctx, asy_ctan: str) -> None:
     """C = "" -- the CTAN/TeXLive binary, which defers to kpsewhich.
 
-    The TeXLive build never calls resolveSysdir(), so the texmf tree answers at
-    both layouts.  At HIT the adjacent base/ must be ignored in favor of that
-    answer; at MISS the answer must not be a build or staging path.
+    A TeXLive build never calls resolveSysdir(), so nothing next to the binary
+    counts: initDir() asks kpathsea for the sysdir, and kpathsea_sysdir()
+    predicts its answer, which may be "".  The ctan/hit row stages the binary
+    at HIT and checks that it ignores the adjacent base/ in favor of kpathsea's
+    answer.  The ctan/miss row checks that the binary resolves to kpathsea's
+    answer when staged as a TeXLive install places it: alone in bin/<platform>/.
+    A path into the build or staging tree fails there with its own message.
     """
     staged_hit, _ = ctx.stage("ctan-hit", HIT, asy_under_test=asy_ctan)
     expect_kpathsea(
@@ -1155,14 +1164,23 @@ def run_ctan_axis(ctx: Ctx, asy_ctan: str) -> None:
         record(
             "ctan/miss", Status.FAIL, f"resolved into build/staging tree: {resolved!r}"
         )
-    elif not shutil.which("kpsewhich"):
+        return
+    expected = kpathsea_sysdir()
+    if expected is None:
         record(
             "ctan/miss",
             Status.SKIP,
-            f"no kpsewhich; got {resolved!r}, not a build path",
+            f"kpsewhich would not run; got {resolved!r}, not a build path",
+        )
+    elif norm(resolved) != norm(expected):
+        record(
+            "ctan/miss",
+            Status.FAIL,
+            f"expected kpathsea sysdir {expected!r}, got {resolved!r}",
         )
     else:
-        record("ctan/miss", Status.PASS, f"kpsewhich/texmf result: {resolved!r}")
+        shown = resolved if resolved else "<empty>"
+        record("ctan/miss", Status.PASS, f"{shown} (kpathsea, deployed shape)")
 
 
 # ---------------------------------------------------------------------------
@@ -1170,14 +1188,18 @@ def run_ctan_axis(ctx: Ctx, asy_ctan: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def run_registry_axis(ctx: Ctx) -> None:
+def run_registry_axis(ctx: Ctx, *, texlive: bool) -> None:
     """Only a non-relocated sysdir may be replaced by queryRegistry().
 
     Read-only: the registry describes whatever Asymptote is installed on the
-    machine, so this reports rather than arranges.
+    machine, so this reports rather than arranges.  ``texlive`` says that --asy
+    is a TeXLive build, whose sysdir queryRegistry() never replaces.
     """
     if os.name != "nt":
         record("reg/*", Status.SKIP, "Windows only")
+        return
+    if texlive:
+        record("reg/*", Status.SKIP, KPSEWHICH_SKIP)
         return
     staged_hit, hit_paths = ctx.stage("reg-hit", HIT)
     staged_miss, _ = ctx.stage("reg-miss", MISS)
@@ -1254,16 +1276,18 @@ def banner(ctx: Ctx) -> None:
 
 def run_all(ctx: Ctx, asy_ctan: Optional[str]) -> None:
     banner(ctx)
-    # None (-version unreadable) runs everything, so that such a binary fails.
     under_test_kpsewhich = is_kpsewhich_build(ctx.asy_under_test, env=_CHILD_ENV)
+    # None (-version unreadable) counts as not TeXLive: every axis runs, so that
+    # such a binary fails.
+    texlive = under_test_kpsewhich is True
     section("core matrix")
-    if under_test_kpsewhich:
+    if texlive:
         record("core/*", Status.SKIP, KPSEWHICH_SKIP)
     else:
         run_core_matrix(ctx)
 
     section("route")
-    if under_test_kpsewhich:
+    if texlive:
         record("route/*", Status.SKIP, KPSEWHICH_SKIP)
     else:
         with removing_additions(ctx.work):
@@ -1271,15 +1295,15 @@ def run_all(ctx: Ctx, asy_ctan: Optional[str]) -> None:
 
     section("overrides")
     with removing_additions(ctx.work):
-        run_override_axis(ctx, bool(under_test_kpsewhich))
+        run_override_axis(ctx, texlive=texlive)
 
     # C and REG are one section: both are about what happens when no candidate
     # fires, and exactly one of them applies on any given OS.
     section("fallback")
     with removing_additions(ctx.work):
-        run_compiled_in_axis(ctx)
+        run_compiled_in_axis(ctx, texlive=texlive)
     with removing_additions(ctx.work):
-        run_registry_axis(ctx)
+        run_registry_axis(ctx, texlive=texlive)
 
     section("ctan")
     # Without --asy-ctan, --asy stands in when it is itself the TeXLive binary
@@ -1290,7 +1314,7 @@ def run_all(ctx: Ctx, asy_ctan: Optional[str]) -> None:
     if not os.path.exists(candidate):
         record("ctan/*", Status.SKIP, f"asy-ctan not found: {candidate}")
         return
-    if candidate == ctx.asy_under_test:
+    if os.path.samefile(candidate, ctx.asy_under_test):
         kpsewhich = under_test_kpsewhich
     else:
         kpsewhich = is_kpsewhich_build(candidate, env=_CHILD_ENV)

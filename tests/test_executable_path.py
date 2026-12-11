@@ -25,7 +25,10 @@ leaves the staged tree behind for inspection.
 
 A TeX Live build (KPSEWHICH, e.g. configured --enable-texlive-build) never looks
 for <exedir>/base: kpathsea alone supplies its sysdir.  Given one, this test
-prints SKIP and exits 0.
+prints SKIP and exits 0, not test_render3d.py's skip code 77: make, the one
+harness that can hand it such a build, could not tell a skip from a pass even
+behind test_render3d's `|| test $? -eq 77`, and ctest runs it only on asy, never
+asy-ctan.
 """
 
 import argparse
@@ -90,7 +93,8 @@ child_env["ASYMPTOTE_HOME"] = work
 # Asked with child_env, so that no config.asy of the caller's runs first.  None
 # (-version unreadable) carries on, so that such a binary still fails.
 if is_kpsewhich_build(asy, env=child_env):
-    os.rmdir(work)  # still empty: nothing is staged yet
+    # Nothing is staged yet, but the probe ran with ASYMPTOTE_HOME=work.
+    shutil.rmtree(work, ignore_errors=True)
     print(
         f"SKIP: {asy} is a TeX Live (kpsewhich) build, which takes its sysdir "
         "from kpathsea, not <exedir>/base"
