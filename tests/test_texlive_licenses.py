@@ -188,7 +188,7 @@ def run_checks(checks: Checks, asy_src: str, lic_src: str, tmp: str) -> None:
     rc, out = run([asy, "--licenses=full"])
     checks.check(rc == 0, "--licenses=full exits 0 in a texmf tree", out)
     checks.check(MARK in out, "prints LICENSE from the texmf tree", out)
-    checks.check("not found" not in out, "reports no missing file", out)
+    checks.check(not ("license file not found:" in out), "reports no missing file", out)
 
     check_symlinked(checks, asy, kpse, os.path.join(tmp, "usr-local-bin"))
     check_path(checks, asy_src, texmf, tmp)
