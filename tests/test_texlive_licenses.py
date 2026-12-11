@@ -96,25 +96,34 @@ def select_binary(args: argparse.Namespace) -> Optional[str]:
 
 
 class Checks:
-    """Prints each check's outcome and counts the failures."""
+    """Prints each check's outcome and counts passes, failures and skips."""
 
     def __init__(self) -> None:
+        self.passed = 0
         self.failed = 0
+        self.skipped = 0
 
     def check(self, cond: bool, desc: str, out: str = "") -> None:
         """Report one check; on failure, show the end of the output."""
         print(("ok   - " if cond else "FAIL - ") + desc)
-        if not cond:
+        if cond:
+            self.passed += 1
+        else:
             self.failed += 1
             print("    " + out[-2000:].replace("\n", "\n    "))
 
+    def skip(self, desc: str, why: str) -> None:
+        """Report one check that could not run here."""
+        print(f"SKIP - {desc}: {why}")
+        self.skipped += 1
+
     def summary(self) -> int:
-        """Print the totals; return the exit status."""
-        if self.failed:
-            print(f"{self.failed} TeX Live license check(s) FAILED.")
-            return 1
-        print("All TeX Live license checks passed.")
-        return 0
+        """Print the totals; return the exit status.  Skips do not fail."""
+        print(
+            f"TeX Live license checks: {self.passed} passed, "
+            f"{self.failed} failed, {self.skipped} skipped."
+        )
+        return 1 if self.failed else 0
 
 
 def check_absent(checks: Checks, asy: str, licdir: str) -> None:
@@ -136,9 +145,7 @@ def check_absent(checks: Checks, asy: str, licdir: str) -> None:
         and reported != licdir
         and os.path.isfile(os.path.join(reported, "LICENSE"))
     ):
-        print(
-            f"SKIP - {desc}: the compiled-in license directory exists on this machine"
-        )
+        checks.skip(desc, "the compiled-in license directory exists on this machine")
     else:
         checks.check(
             rc != 0
