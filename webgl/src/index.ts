@@ -197,6 +197,15 @@ export function webGLStart() {
     });
   }
 
+  // An async engine is not ready when init() returns. A static scene draws
+  // exactly one frame and then stops its requestAnimationFrame loop, so the
+  // frames that land before the device resolves are no-ops and nothing would
+  // ever replace them -- the canvas would never be painted. Redraw when the
+  // engine first becomes able to draw, whether that is the device resolving or
+  // the D0 delegate taking over. Registered last so that even a synchronous
+  // fire lands after all of the setup above.
+  renderer.onReady?.(() => redrawScene());
+
   home();
   requestAnimationFrame(animate);
 }

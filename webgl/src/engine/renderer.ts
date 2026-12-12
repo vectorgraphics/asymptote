@@ -8,6 +8,7 @@
 // the factory -- no changes to core/ or dom/ are required.
 
 import type { mat3, mat4 } from "gl-matrix";
+import { W } from "../core/types";
 import { WebGLEngine } from "./webgl/webgl";
 import { WebGPUEngine } from "./webgpu/webgpu";
 
@@ -100,6 +101,20 @@ export interface Renderer {
    *  the fixed GL state. After init, `capabilities` is final. */
   init(canvas: HTMLCanvasElement, alpha: boolean): void;
 
+  /** Register a callback for the moment the engine can first draw.
+   *
+   *  Optional, and absent on synchronous engines: a WebGL engine is ready the
+   *  instant `init()` returns and never calls it. An *asynchronous* engine
+   *  (WebGPU, where device acquisition is a promise) calls it once its device
+   *  resolves, or once the D0 delegate has taken over -- whichever comes first.
+   *  Registering after that point fires the callback immediately.
+   *
+   *  The orchestrator needs this because a static scene draws exactly one frame
+   *  and then stops its requestAnimationFrame loop. Without a notification, the
+   *  frames that land before an async engine is ready are no-ops and nothing
+   *  ever replaces them, so the canvas is never painted at all. */
+  onReady?(callback: () => void): void;
+
   resize(width: number, height: number): void;
   /** Position the viewport/scissor (engine-internal; called at the same
    *  points the legacy code set the viewport). */
@@ -141,11 +156,12 @@ export interface Renderer {
 // ---------------------------------------------------------------------------
 /** The renderer choice the page may opt into via `document.asy.engine`
  *  (alias `document.asy.renderer`). Absent/unknown values resolve to `auto`,
- *  which today is WebGL -- so existing HTML is unaffected (Invariant 1). */
+ *  which prefers WebGPU and falls back to WebGL2 then WebGL (Invariant 1). */
 export type EngineChoice = "webgl" | "webgpu" | "auto";
 
-/** Read the opt-in engine choice. `document.asy` is the C++/JS config object;
- *  the field is additive (a page that never sets it gets the WebGL default). */
+/** Read the engine choice. `document.asy` is the C++/JS config object; the
+ *  field is additive, and a page that never sets it gets `'auto'` -- the best
+ *  engine available, which is WebGPU where one exists and WebGL otherwise. */
 function readEngineChoice(): EngineChoice {
   const asy = typeof document !== "undefined" ? (document as any).asy : null;
   if (asy) {
@@ -159,33 +175,53 @@ function readEngineChoice(): EngineChoice {
  * Pick the concrete engine for the current page.
  *
  * - `'auto'` (the default when `document.asy.engine` is absent/unknown):
- *   prefer WebGPU *only* if a real WebGPU engine exists. It does not yet, so
- *   this resolves to the WebGL engine -- the shipped default is unchanged.
+ *   prefer WebGPU, falling back to WebGL2 then WebGL.
  * - `'webgl'`: the WebGL engine.
- * - `'webgpu'`: the WebGPU engine. This is an *explicit* opt-in, so it hands
- *   back a `WebGPUEngine` unconditionally -- which acquires its device in
- *   `init()` and, if no adapter/device is available, delegates every call to an
- *   internally-built `WebGLEngine` (decision D0). The factory cannot probe for
- *   an adapter here, because `requestAdapter()` is async and this function is
- *   sync, so the fallback necessarily happens at `init()` time.
+ * - `'webgpu'`: the WebGPU engine.
  *
- * `'auto'` is deliberately *not* wired to WebGPU yet: that is the shipped
- * default, and changing it is the whole of phase 5 (decision D1, behind its own
- * gate). Until then a page that never sets `engine` keeps getting WebGL, so
- * Invariant 1 and the WebGL goldens are unaffected by the `'webgpu'` branch.
+ * Both WebGPU cases hand back a `WebGPUEngine` unconditionally. It acquires
+ * its device in `init()` and, if no adapter/device is available, delegates
+ * every call to an internally-built `WebGLEngine` (decision D0). That is why
+ * `'auto'` need not *probe* for WebGPU here: `requestAdapter()` is async and
+ * this function is sync, so the fallback necessarily happens at `init()` time
+ * rather than at construction time.
+ *
+ * The one exception is IBL. `WebGPUEngine.capabilities.supportsIBL` is
+ * permanently false -- image-based lighting is out of scope for the port --
+ * and the orchestrator gates the EXR bootstrap on that capability, so an IBL
+ * scene routed to WebGPU would never load its maps: it would sample the 1x1
+ * placeholders while the shader still took the IBL path. IBL needs the WebGL2
+ * texture formats, so hand those scenes to `WebGLEngine` instead, and say so.
+ *
+ * This makes WebGPU the shipped default, which is decision D1 and amends
+ * Invariant 1: a page that never sets `engine` now gets the best engine
+ * available, not necessarily the engine it got before. The `window.*` and
+ * `document.asy.*` surface is unchanged.
  *
  * This file is allowed to know the concrete engines; `core/` and `dom/` are
  * not (Invariant 4).
  */
 export function createRenderer(): Renderer {
-  switch (readEngineChoice()) {
+  const choice = readEngineChoice();
+  // IBL cannot be served by the WebGPU engine (see above), and this is the
+  // last point where redirecting is still possible: by the time the
+  // orchestrator consults supportsIBL, an async WebGPUEngine has already
+  // committed to its device path and the decision is locked in.
+  if (choice !== "webgl" && W.ibl) {
+    console.warn(
+      "AsyGL: IBL requires the WebGL2 texture formats, which the WebGPU " +
+        "engine does not implement. Using the WebGL engine for this scene."
+    );
+    return new WebGLEngine();
+  }
+  switch (choice) {
     case "webgl":
       return new WebGLEngine();
     case "webgpu":
-      return new WebGPUEngine();
     case "auto":
     default:
-      // 'auto' still resolves to the WebGL engine: the default flip is phase 5.
-      return new WebGLEngine();
+      // Unconditional: WebGPUEngine.init() self-delegates to WebGL when it
+      // cannot acquire a device, so 'auto' needs no adapter probe here.
+      return new WebGPUEngine();
   }
 }

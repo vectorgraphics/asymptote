@@ -619,6 +619,129 @@ describe("WebGPUEngine.init: the async/sync seam (D0)", () => {
   });
 });
 
+describe("WebGPUEngine.onReady: the redraw signal (phase 5)", () => {
+  // Device acquisition is a promise, so `init()` returns before the engine can
+  // draw. A static scene draws exactly one frame and then stops its
+  // requestAnimationFrame loop, which means those early frames are no-ops and
+  // nothing ever replaces them -- the canvas is never painted. `onReady` is the
+  // signal that tells the orchestrator to redraw. These pin both recoverable
+  // terminal states, the late-registration case, and the one state that must
+  // NOT signal.
+
+  it("fires once the device resolves", async () => {
+    const { device } = fakeDevice();
+    const { canvas } = fakeCanvas(device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    const seen: number[] = [];
+    engine.init(canvas, false);
+    engine.onReady(() => seen.push(1));
+    // init() has only *started* acquisition: nothing may fire synchronously.
+    expect(seen).toEqual([]);
+
+    await flush();
+
+    expect(seen).toEqual([1]);
+  });
+
+  it("fires when the D0 delegate takes over", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { canvas } = fakeCanvas(null);
+    stubGPU({ requestAdapter: async () => null });
+
+    const engine = new WebGPUEngine();
+    let fired = 0;
+    engine.init(canvas, true);
+    engine.onReady(() => fired++);
+    expect(fired).toBe(0);
+
+    await flush();
+
+    // The delegate can draw, so the pending redraw has somewhere to go. This is
+    // the path every non-WebGPU browser takes, and the one that left the canvas
+    // black before the signal existed.
+    expect(fired).toBe(1);
+    expect(engine.isDelegated).toBe(true);
+  });
+
+  it("fires immediately when registered after the engine is already ready", async () => {
+    const { device } = fakeDevice();
+    const { canvas } = fakeCanvas(device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    let fired = 0;
+    engine.onReady(() => fired++);
+    // A late registration must not wait for a terminal state that already came
+    // and went.
+    expect(fired).toBe(1);
+  });
+
+  it("fires each callback at most once", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { canvas } = fakeCanvas(null);
+    stubGPU({ requestAdapter: async () => null });
+
+    const engine = new WebGPUEngine();
+    let fired = 0;
+    engine.init(canvas, false);
+    engine.onReady(() => fired++);
+    await flush();
+    // Forcing a second fallback must not re-fire the registrations.
+    (engine as any).fallbackToWebGL(new Error("again"));
+    expect(fired).toBe(1);
+  });
+
+  it("does not fire when the surface is claimed but unusable", async () => {
+    // The one terminal state with no engine that can draw: a configure failure
+    // happens after getContext("webgpu"), so the D0 delegate is impossible.
+    // Signalling "ready" there would request a redraw that cannot happen.
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { device } = fakeDevice();
+    const { canvas, context } = fakeCanvas(device);
+    context.configure = () => {
+      throw new Error("Unsupported canvas context format");
+    };
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    let fired = 0;
+    engine.init(canvas, false);
+    engine.onReady(() => fired++);
+    await flush();
+
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(fired).toBe(0);
+  });
+
+  it("drops pending callbacks on dispose, even if acquisition lands later", async () => {
+    // Acquisition still in flight when the page tears down: the device arrives
+    // after dispose, and must not trigger a redraw of a released engine.
+    let resolveDevice: (d: any) => void = () => {};
+    const gate = new Promise((resolve) => {
+      resolveDevice = resolve;
+    });
+    const { device } = fakeDevice();
+    const { canvas } = fakeCanvas(device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: () => gate }) });
+
+    const engine = new WebGPUEngine();
+    let fired = 0;
+    engine.init(canvas, false);
+    engine.onReady(() => fired++);
+
+    engine.dispose();
+    resolveDevice(device);
+    await flush();
+
+    expect(fired).toBe(0);
+  });
+});
+
 describe("WebGPUEngine before the device resolves", () => {
   it("no-ops every Renderer method instead of throwing", () => {
     // An adapter that never settles leaves the engine neither ready nor

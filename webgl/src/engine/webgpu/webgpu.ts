@@ -18,9 +18,11 @@
 // Every `Renderer` method then does one of three things:
 //
 //   - a delegate exists  -> forward the call verbatim;
-//   - not ready yet      -> no-op. The first frames are skipped; `animate`
-//                           runs on requestAnimationFrame, so a real frame
-//                           lands as soon as the device resolves;
+//   - not ready yet      -> no-op. Those frames are simply lost, and a static
+//                           scene draws exactly one frame before stopping its
+//                           requestAnimationFrame loop -- which is why
+//                           `onReady` exists: the orchestrator redraws once
+//                           acquisition settles instead of leaving that blank;
 //   - the device exists  -> the WebGPU implementation.
 //
 // `ready` and `delegate` are mutually exclusive (a delegate is only built
@@ -203,6 +205,12 @@ export class WebGPUEngine implements Renderer {
   private ready = false;
   /** Set when acquisition failed; every call is forwarded here instead. */
   private delegate: WebGLEngine | null = null;
+  /** `onReady()` registrations, drained once by `notifyReady()`. */
+  private readyCallbacks: (() => void)[] = [];
+  /** True once `readyCallbacks` has been drained, so a late registration can
+   *  fire immediately instead of waiting for a terminal state that already
+   *  happened. */
+  private readyNotified = false;
 
   private device: GPUDevice | null = null;
   private context: GPUCanvasContext | null = null;
@@ -268,6 +276,34 @@ export class WebGPUEngine implements Renderer {
     this.acquireDevice().catch(() => {
       /* the canvas is simply left undrawn */
     });
+  }
+
+  /** See the `Renderer.onReady` contract. */
+  onReady(callback: () => void): void {
+    if (this.readyNotified) {
+      // Already terminal: fire now rather than queueing behind a state that
+      // will never come again.
+      callback();
+      return;
+    }
+    this.readyCallbacks.push(callback);
+  }
+
+  /** Drain the `onReady` registrations.
+   *
+   *  Called from both *recoverable* terminal states of `acquireDevice()`: a
+   *  successful init, and the D0 fallback (where the delegate is ready to draw
+   *  the moment `fallbackToWebGL` returns). The unrecoverable configure
+   *  failure deliberately does not call it -- there is no engine that can draw
+   *  at that point, so a redraw would only reproduce the blank frame. */
+  private notifyReady(): void {
+    if (this.readyNotified) return;
+    this.readyNotified = true;
+    const callbacks = this.readyCallbacks;
+    // Drain before invoking: a callback that registers another `onReady` must
+    // not extend the list being iterated.
+    this.readyCallbacks = [];
+    for (const callback of callbacks) callback();
   }
 
   resize(width: number, height: number): void {
@@ -518,6 +554,9 @@ export class WebGPUEngine implements Renderer {
   }
 
   dispose(): void {
+    // A disposed engine must not trigger a redraw later, even if acquisition
+    // is still in flight.
+    this.readyCallbacks = [];
     if (this.delegate) {
       this.delegate.dispose();
       return;
@@ -600,6 +639,7 @@ export class WebGPUEngine implements Renderer {
       return;
     }
     this.ready = true;
+    this.notifyReady();
   }
 
   /**
@@ -787,6 +827,9 @@ export class WebGPUEngine implements Renderer {
     const delegate = new WebGLEngine();
     delegate.init(this.canvas, this.alpha);
     this.delegate = delegate;
+    // The delegate is ready to draw now, so this is a terminal state too: the
+    // orchestrator's pending redraw has somewhere to go.
+    this.notifyReady();
   }
 
   /** True once the D0 fallback has taken over the canvas. Exposed for tests
