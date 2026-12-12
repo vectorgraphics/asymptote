@@ -42,6 +42,33 @@ for (const name of fixtures) {
         (window as any).__gpuErrors.push(String(e?.error?.message ?? e));
       });
 
+      // ...but that listener is NOT enough on its own. Verified against Dawn:
+      // a storage buffer over `maxStorageBufferBindingSize` is reported to the
+      // error scope and the browser console, yet never raises `uncapturederror`
+      // -- and `createBindGroup()` then returns an invalid object without
+      // throwing, so the engine reaches "ready" and every draw silently fails.
+      // That is exactly how a scene buffer 2048 B past Chrome's 128 MiB limit
+      // once reached a real browser with this gate green.
+      //
+      // So record every buffer the engine allocates and check the size
+      // invariant directly, independent of however Dawn chooses to report.
+      (window as any).__gpuBuffers = [];
+      if (typeof GPUDevice !== 'undefined' && GPUDevice.prototype?.createBuffer) {
+        const origCreateBuffer = GPUDevice.prototype.createBuffer;
+        GPUDevice.prototype.createBuffer = function (this: any, d: any) {
+          // The device is the receiver of the first allocation; capturing it
+          // here avoids wrapping navigator.gpu at all, so this works no matter
+          // how the engine obtains its device.
+          (window as any).__gpuDevice ??= this;
+          (window as any).__gpuBuffers.push({
+            label: d?.label ?? '',
+            size: d?.size ?? 0,
+            usage: d?.usage ?? 0,
+          });
+          return origCreateBuffer.call(this, d);
+        };
+      }
+
       // Record every canvas context type handed out. "webgpu" proves the
       // engine configured a real surface; "webgl"/"webgl2" would mean the D0
       // delegate took over.
@@ -99,6 +126,7 @@ for (const name of fixtures) {
 
     const state = await page.evaluate(() => ({
       gpuErrors: (window as any).__gpuErrors ?? [],
+      gpuBuffers: (window as any).__gpuBuffers ?? [],
       ctxLog: (window as any).__ctxLog ?? [],
       engine: (document as any).asy?.engine,
     }));
@@ -120,6 +148,40 @@ for (const name of fixtures) {
 
     // 3. No WebGPU validation errors -- this is the coverage naga cannot give.
     expect(state.gpuErrors, 'uncaptured WebGPU errors').toEqual([]);
+
+    // 3b. Every storage buffer fits the limits it was derived from. This is the
+    //     invariant whose absence let an over-limit scene buffer through: the
+    //     allocation succeeds, `createBindGroup()` silently returns an invalid
+    //     object, and every draw fails behind a green gate. Asserting the sizes
+    //     catches it even if a future Dawn stops surfacing the error anywhere.
+    const limits = await page.evaluate(() => {
+      const device = (window as any).__gpuDevice;
+      if (!device) return null;
+      return {
+        maxStorageBufferBindingSize: device.limits.maxStorageBufferBindingSize,
+        maxBufferSize: device.limits.maxBufferSize,
+      };
+    });
+    expect(limits, 'no GPUDevice was created -- did the engine fall back?').not.toBeNull();
+
+    // GPUBufferUsage.STORAGE (spec value), so this selects the scene buffer and
+    // any future storage allocation without hard-coding a label.
+    const GPUBufferUsageSTORAGE = 0x0080;
+    const storageBuffers = state.gpuBuffers.filter(
+      (b: any) => (b.usage & GPUBufferUsageSTORAGE) !== 0
+    );
+    expect(storageBuffers.length, 'the engine allocated no storage buffer').toBeGreaterThan(0);
+    for (const b of storageBuffers) {
+      expect(
+        b.size,
+        `storage buffer "${b.label}" is ${b.size} B, over maxStorageBufferBindingSize ` +
+          `(${limits.maxStorageBufferBindingSize})`
+      ).toBeLessThanOrEqual(limits.maxStorageBufferBindingSize);
+      expect(
+        b.size,
+        `storage buffer "${b.label}" is ${b.size} B, over maxBufferSize (${limits.maxBufferSize})`
+      ).toBeLessThanOrEqual(limits.maxBufferSize);
+    }
 
     // 4. No uncaught JS errors and no console errors.
     expect(pageErrors).toEqual([]);
