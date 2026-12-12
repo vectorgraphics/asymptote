@@ -9,6 +9,7 @@
 
 import type { mat3, mat4 } from "gl-matrix";
 import { WebGLEngine } from "./webgl/webgl";
+import { WebGPUEngine } from "./webgpu/webgpu";
 
 // ---------------------------------------------------------------------------
 // Capabilities
@@ -161,9 +162,17 @@ function readEngineChoice(): EngineChoice {
  *   prefer WebGPU *only* if a real WebGPU engine exists. It does not yet, so
  *   this resolves to the WebGL engine -- the shipped default is unchanged.
  * - `'webgl'`: the WebGL engine.
- * - `'webgpu'`: a WebGPU engine. Not implemented in this refactor; this is the
- *   exact seam the later WebGPU workstream fills in. Until then we log a
- *   warning and fall back to WebGL (never change the shipped default).
+ * - `'webgpu'`: the WebGPU engine. This is an *explicit* opt-in, so it hands
+ *   back a `WebGPUEngine` unconditionally -- which acquires its device in
+ *   `init()` and, if no adapter/device is available, delegates every call to an
+ *   internally-built `WebGLEngine` (decision D0). The factory cannot probe for
+ *   an adapter here, because `requestAdapter()` is async and this function is
+ *   sync, so the fallback necessarily happens at `init()` time.
+ *
+ * `'auto'` is deliberately *not* wired to WebGPU yet: that is the shipped
+ * default, and changing it is the whole of phase 5 (decision D1, behind its own
+ * gate). Until then a page that never sets `engine` keeps getting WebGL, so
+ * Invariant 1 and the WebGL goldens are unaffected by the `'webgpu'` branch.
  *
  * This file is allowed to know the concrete engines; `core/` and `dom/` are
  * not (Invariant 4).
@@ -173,15 +182,10 @@ export function createRenderer(): Renderer {
     case "webgl":
       return new WebGLEngine();
     case "webgpu":
-      // plan: webgpu workstream -- a real WebGPU engine (navigator.gpu, WGSL
-      // shaders, quad-based pixels) will be returned here. Not implemented yet:
-      // fall back to WebGL with a warning (default behavior preserved).
-      console.warn("AsyGL: engine 'webgpu' requested but unavailable; falling back to 'webgl'.");
-      return new WebGLEngine();
+      return new WebGPUEngine();
     case "auto":
     default:
-      // 'auto' prefers WebGPU only when a real WebGPU engine exists; today it
-      // resolves to the WebGL engine (unchanged default).
+      // 'auto' still resolves to the WebGL engine: the default flip is phase 5.
       return new WebGLEngine();
   }
 }

@@ -9,7 +9,7 @@
 
 import { mat4 } from "gl-matrix";
 import { createRenderer, Renderer } from "./engine/renderer";
-import { initIBLOnceEXRLoaderReady } from "./engine/webgl/ibl";
+import { initIBLOnceEXRLoaderReady, shouldBootstrapIBL } from "./engine/webgl/ibl";
 
 // ---------------------------------------------------------------------------
 // Core / DOM imports
@@ -180,12 +180,18 @@ export function webGLStart() {
 
   window.addEventListener("resize", resize, false);
 
-  if (W.ibl && renderer.capabilities.supportsIBL)
+  // Both bootstrap paths are gated on the engine capability, not just `W.ibl`.
+  // The loader builds WebGL textures, so a renderer reporting supportsIBL
+  // false -- WebGPU today -- must never be handed to it. Previously only the
+  // first path consulted the capability, so the second (`Module.EXRLoader`)
+  // would pass a WebGPUEngine straight into the WebGL-only loader.
+  const bootstrapIBL = shouldBootstrapIBL(W.ibl, renderer);
+  if (bootstrapIBL)
     (Module as any).onRuntimeInitialized = async () => {
       await initIBLOnceEXRLoaderReady(renderer);
       redrawScene();
     };
-  if (W.ibl && (Module as any).EXRLoader) {
+  if (bootstrapIBL && (Module as any).EXRLoader) {
     initIBLOnceEXRLoaderReady(renderer).then(() => {
       redrawScene();
     });

@@ -1,0 +1,855 @@
+// AsyGL -- unit tests for the WebGPU engine skeleton (phase 1)
+//
+// The gate here is a *stubbed* `navigator.gpu`, not a real GPU: phase 4 is
+// where real WebGPU rendering is first exercised. These tests pin the three
+// things phase 1 owns:
+//
+//   1. the async/sync seam (D0) -- `init()` is synchronous, the device is
+//      not, and a failed acquisition must hand the canvas to a WebGLEngine
+//      delegate rather than throwing at a caller that cannot await;
+//   2. the clear/present path -- a ready engine records a render pass whose
+//      clear color is `W.background` and submits it on `present()`;
+//   3. the material cap (D2) -- derived from `device.limits`, clamped to a
+//      sane floor, and pure enough to test without a device.
+//
+// Three browser globals are stubbed because the node test environment has
+// none of them: `navigator.gpu`, `GPUTextureUsage`, and the canvas's
+// `"webgpu"` context. Everything else is a hand-rolled fake.
+
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import {
+  WebGPUEngine,
+  materialsFromLimits,
+  MATERIAL_STRIDE_BYTES,
+  MIN_MATERIALS,
+  MAX_MATERIALS,
+} from "../../src/engine/webgpu/webgpu";
+import { WebGLEngine } from "../../src/engine/webgl/webgl";
+import {
+  MAX_LIGHTS,
+  LIGHT_STRIDE_BYTES,
+  sceneBufferSize,
+  CAMERA_UNIFORM_SIZE,
+  CAMERA_BUFFER_SIZE,
+  CAMERA_VIEWPORT_OFFSET,
+  CAMERA_VIEWPORT_SIZE,
+} from "../../src/engine/webgpu/shaders";
+import { W } from "../../src/core/types";
+
+// --- fakes -----------------------------------------------------------------
+
+interface FakePass {
+  descriptor: any;
+  ended: boolean;
+  viewports: number[][];
+  scissors: number[][];
+}
+
+/** A GPUDevice stand-in that records what the engine asked of it. */
+function fakeDevice(limits: Record<string, number> = {}) {
+  const passes: FakePass[] = [];
+  const submitted: unknown[][] = [];
+  // Phase 2 records everything the engine asks the device for, so a test can
+  // assert on the generated shader text and the pipeline descriptors rather
+  // than only on "it did not throw".
+  const shaderModules: any[] = [];
+  const pipelines: any[] = [];
+  const buffers: any[] = [];
+  const bindGroups: any[] = [];
+  const writes: Array<{ buffer: any; offset: number; data: ArrayBuffer; size?: number }> = [];
+  const device: any = {
+    limits: {
+      maxStorageBufferBindingSize: 1 << 20,
+      maxBufferSize: 1 << 28,
+      ...limits,
+    },
+    createCommandEncoder: () => ({
+      beginRenderPass: (descriptor: any) => {
+        const pass: FakePass = {
+          descriptor,
+          ended: false,
+          viewports: [],
+          scissors: [],
+        };
+        passes.push(pass);
+        return {
+          end: () => {
+            pass.ended = true;
+          },
+          setViewport: (...args: number[]) => {
+            pass.viewports.push(args);
+          },
+          setScissorRect: (...args: number[]) => {
+            pass.scissors.push(args);
+          },
+        };
+      },
+      finish: () => ({ marker: "commandBuffer" }),
+    }),
+    createTexture: (descriptor: any) => ({
+      descriptor,
+      destroy: vi.fn(),
+      createView: () => ({ marker: "textureView" }),
+    }),
+    createShaderModule: (descriptor: any) => {
+      const module = { descriptor, marker: "shaderModule" };
+      shaderModules.push(module);
+      return module;
+    },
+    createBindGroupLayout: (descriptor: any) => ({ descriptor, marker: "bindGroupLayout" }),
+    createPipelineLayout: (descriptor: any) => ({ descriptor, marker: "pipelineLayout" }),
+    createRenderPipeline: (descriptor: any) => {
+      const pipeline = { descriptor, marker: "renderPipeline" };
+      pipelines.push(pipeline);
+      return pipeline;
+    },
+    createBuffer: (descriptor: any) => {
+      const buffer = { descriptor, destroy: vi.fn(), marker: "buffer" };
+      buffers.push(buffer);
+      return buffer;
+    },
+    createBindGroup: (descriptor: any) => {
+      const group = { descriptor, marker: "bindGroup" };
+      bindGroups.push(group);
+      return group;
+    },
+    createSampler: (descriptor: any) => ({ descriptor, marker: "sampler" }),
+    queue: {
+      submit: (buffers: unknown[]) => {
+        submitted.push(buffers);
+      },
+      writeBuffer: (
+        buffer: any,
+        offset: number,
+        data: ArrayBuffer,
+        dataOffset = 0,
+        size?: number
+      ) => {
+        writes.push({ buffer, offset, data, size });
+      },
+    },
+    destroy: vi.fn(),
+  };
+  return { device, passes, submitted, shaderModules, pipelines, buffers, bindGroups, writes };
+}
+
+/** A canvas whose only context is the fake WebGPU one. */
+function fakeCanvas(device: any, width = 100, height = 50) {
+  const configured: any[] = [];
+  const context: any = {
+    configure: (config: any) => {
+      configured.push(config);
+    },
+    unconfigure: vi.fn(),
+    getCurrentTexture: () => ({ createView: () => ({ marker: "surfaceView" }) }),
+  };
+  // Model the HTML canvas rule that makes the D0 fallback ordering load
+  // bearing: a canvas hands out exactly ONE context type for its whole
+  // lifetime, and `getContext` for any other type returns null forever after.
+  // The real failure this encodes: once "webgpu" is requested, a WebGL
+  // delegate can never draw on that canvas.
+  let claimed: string | null = null;
+  const getContext = (id: string) => {
+    if (claimed === null) claimed = id;
+    if (claimed !== id) return null;
+    return id === "webgpu" ? context : null;
+  };
+  const canvas: any = {
+    width,
+    height,
+    getContext,
+    /** Which context type now owns this canvas (null if untouched). */
+    get claimedBy() {
+      return claimed;
+    },
+  };
+  return { canvas, context, configured };
+}
+
+/** Let every pending microtask (and the timers behind them) drain, so a
+ *  fire-and-forget `init()` has certainly finished by the time we assert. */
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// --- navigator.gpu / GPUTextureUsage stubbing ------------------------------
+
+// The engine names usage flags and stage bits symbolically, exactly as the
+// spec does (`GPUBufferUsage.UNIFORM`, `GPUShaderStage.VERTEX | ...`), so the
+// browser globals have to exist for those expressions to evaluate. Real spec
+// values, so a test that asserts on a combined flag is meaningful.
+const GPU_BUFFER_USAGE = {
+  MAP_READ: 0x0001,
+  MAP_WRITE: 0x0002,
+  COPY_SRC: 0x0004,
+  COPY_DST: 0x0008,
+  INDEX: 0x0010,
+  VERTEX: 0x0020,
+  UNIFORM: 0x0040,
+  STORAGE: 0x0080,
+  INDIRECT: 0x0100,
+  QUERY_RESOLVE: 0x0200,
+};
+
+const GPU_TEXTURE_USAGE = {
+  COPY_SRC: 0x01,
+  COPY_DST: 0x02,
+  TEXTURE_BINDING: 0x04,
+  STORAGE_BINDING: 0x08,
+  RENDER_ATTACHMENT: 0x10,
+};
+
+const GPU_SHADER_STAGE = { NONE: 0, VERTEX: 0x10, FRAGMENT: 0x20, COMPUTE: 0x40 };
+
+const STUBBED_GLOBALS = ["navigator", "GPUBufferUsage", "GPUTextureUsage", "GPUShaderStage"];
+
+const realGlobals = new Map<string, PropertyDescriptor | undefined>();
+
+function stubGPU(gpu: any) {
+  for (const name of STUBBED_GLOBALS) {
+    if (!realGlobals.has(name)) {
+      realGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    }
+  }
+  Object.defineProperty(globalThis, "navigator", {
+    value: { gpu },
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "GPUBufferUsage", {
+    value: GPU_BUFFER_USAGE,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "GPUTextureUsage", {
+    value: GPU_TEXTURE_USAGE,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis, "GPUShaderStage", {
+    value: GPU_SHADER_STAGE,
+    configurable: true,
+    writable: true,
+  });
+}
+
+function restoreGlobals() {
+  for (const name of STUBBED_GLOBALS) {
+    const descriptor = realGlobals.get(name);
+    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+    else delete (globalThis as any)[name];
+  }
+  realGlobals.clear();
+}
+
+// --- tests -----------------------------------------------------------------
+
+const background = [0.25, 0.5, 0.75, 1];
+
+beforeEach(() => {
+  W.background = background;
+  // The delegate path constructs a real WebGLEngine; stub its init so the
+  // test asserts *forwarding*, not WebGL context creation.
+  vi.spyOn(WebGLEngine.prototype, "init").mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  restoreGlobals();
+  // `W` is module-global state shared with the rest of the suite.
+  W.background = [];
+});
+
+describe("materialsFromLimits (D2: derive the cap, don't hard-code it)", () => {
+  const LIGHTS = MAX_LIGHTS * LIGHT_STRIDE_BYTES;
+
+  it("scales with the storage-buffer limit", () => {
+    // Both limits sit below the point where MAX_MATERIALS clamps, so this
+    // measures the scaling itself. Clamping is covered separately below.
+    const big = materialsFromLimits({ maxStorageBufferBindingSize: 1 << 15 });
+    const small = materialsFromLimits({ maxStorageBufferBindingSize: 1 << 12 });
+    expect(small).toBeLessThan(big);
+    expect(big).toBe(((1 << 15) - LIGHTS) / MATERIAL_STRIDE_BYTES);
+    expect(small).toBe(((1 << 12) - LIGHTS) / MATERIAL_STRIDE_BYTES);
+  });
+
+  it("is bounded by whichever limit is tighter", () => {
+    // maxBufferSize is the floor: a small one caps even a large storage
+    // binding, because the payload has to fit in a real buffer too.
+    expect(
+      materialsFromLimits({
+        maxStorageBufferBindingSize: 1 << 20,
+        maxBufferSize: 1 << 12,
+      })
+    ).toBe(((1 << 12) - LIGHTS) / MATERIAL_STRIDE_BYTES);
+  });
+
+  it("never returns below the sane minimum", () => {
+    expect(materialsFromLimits({ maxStorageBufferBindingSize: 64 })).toBe(MIN_MATERIALS);
+    expect(materialsFromLimits({ maxStorageBufferBindingSize: 1, maxBufferSize: 1 })).toBe(
+      MIN_MATERIALS
+    );
+  });
+
+  it("falls back to the minimum when limits are missing or unusable", () => {
+    expect(materialsFromLimits(null)).toBe(MIN_MATERIALS);
+    expect(materialsFromLimits(undefined)).toBe(MIN_MATERIALS);
+    expect(materialsFromLimits({})).toBe(MIN_MATERIALS);
+    expect(materialsFromLimits({ maxStorageBufferBindingSize: 0, maxBufferSize: 0 })).toBe(
+      MIN_MATERIALS
+    );
+  });
+
+  it("uses one limit when the other is absent", () => {
+    expect(
+      materialsFromLimits({ maxStorageBufferBindingSize: 0, maxBufferSize: 1 << 12 })
+    ).toBe(((1 << 12) - LIGHTS) / MATERIAL_STRIDE_BYTES);
+  });
+
+  it("honors a custom stride", () => {
+    // Reserve nothing here so the arithmetic isolates the stride.
+    expect(materialsFromLimits({ maxStorageBufferBindingSize: 1000 }, 100, 0)).toBe(10);
+  });
+
+  // --- the regression this function caused ---------------------------------
+  //
+  // Budgeting the whole binding limit for materials put the light array on
+  // top of it, so the scene buffer exceeded the very limit the cap was
+  // derived from. `createBindGroup()` then returned an invalid object
+  // without throwing, the engine reached `ready`, and every draw failed.
+  // These assert the *invariant* -- the buffer the engine will actually
+  // allocate fits the limit -- rather than just the quotient.
+  it("leaves the light payload inside the limit it derived from", () => {
+    for (const limit of [1 << 12, 1 << 16, 1 << 20, 134217728]) {
+      const n = materialsFromLimits({ maxStorageBufferBindingSize: limit });
+      expect(sceneBufferSize(n, MAX_LIGHTS)).toBeLessThanOrEqual(limit);
+    }
+  });
+
+  it("stays inside Chrome's 128 MiB storage-binding limit", () => {
+    // The exact device limit that broke a real browser. Chrome reports
+    // maxStorageBufferBindingSize = 134217728; the old code returned
+    // 2097152 materials and allocated 134219776 B -- 2048 B over.
+    const CHROME = 134217728;
+    const n = materialsFromLimits({
+      maxStorageBufferBindingSize: CHROME,
+      maxBufferSize: 268435456,
+    });
+    expect(n).toBeLessThanOrEqual(MAX_MATERIALS);
+    expect(sceneBufferSize(n, MAX_LIGHTS)).toBeLessThanOrEqual(CHROME);
+    expect(sceneBufferSize(n, MAX_LIGHTS)).toBeLessThanOrEqual(268435456);
+  });
+
+  it("never exceeds the allocation ceiling, however large the device", () => {
+    // The limit answers "how much *could* we hold"; the ceiling answers "how
+    // much should we allocate at init". A 1 GiB adapter must not buy a
+    // 16-million-material buffer.
+    expect(materialsFromLimits({ maxStorageBufferBindingSize: 1 << 30 })).toBe(MAX_MATERIALS);
+    expect(sceneBufferSize(MAX_MATERIALS, MAX_LIGHTS)).toBe(
+      MAX_MATERIALS * MATERIAL_STRIDE_BYTES + LIGHTS
+    );
+  });
+
+  it("holds the floor on a limit too small for the lights", () => {
+    expect(materialsFromLimits({ maxStorageBufferBindingSize: LIGHTS })).toBe(MIN_MATERIALS);
+  });
+});
+
+describe("WebGPUEngine.init: the async/sync seam (D0)", () => {
+  it("configures the surface and records a pass clearing to W.background", async () => {
+    const { device, passes } = fakeDevice();
+    const { canvas, configured } = fakeCanvas(device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    // Synchronous by contract: `webGLStart()` calls this inline.
+    engine.init(canvas, false);
+    expect(WebGLEngine.prototype.init).not.toHaveBeenCalled();
+
+    await flush();
+
+    expect(configured).toHaveLength(1);
+    expect(configured[0].device).toBe(device);
+    // The stub exposes no `getPreferredCanvasFormat`, so this is the engine's
+    // documented fallback -- NOT an `-srgb` variant, which Chromium/Dawn
+    // rejects as a canvas context format.
+    expect(configured[0].format).toBe("bgra8unorm");
+    expect(configured[0].alphaMode).toBe("opaque");
+
+    engine.beginFrame();
+    expect(passes).toHaveLength(1);
+    expect(passes[0].descriptor.colorAttachments[0].clearValue).toEqual({
+      r: background[0],
+      g: background[1],
+      b: background[2],
+      a: background[3],
+    });
+    expect(passes[0].descriptor.colorAttachments[0].loadOp).toBe("clear");
+    // Depth is cleared too -- the analog of gl.clear(COLOR | DEPTH).
+    expect(passes[0].descriptor.depthStencilAttachment.depthLoadOp).toBe("clear");
+  });
+
+  it("applies the centered sub-rectangle as dynamic viewport state", async () => {
+    const { device, passes } = fakeDevice();
+    // Backing store is larger than the logical size (DPR scaling), so the
+    // drawn region has to be centered rather than stretched.
+    const { canvas } = fakeCanvas(device, 348, 402);
+    W.canvasWidth = 348;
+    W.canvasHeight = 300;
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    engine.setViewport();
+    engine.beginFrame();
+
+    const [x, y, width, height] = passes[0].viewports[0];
+    expect(width).toBe(348);
+    expect(height).toBe(300);
+    expect(x).toBe(0);
+    expect(y).toBe(51); // (402 - 300) / 2
+    // Scissor stays full-canvas, matching gl.scissor(0, 0, w, h).
+    expect(passes[0].scissors[0]).toEqual([0, 0, 348, 402]);
+  });
+
+  it("writes the viewport pair into the camera buffer for points-as-quads", async () => {
+    // `vertex_points` needs the drawn size to turn a point's `width`
+    // (gl_PointSize semantics: framebuffer pixels) into an NDC extent, and
+    // WGSL has no viewport builtin. The orchestrator calls setViewport()
+    // before beginFrame() every frame, so the pair is never a frame stale.
+    const { device, writes } = fakeDevice();
+    const { canvas } = fakeCanvas(device, 348, 402);
+    W.canvasWidth = 348;
+    W.canvasHeight = 300;
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+    writes.length = 0;
+
+    engine.setViewport();
+
+    expect(writes).toHaveLength(1);
+    expect(writes[0].offset).toBe(CAMERA_VIEWPORT_OFFSET);
+    expect(writes[0].size).toBe(CAMERA_VIEWPORT_SIZE);
+    const f32 = new Float32Array(writes[0].data, 0, 2);
+    // The drawn rectangle, not the 402px backing store: NDC spans exactly this
+    // many pixels once the pass viewport is applied, which is what makes a
+    // point of `width` pixels land `width` pixels wide.
+    expect(f32[0]).toBe(348);
+    expect(f32[1]).toBe(300);
+  });
+
+  it("submits the command buffer on present()", async () => {
+    const { device, passes, submitted } = fakeDevice();
+    const { canvas } = fakeCanvas(device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    engine.beginFrame();
+    engine.present();
+
+    expect(passes[0].ended).toBe(true);
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]).toEqual([{ marker: "commandBuffer" }]);
+  });
+
+  it("releases the device, depth texture and context on dispose()", async () => {
+    const { device } = fakeDevice();
+    const { canvas, context } = fakeCanvas(device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+    engine.dispose();
+
+    expect(device.destroy).toHaveBeenCalled();
+    expect(context.unconfigure).toHaveBeenCalled();
+  });
+
+  it("delegates to WebGLEngine and warns once when no adapter exists", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { canvas } = fakeCanvas(null);
+    stubGPU({ requestAdapter: async () => null });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, true);
+    await flush();
+
+    expect(WebGLEngine.prototype.init).toHaveBeenCalledTimes(1);
+    expect(WebGLEngine.prototype.init).toHaveBeenCalledWith(canvas, true);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/webgpu/i);
+  });
+
+  it("delegates to WebGLEngine and warns once when requestDevice rejects", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { canvas } = fakeCanvas(null);
+    stubGPU({
+      requestAdapter: async () => ({
+        requestDevice: async () => {
+          throw new Error("device lost");
+        },
+      }),
+    });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    expect(WebGLEngine.prototype.init).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/device lost/);
+  });
+
+  it("delegates when navigator.gpu is missing entirely", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { canvas } = fakeCanvas(null);
+    stubGPU(undefined);
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    expect(WebGLEngine.prototype.init).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("warns only once even if a later call also fails over", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { canvas } = fakeCanvas(null);
+    stubGPU({ requestAdapter: async () => null });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+    // Forcing the fallback path a second time must not double-warn.
+    (engine as any).fallbackToWebGL(new Error("again"));
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  // --- phase 4: the two bugs real pixels exposed ---------------------------
+
+  it("configures with the platform's preferred canvas format, not a hardcoded one", async () => {
+    const { device } = fakeDevice();
+    const { canvas, configured } = fakeCanvas(device);
+    // A platform that reports a format different from the fallback: if the
+    // engine ignored this and used its own constant, the assertion below fails.
+    stubGPU({
+      requestAdapter: async () => ({ requestDevice: async () => device }),
+      getPreferredCanvasFormat: () => "rgba8unorm",
+    });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    expect(configured).toHaveLength(1);
+    expect(configured[0].format).toBe("rgba8unorm");
+  });
+
+  it("never configures an -srgb canvas format (Chromium/Dawn rejects those)", async () => {
+    const { device } = fakeDevice();
+    const { canvas, configured } = fakeCanvas(device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    expect(configured).toHaveLength(1);
+    for (const c of configured) {
+      expect(String(c.format)).not.toMatch(/-srgb$/);
+    }
+  });
+
+  it("does not claim the canvas before program creation can fail", async () => {
+    // The HTML canvas hands out exactly one context type for life, so the D0
+    // WebGL fallback is only reachable *before* getContext("webgpu"). Program
+    // creation is the expensive fallible step; it must run first, or the
+    // fallback would hand a permanently-claimed canvas to WebGL and draw
+    // nothing. This is the bug that made the first real render come out blank.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { device } = fakeDevice();
+    // Fail the expensive, fallible step that must run before the canvas is touched.
+    device.createShaderModule = () => {
+      throw new Error("WGSL rejected");
+    };
+    const { canvas } = fakeCanvas(device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    // Fell back ...
+    expect(WebGLEngine.prototype.init).toHaveBeenCalledWith(canvas, false);
+    expect(warn).toHaveBeenCalledTimes(1);
+    // ... without ever claiming the canvas for webgpu, so the delegate can draw.
+    expect(canvas.claimedBy).toBeNull();
+  });
+
+  it("reports loudly instead of promising a fallback it cannot deliver", async () => {
+    // A configure() failure happens *after* the canvas is claimed, so the D0
+    // delegate is impossible. Warning "falling back to 'webgl'" would be a
+    // lie that renders a blank frame; the engine must say it cannot recover.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { device } = fakeDevice();
+    const { canvas, context } = fakeCanvas(device);
+    context.configure = () => {
+      throw new Error("Unsupported canvas context format");
+    };
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toMatch(/cannot fall back/i);
+    // The misleading promise must not be made.
+    expect(warn).not.toHaveBeenCalled();
+    expect(engine.isDelegated).toBe(false);
+  });
+});
+
+describe("WebGPUEngine before the device resolves", () => {
+  it("no-ops every Renderer method instead of throwing", () => {
+    // An adapter that never settles leaves the engine neither ready nor
+    // delegated -- the exact window the first frames land in.
+    stubGPU({ requestAdapter: () => new Promise(() => {}) });
+
+    const { canvas } = fakeCanvas(null);
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+
+    expect(() => {
+      engine.resize(10, 10);
+      engine.setViewport();
+      engine.beginFrame();
+      engine.setCamera(null, null, null);
+      engine.setScene([], [], 0, false, false);
+      engine.setIBLMaps([], null, null);
+      engine.beginTransparentSort();
+      engine.endTransparentSort();
+      engine.drawBatch(null, "material", "fill");
+      engine.present();
+      engine.dispose();
+    }).not.toThrow();
+
+    // Nothing was drawn or submitted while the device was pending.
+    expect(WebGLEngine.prototype.init).not.toHaveBeenCalled();
+  });
+
+  it("does not throw when called before init() at all", () => {
+    const engine = new WebGPUEngine();
+    expect(() => {
+      engine.setViewport();
+      engine.beginFrame();
+      engine.present();
+      engine.dispose();
+    }).not.toThrow();
+  });
+});
+
+describe("WebGPUEngine capabilities", () => {
+  it("declares the WebGPU shape up front", () => {
+    const engine = new WebGPUEngine();
+    expect(engine.capabilities.supportsPointSprites).toBe(false);
+    expect(engine.capabilities.supportsIBL).toBe(false);
+    expect(engine.capabilities.indexType).toBe("uint32");
+    expect(engine.capabilities.maxMaterials).toBe(MIN_MATERIALS);
+  });
+
+  it("replaces the provisional cap with the hardware-derived one", async () => {
+    const maxStorageBufferBindingSize = 1 << 16;
+    const { device } = fakeDevice({ maxStorageBufferBindingSize });
+    const { canvas } = fakeCanvas(device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    expect(engine.capabilities.maxMaterials).toBe(
+      materialsFromLimits({ maxStorageBufferBindingSize })
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2: programs, buffers, and the uniform writes
+// ---------------------------------------------------------------------------
+
+/** Drive an engine to the ready state against a fresh fake device. */
+async function readyEngine(limits: Record<string, number> = {}) {
+  const fake = fakeDevice(limits);
+  const { canvas } = fakeCanvas(fake.device);
+  stubGPU({ requestAdapter: async () => ({ requestDevice: async () => fake.device }) });
+  const engine = new WebGPUEngine();
+  engine.init(canvas, false);
+  await flush();
+  return { engine, ...fake };
+}
+
+const bufferByLabel = (buffers: any[], label: string) =>
+  buffers.find((b) => b.descriptor.label === label);
+
+describe("WebGPUEngine phase 2: programs and buffers at init", () => {
+  it("compiles both stages and builds the nine pipeline variants", async () => {
+    // Phase 3 raised this from four: topology and depth-write state are frozen
+    // per pipeline, so the four programs expand to nine variants (fill and
+    // line-list for material/color/transparent, the points quad pipeline, and
+    // the depth-write-off pair for the transparent pass).
+    const { shaderModules, pipelines, buffers, bindGroups } = await readyEngine();
+    expect(shaderModules).toHaveLength(2);
+    expect(pipelines).toHaveLength(9);
+    expect(bindGroups).toHaveLength(1);
+    // camera + scene only. Per-batch buffers are allocated lazily by
+    // `drawBatch`, so init still allocates exactly these two.
+    expect(buffers).toHaveLength(2);
+    expect(bufferByLabel(buffers, "asygl-camera")).toBeDefined();
+    expect(bufferByLabel(buffers, "asygl-scene")).toBeDefined();
+  });
+
+  it("bakes the hardware-derived cap into the WGSL it compiles", async () => {
+    // D2 end to end: the cap comes from device.limits, and the generated
+    // module text must carry that same number as NMATERIALS.
+    const maxStorageBufferBindingSize = 1 << 16;
+    const { shaderModules } = await readyEngine({ maxStorageBufferBindingSize });
+    const expected = materialsFromLimits({ maxStorageBufferBindingSize });
+    expect(shaderModules[0].descriptor.code).toContain(
+      `const NMATERIALS: u32 = ${expected}u;`
+    );
+  });
+
+  it("allocates the scene buffer for the cap plus the light capacity", async () => {
+    const maxStorageBufferBindingSize = 1 << 16;
+    const { buffers } = await readyEngine({ maxStorageBufferBindingSize });
+    const nmaterials = materialsFromLimits({ maxStorageBufferBindingSize });
+    const scene = bufferByLabel(buffers, "asygl-scene");
+    expect(scene.descriptor.size).toBe(
+      nmaterials * MATERIAL_STRIDE_BYTES + MAX_LIGHTS * LIGHT_STRIDE_BYTES
+    );
+    // The allocation must fit the limit it was derived from -- this is the
+    // assertion whose absence let a 128 MiB+2048 B buffer through.
+    expect(scene.descriptor.size).toBeLessThanOrEqual(maxStorageBufferBindingSize);
+    // UNIFORM for the camera, STORAGE for the scene; both rewritten per frame.
+    expect(bufferByLabel(buffers, "asygl-camera").descriptor.usage).toBe(
+      GPU_BUFFER_USAGE.UNIFORM | GPU_BUFFER_USAGE.COPY_DST
+    );
+    expect(scene.descriptor.usage).toBe(GPU_BUFFER_USAGE.STORAGE | GPU_BUFFER_USAGE.COPY_DST);
+  });
+
+  it("binds all eight layout entries, IBL placeholders included", async () => {
+    const { bindGroups } = await readyEngine();
+    expect(bindGroups[0].descriptor.entries).toHaveLength(8);
+  });
+
+  it("falls back to WebGL when program creation fails", async () => {
+    // A device that cannot compile these modules cannot render through them
+    // either, so the D0 fallback is the right answer here too.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { device } = fakeDevice();
+    device.createShaderModule = () => {
+      throw new Error("WGSL rejected");
+    };
+    const { canvas } = fakeCanvas(device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    expect(WebGLEngine.prototype.init).toHaveBeenCalledWith(canvas, false);
+    expect(warn.mock.calls[0][0]).toMatch(/WGSL rejected/);
+    // The half-built device is released rather than leaked.
+    expect(device.destroy).toHaveBeenCalled();
+  });
+});
+
+describe("WebGPUEngine phase 2: setCamera / setScene write the uniforms", () => {
+  const projView = () => {
+    const m = new Float32Array(16);
+    m[0] = m[5] = m[10] = m[15] = 1;
+    return m;
+  };
+
+  it("writes the 192-byte camera payload into the 208-byte buffer", async () => {
+    const { engine, writes, buffers } = await readyEngine();
+    // Phase 3 appended `viewport: vec2<f32>` to the WGSL `Camera` struct, so
+    // the *allocation* grew to CAMERA_BUFFER_SIZE while `packCamera` still
+    // fills only the 192-byte matrix+flags prefix. `setViewport` writes the
+    // pair separately at CAMERA_VIEWPORT_OFFSET.
+    expect(CAMERA_BUFFER_SIZE).toBe(208);
+    expect(bufferByLabel(buffers, "asygl-camera").descriptor.size).toBe(CAMERA_BUFFER_SIZE);
+
+    engine.setCamera(projView() as any, projView() as any, new Float32Array(9) as any);
+    expect(writes).toHaveLength(1);
+    expect(writes[0].offset).toBe(0);
+    expect(CAMERA_UNIFORM_SIZE).toBe(192);
+    expect(writes[0].data.byteLength).toBe(CAMERA_UNIFORM_SIZE);
+  });
+
+  it("writes the scene payload and refreshes the 12 flag bytes", async () => {
+    const { engine, writes } = await readyEngine();
+    const materials = [
+      {
+        diffuse: [1, 0, 0, 1],
+        emissive: [0, 0, 0, 1],
+        specular: [1, 1, 1, 0],
+        shininess: 10,
+        metallic: 0,
+        fresnel0: 0.5,
+        lightOn: true,
+      },
+    ];
+    const lights = [{ direction: [0, 1, 0], color: [1, 1, 1] }];
+
+    engine.setScene(lights as any, materials as any, 1, false, true);
+
+    expect(writes).toHaveLength(2);
+    // First: the material/light payload at offset 0.
+    expect(writes[0].offset).toBe(0);
+    const f32 = new Float32Array(writes[0].data);
+    expect(Array.from(f32.slice(0, 4))).toEqual([1, 0, 0, 1]);
+    // Second: the runtime flags, clamped into the camera buffer.
+    expect(writes[1].offset).toBe(176);
+    expect(writes[1].size).toBe(12);
+    const flags = new Uint32Array(writes[1].data, 0, 3);
+    expect(flags[0]).toBe(1); // nlights
+    expect(flags[1]).toBe(0); // ibl
+    expect(flags[2]).toBe(1); // orthographic
+  });
+
+  it("carries the scene flags into the next setCamera", async () => {
+    // The orchestrator calls setCamera *before* setScene, so without this the
+    // flags would lag a frame behind an orthographic toggle.
+    const { engine, writes } = await readyEngine();
+    engine.setScene([], [], 3, true, false);
+    engine.setCamera(projView() as any, projView() as any, new Float32Array(9) as any);
+
+    const cameraWrite = writes[writes.length - 1];
+    const u32 = new Uint32Array(cameraWrite.data);
+    expect(u32[176 / 4]).toBe(3);
+    expect(u32[180 / 4]).toBe(1); // ibl
+    expect(u32[184 / 4]).toBe(0);
+  });
+
+  it("no-ops before the device resolves", () => {
+    stubGPU({ requestAdapter: () => new Promise(() => {}) });
+    const { canvas } = fakeCanvas(null);
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    expect(() => {
+      engine.setCamera(null as any, null as any, null as any);
+      engine.setScene([], [], 0, false, false);
+    }).not.toThrow();
+  });
+});

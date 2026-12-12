@@ -18,6 +18,7 @@
     "test:contract": "vitest run tests/contract",
     "test:boundary": "vitest run tests/arch",
     "test:golden": "playwright test",
+    "test:webgpu": "playwright test --config playwright.webgpu.config.ts",
     "gate": "npm run typecheck && npm run test && npm run test:boundary && npm run test:golden && npm run lint"
   },
   "devDependencies": {
@@ -25,9 +26,11 @@
     "@playwright/test": "^1.65.2",
     "@typescript-eslint/eslint-plugin": "^8.34.1",
     "@typescript-eslint/parser": "^8.34.1",
+    "@webgpu/types": "^0.1.74",
     "esbuild": "^0.28.1",
     "eslint": "^9.0.0",
     "jsdom": "^31.0.1",
+    "naga-wasm": "^31.1.0",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.34.1",
     "vitest": "^5.1.2"

@@ -15,6 +15,27 @@ import { getReq, decodeEXR } from "../../dom/ibl-fetch";
 // the shaders as ROUGHNESS_STEP_COUNT).
 export const roughnessStepCount = 8;
 
+/**
+ * Whether the IBL bootstrap may run for `renderer`.
+ *
+ * `initIBLOnceEXRLoaderReady` fetches and decodes the EXR maps and hands them
+ * to the renderer's `setIBLMaps`, but the texture construction behind that is
+ * WebGL-only (`buildIBLTextures` needs a `gl` context). A `WebGPUEngine`
+ * reports `supportsIBL: false`, so the orchestrator's gate has to consult the
+ * capability and not merely `W.ibl` -- otherwise a page with `ibl` on and no
+ * WebGPU IBL would hand a renderer the loader cannot serve.
+ *
+ * Extracted as a pure predicate so the gate is unit-testable without a DOM,
+ * a GL context or a device.
+ */
+export function shouldBootstrapIBL(
+  iblEnabled: boolean,
+  renderer: { capabilities: { supportsIBL: boolean } }
+): boolean {
+  return iblEnabled && renderer.capabilities.supportsIBL;
+}
+
+
 /** Create a single IBL texture (RGB16F, LINEAR) at the given texture unit. */
 function createTexture(gl, tex: TexData, textureNumber: number, fmt = gl.RGB16F) {
   let texID = gl.createTexture();

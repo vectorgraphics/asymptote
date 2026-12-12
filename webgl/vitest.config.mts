@@ -1,14 +1,18 @@
 
 import { defineConfig, Plugin } from 'vitest/config';
 
-// Simple plugin to load .glsl files as raw text (matching esbuild's
-// --loader:.glsl=text behavior).
-function glslLoader(): Plugin {
+// Simple plugin to load shader source files as raw text, mirroring the
+// esbuild --loader:.glsl=text / --loader:.wgsl=text flags used by the build
+// (build-scripts/build-asygl). One plugin covers both extensions so the test
+// and bundle loaders cannot drift apart.
+const SHADER_EXTENSIONS = ['.glsl', '.wgsl'];
+
+function shaderLoader(): Plugin {
   return {
-    name: 'glsl-loader',
+    name: 'shader-loader',
     enforce: 'pre',
     load(id) {
-      if (id.endsWith('.glsl')) {
+      if (SHADER_EXTENSIONS.some((ext) => id.endsWith(ext))) {
         const fs = require('fs');
         return { code: `export default ${JSON.stringify(fs.readFileSync(id, 'utf-8'))}` };
       }
@@ -17,7 +21,7 @@ function glslLoader(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [glslLoader()],
+  plugins: [shaderLoader()],
   test: {
     projects: [
       {
