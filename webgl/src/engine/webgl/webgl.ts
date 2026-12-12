@@ -87,11 +87,13 @@ export class WebGLEngine implements Renderer {
       this.initEngineShaders();
     }
 
-    // OES_element_index_uint is WebGL1-only (it is a core feature in WebGL2,
-    // where getExtension returns null -- matching the legacy behavior of
-    // using uint16 indices in WebGL2).
+    // OES_element_index_uint is a WebGL1 extension; 32-bit indices are core in
+    // WebGL2, so getExtension correctly returns null there. Reporting uint16
+    // for a WebGL2 context would silently truncate every index to Uint16
+    // (new Uint16Array([70000]) wraps to 4464), capping scenes at 65536
+    // vertices -- so ask the context, not the extension.
     let indexExt = this.gl.getExtension("OES_element_index_uint");
-    this.capabilities.indexType = indexExt ? "uint32" : "uint16";
+    this.capabilities.indexType = this.isWebGL2 || indexExt ? "uint32" : "uint16";
 
     // IBL needs the WebGL2 texture formats (the legacy W.ibl forced webgl2).
     this.capabilities.supportsIBL = this.isWebGL2;
