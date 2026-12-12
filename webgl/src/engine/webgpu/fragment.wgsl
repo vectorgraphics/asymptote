@@ -34,25 +34,27 @@
 // engine to know whether a batch is double-sided, which core does not carry.
 //
 // ---------------------------------------------------------------------------
-// IBL -- the 2D array texture, not textureLod
+// IBL -- a real mipmap chain, sampled at an explicit LOD
 // ---------------------------------------------------------------------------
-// WebGL uploads the 9 environment images (refl0.exr ... refl8w.exr) as *mip
-// levels 0..8 of one texture* and samples with
-// `textureLod(reflImgSampler, coord, roughness*ROUGHNESS_STEP_COUNT)`. Those
-// levels are not a real mipmap chain -- level j is a distinct image -- and
-// WebGPU will not accept that: mip levels of a `GPUTexture` must be derived
-// from the same image, and `textureLod` selects by size, not by "which image
-// did I put there".
+// WebGL uploads the 9 environment images (refl0.exr, refl1w.exr ... refl8w.exr)
+// as *mip levels 0..8 of one texture_2D* and samples with
+// `textureLod(reflImgSampler, coord, roughness*ROUGHNESS_STEP_COUNT)`.
 //
-// The faithful analog is a 2D **array** texture with one layer per roughness
-// level, plus an explicit layer index (see `iblColor` below). Porting
-// `IBLColor` verbatim with `textureLod` would look faithful and be wrong.
+// Phase 6 measured those assets instead of assuming, and they really are a
+// mipmap pyramid: level `j` is `1024/2^j x 512/2^j`, so level 8 is 4x2 (the
+// `w` files are the WebGL-variant set; the plain `reflN.exr` set is for the
+// Vulkan/OpenGL path and is uniformly 1024x512). That makes them valid mip
+// levels of a single `texture_2d`, which is what this shader binds -- the
+// faithful analog of the GLSL path, LOD selection and all.
 //
-// Scope: `capabilities.supportsIBL` is still `false` (phase 1 set it so on
-// purpose, the orchestrator gates IBL on it, and all seven golden fixtures run
-// with `ibl=false`). So this path is ported and bound, but nothing uploads
-// real pixels to it yet -- `setIBLMaps` and the capability flip are phase 4.
-// The placeholders exist so the bind group is valid either way.
+// The earlier plan was to use a `texture_2d_array` with one layer per roughness
+// step. That is the right shape for the *desktop* assets (11 uniformly sized
+// images, which is why the C++ renderer packs them into a 3D texture) but not
+// for these: an array requires every layer to share a size, so each of the nine
+// levels would have to be padded up to 1024x512 -- ~36 MiB where the pyramid
+// needs 5.3. Sampling by layer index would also discard the inter-level
+// blending `LINEAR_MIPMAP_LINEAR` + `textureLod` gives the GLSL path.
+
 
 struct Camera {
   projView: mat4x4<f32>,
@@ -92,8 +94,9 @@ struct SceneBuffer {
 @group(0) @binding(2) var reflBRDFSampler: sampler;
 @group(0) @binding(3) var diffuseSampler: sampler;
 @group(0) @binding(4) var reflImgSampler: sampler;
-/// One layer per roughness level (see the header note above).
-@group(0) @binding(5) var reflImg: texture_2d_array<f32>;
+/// The reflection environment: one mip level per roughness step, sampled at an
+/// explicit LOD (see the header note above).
+@group(0) @binding(5) var reflImg: texture_2d<f32>;
 @group(0) @binding(6) var diffuseMap: texture_2d<f32>;
 @group(0) @binding(7) var brdfMap: texture_2d<f32>;
 
@@ -157,7 +160,8 @@ fn materialAt(index: i32) -> Material {
 }
 
 // ---------------------------------------------------------------------------
-// IBL (ported; inert until phase 4 uploads real maps)
+// IBL (real pixels since phase 6; the maps are 1x1 placeholders until
+// setIBLMaps() replaces them, which is why this path is gated on `camera.ibl`)
 // ---------------------------------------------------------------------------
 
 /// (x,y,z) -> (r, theta, phi).
@@ -192,12 +196,23 @@ fn iblColor(s: Surface, viewDir: vec3<f32>) -> vec3<f32> {
   let reflectVec = normalize(reflect(-viewDir, normal));
   let reflCoord = normalizedAngle(reflectVec);
 
-  // The array-layer lookup that replaces `textureLod` -- see the header note.
-  // GLSL passed `roughness*ROUGHNESS_STEP_COUNT` as a *float LOD*; here the
-  // same value selects a discrete layer, clamped to the layers that exist.
-  let layerF = clamp(s.roughness * ROUGHNESS_STEP_COUNT, 0.0, f32(ROUGHNESS_LEVELS - 1u));
-  let layer = u32(layerF);
-  let iblRefl = textureSampleLevel(reflImg, reflImgSampler, reflCoord, layer, 0.0).rgb;
+  // The direct analog of the GLSL `textureLod(reflImgSampler, reflCoord,
+  // roughness*ROUGHNESS_STEP_COUNT)`. `textureSampleLevel` takes a *float* LOD
+  // and interpolates between the two mip levels straddling it, which is what
+  // `LINEAR_MIPMAP_LINEAR` + `textureLod` did on the GL path -- that blending is
+  // what keeps roughness transitions smooth, so it is worth preserving rather
+  // than truncating to a discrete level.
+  //
+  // The clamp reproduces the `TEXTURE_MAX_LOD`/`TEXTURE_MIN_LOD` parameters the
+  // GL texture carried (0 and ROUGHNESS_STEP_COUNT): WebGPU has no per-texture
+  // LOD bounds, so the range has to be enforced at the sample site. Without it a
+  // roughness above 1.0 would read past the last level.
+  let lod = clamp(s.roughness * ROUGHNESS_STEP_COUNT, 0.0, f32(IBL_MIP_LEVELS - 1u));
+  // Four arguments, not five: the `texture_2d_array` form this replaced took a
+  // trailing `array_index`, and a `texture_2d` selects its level by the LOD
+  // alone. Leaving the extra `0.0` behind is not a no-op -- naga resolves it
+  // against the array overload and fails to coerce it to `i32`.
+  let iblRefl = textureSampleLevel(reflImg, reflImgSampler, reflCoord, lod).rgb;
 
   let iblBrdf =
       textureSample(brdfMap, reflBRDFSampler, vec2<f32>(dot(normal, viewDir), s.roughness)).rg;

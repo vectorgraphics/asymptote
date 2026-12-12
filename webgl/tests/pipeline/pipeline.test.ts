@@ -415,5 +415,26 @@ describe("capability gating", () => {
     const iblCalls = r.log.filter((e) => e.op === "setIBLMaps");
     expect(iblCalls.length).toBe(0);
   });
+
+  it("core never calls setIBLMaps at all, capable or not", () => {
+    // The counterpart to the test above, and the reason that test must not be
+    // read as "core gates IBL on the capability". Phase 6 made *both* engines
+    // IBL-capable, so the capability is no longer what excludes WebGPU -- and
+    // the exclusion this suite actually pins is a boundary one: the EXR
+    // bootstrap lives in the orchestrator (index.ts), never in core. So the
+    // log is empty here for the same reason it is empty there.
+    resetScene();
+    W.ibl = true;
+    material([1, 1, 1, 1], [0, 0, 0, 1], [0.2, 0.2, 0.2, 1], 0.5, 0, 0.05);
+    patch(quad(-0.6), 0, 0);
+
+    const r = new MockRenderer({ supportsIBL: true });
+    renderFrame(r);
+
+    expect(r.log.filter((e) => e.op === "setIBLMaps").length).toBe(0);
+    // Sanity: the frame really did draw, so the empty IBL log is not just an
+    // aborted pipeline.
+    expect(r.nonEmptyKinds().length).toBeGreaterThan(0);
+  });
 });
 

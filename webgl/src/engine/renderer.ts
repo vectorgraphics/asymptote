@@ -8,7 +8,6 @@
 // the factory -- no changes to core/ or dom/ are required.
 
 import type { mat3, mat4 } from "gl-matrix";
-import { W } from "../core/types";
 import { WebGLEngine } from "./webgl/webgl";
 import { WebGPUEngine } from "./webgpu/webgpu";
 
@@ -186,12 +185,15 @@ function readEngineChoice(): EngineChoice {
  * this function is sync, so the fallback necessarily happens at `init()` time
  * rather than at construction time.
  *
- * The one exception is IBL. `WebGPUEngine.capabilities.supportsIBL` is
- * permanently false -- image-based lighting is out of scope for the port --
- * and the orchestrator gates the EXR bootstrap on that capability, so an IBL
- * scene routed to WebGPU would never load its maps: it would sample the 1x1
- * placeholders while the shader still took the IBL path. IBL needs the WebGL2
- * texture formats, so hand those scenes to `WebGLEngine` instead, and say so.
+ * The one thing this used to special-case -- IBL -- no longer needs to. Phase 6
+ * gave `WebGPUEngine` a real `setIBLMaps` (the decoded EXR pixels converted to
+ * `rgba16float` and uploaded as a `texture_2d` mip chain) and flipped
+ * `supportsIBL` to `true`, so an `ibl` scene is served by whichever engine the
+ * choice resolves to. The redirect that used to send every IBL scene to
+ * `WebGLEngine` is gone; if WebGPU cannot acquire a device the D0 delegate
+ * inside `WebGPUEngine` takes over and serves IBL through WebGL2, and if WebGL2
+ * is unavailable as well the orchestrator's gate simply leaves `ibl` off rather
+ * than crashing (the "skip rather than crash" rule of decision D2).
  *
  * This makes WebGPU the shipped default, which is decision D1 and amends
  * Invariant 1: a page that never sets `engine` now gets the best engine
@@ -203,17 +205,6 @@ function readEngineChoice(): EngineChoice {
  */
 export function createRenderer(): Renderer {
   const choice = readEngineChoice();
-  // IBL cannot be served by the WebGPU engine (see above), and this is the
-  // last point where redirecting is still possible: by the time the
-  // orchestrator consults supportsIBL, an async WebGPUEngine has already
-  // committed to its device path and the decision is locked in.
-  if (choice !== "webgl" && W.ibl) {
-    console.warn(
-      "AsyGL: IBL requires the WebGL2 texture formats, which the WebGPU " +
-        "engine does not implement. Using the WebGL engine for this scene."
-    );
-    return new WebGLEngine();
-  }
   switch (choice) {
     case "webgl":
       return new WebGLEngine();

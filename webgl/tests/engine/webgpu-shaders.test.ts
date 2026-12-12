@@ -43,7 +43,7 @@ import {
   CAMERA_UNIFORM_SIZE,
   CAMERA_FLAGS_OFFSET,
   ROUGHNESS_STEP_COUNT,
-  ROUGHNESS_LEVELS,
+  IBL_MIP_LEVELS,
   MAX_LIGHTS,
   POSITION_NORMAL_LAYOUT,
   POSITION_WIDTH_LAYOUT,
@@ -178,14 +178,17 @@ describe("shaderPrelude: the WGSL stand-in for the GLSL #define block", () => {
     }
   });
 
-  it("bakes ROUGHNESS_STEP_COUNT and the reflection layer count", () => {
+  it("bakes ROUGHNESS_STEP_COUNT and the reflection mip-level count", () => {
     const text = shaderPrelude({ nmaterials: 8, nlights: 4 });
     expect(text).toContain(
       `const ROUGHNESS_STEP_COUNT: f32 = ${ROUGHNESS_STEP_COUNT.toFixed(2)};`
     );
-    expect(text).toContain(`const ROUGHNESS_LEVELS: u32 = ${ROUGHNESS_LEVELS}u;`);
-    // The reflection images are levels 0..ROUGHNESS_STEP_COUNT inclusive.
-    expect(ROUGHNESS_LEVELS).toBe(ROUGHNESS_STEP_COUNT + 1);
+    expect(text).toContain(`const IBL_MIP_LEVELS: u32 = ${IBL_MIP_LEVELS}u;`);
+    // The reflection chain is mip levels 0..ROUGHNESS_STEP_COUNT inclusive.
+    expect(IBL_MIP_LEVELS).toBe(ROUGHNESS_STEP_COUNT + 1);
+    // Phase 6 renamed this from ROUGHNESS_LEVELS: the images are mip levels of
+    // one texture_2d, not layers of a texture_2d_array.
+    expect(text).not.toContain("ROUGHNESS_LEVELS");
   });
 
   it("never emits a zero or negative array length", () => {
@@ -515,9 +518,34 @@ describe("createBindGroupLayout", () => {
     expect(entries[0].buffer.type).toBe("uniform");
     // WGSL declares `var<storage, read>`, which needs read-only-storage.
     expect(entries[1].buffer.type).toBe("read-only-storage");
-    expect(entries[5].texture.viewDimension).toBe("2d-array");
+    // The reflection environment is a `texture_2d` sampled at an explicit LOD,
+    // one mip level per roughness step -- not a 2d-array. The nine refl*.exr
+    // images are a real size pyramid (1024x512 down to 4x2), so they are valid
+    // mip levels of one texture; an array would force every layer to the largest
+    // size and waste ~36 MiB. Must agree with the WGSL declaration in
+    // fragment.wgsl, which naga checks but the layout does not.
+    expect(entries[5].texture.viewDimension).toBe("2d");
     expect(entries[6].texture.viewDimension).toBe("2d");
     expect(entries[7].texture.viewDimension).toBe("2d");
+  });
+
+  it("agrees with the WGSL declarations of the IBL bindings", () => {
+    // naga validates fragment.wgsl on its own and the layout on its own, and
+    // neither sees the other: a shader that declares `texture_2d_array` against a
+    // layout entry saying `2d` compiles fine here and fails at device time. This
+    // is the cheap cross-check that ties the two halves together.
+    const wgsl = buildFragmentModuleText({ nmaterials: 8, nlights: 4 });
+    const decl = (binding: number) =>
+      wgsl.match(new RegExp(`@group\\(0\\) @binding\\(${binding}\\) var[^;]*?:\\s*(\\w+)`))?.[1];
+
+    expect(decl(5)).toBe("texture_2d");
+    expect(decl(6)).toBe("texture_2d");
+    expect(decl(7)).toBe("texture_2d");
+    // And no *declaration* anywhere may be an array texture. Comments are
+    // stripped first: fragment.wgsl's header discusses texture_2d_array at
+    // length to explain why the mip chain replaced it.
+    const code = wgsl.replace(/\/\/[^\n]*/g, " ");
+    expect(code).not.toContain("texture_2d_array");
   });
 
   it("exposes the camera and scene buffers to both stages", () => {

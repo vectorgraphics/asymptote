@@ -51,12 +51,12 @@ import {
   CAMERA_VIEWPORT_SIZE,
   CAMERA_FLAGS_OFFSET,
   CAMERA_FLAGS_SIZE,
-  ROUGHNESS_LEVELS,
   createShaders,
   packCamera,
   packScene,
   sceneBufferSize,
 } from "./shaders";
+import { texDataToRGBA16F, mipSize, RGBA16F_BYTES_PER_TEXEL } from "./ibl";
 import type { WebGPUPipelines } from "./shaders";
 import { drawBatch as drawBatchInto, releaseBatchBuffers } from "./draw";
 import type { BatchBufferMap } from "./draw";
@@ -156,15 +156,29 @@ const DEPTH_CLEAR = 1.0;
  *  any device feature, which is what the sampling path needs. */
 const IBL_FORMAT: GPUTextureFormat = "rgba16float";
 
+/** The `writeTexture` layout for a tightly packed `rgba16float` image.
+ *
+ *  `bytesPerRow` is *required* whenever the copy covers more than one row of
+ *  texel blocks, and passing `undefined` makes Dawn warn --
+ *  "HeightInBlocks (N) is > 1, but bytesPerRow is not specified" -- while it
+ *  guesses at the stride. The guess happens to be the packed one, so the pixels
+ *  were right, but a warning on every upload is noise that buries the warnings
+ *  that matter, and relying on an implementation's default is not the same as
+ *  stating the layout. The value is the natural stride: 8 bytes per texel, no
+ *  padding. */
+function rgba16FLayout(width: number): GPUTexelCopyBufferLayout {
+  return { offset: 0, bytesPerRow: width * RGBA16F_BYTES_PER_TEXEL };
+}
+
+
 /** The IBL samplers and textures the bind group references.
  *
- *  `capabilities.supportsIBL` is still `false`, so nothing uploads real pixels
- *  here yet -- `setIBLMaps` and the capability flip are phase 4 (see
- *  fragment.wgsl's header for why the reflection map is a 2D *array* texture
- *  rather than a mipmapped one). These 1x1 placeholders exist so the bind
- *  group is valid from the first frame; the shader gates the IBL path on the
- *  runtime `ibl` uniform, which the orchestrator only sets when the
- *  capability is on. */
+ *  The three *views* are the ones that change: `setIBLMaps` replaces the 1x1
+ *  placeholders with real textures and rebuilds the bind group around the new
+ *  views, which is why the textures are held separately from the views rather
+ *  than collapsed into one field. The samplers never change -- they are
+ *  filterable-linear in both cases, and the roughness selection happens in the
+ *  shader through the LOD argument, not through sampler state. */
 interface IBLResources {
   reflBRDFSampler: GPUSampler;
   diffuseSampler: GPUSampler;
@@ -177,6 +191,13 @@ interface IBLResources {
   brdfView: GPUTextureView;
 }
 
+/** The decoded maps handed to `setIBLMaps` before the device existed. */
+interface PendingIBL {
+  refl: TexData[];
+  diffuse: TexData;
+  brdf: TexData;
+}
+
 // ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
@@ -184,11 +205,12 @@ export class WebGPUEngine implements Renderer {
   readonly capabilities: EngineCapabilities = {
     // WebGPU has no point sprites; phase 3 rasterizes points as quads.
     supportsPointSprites: false,
-    // IBL is ported and bound (fragment.wgsl carries the array-texture path),
-    // but inert: `setIBLMaps` still does nothing and the orchestrator's
-    // `W.ibl && supportsIBL` gate never reaches it. Building the real textures
-    // from `TexData` and flipping this to `true` is phase 4.
-    supportsIBL: false,
+    // IBL is served (phase 6). `setIBLMaps` converts the decoded EXR pixels to
+    // `rgba16float` and uploads them -- the reflection environment as a
+    // `texture_2d` mip chain, one level per roughness step -- and the maps may
+    // arrive before the device does, in which case they are queued and uploaded
+    // when acquisition settles.
+    supportsIBL: true,
     // Provisional until the device resolves, then replaced by the
     // hardware-derived cap. Both values are safe: core flushes on overflow,
     // so an underestimate costs draw calls, not correctness.
@@ -245,6 +267,18 @@ export class WebGPUEngine implements Renderer {
   private sceneBuffer: GPUBuffer | null = null;
   private bindGroup: GPUBindGroup | null = null;
   private iblResources: IBLResources | null = null;
+  /** Maps that arrived from the IBL bootstrap before the device existed.
+   *
+   *  This is the phase-6 timing fix. `Renderer.init()` is synchronous but
+   *  device acquisition is two promises (D0), and the orchestrator evaluates
+   *  its `W.ibl && capabilities.supportsIBL` gate immediately after `init()` --
+   *  so with `supportsIBL` now `true` the EXR fetch starts on a tick that does
+   *  not wait for the adapter, and `setIBLMaps` will very often land on an
+   *  engine with no device. Dropping the maps would leave the scene lit from
+   *  1x1 placeholders, *intermittently*, depending on which of the two races
+   *  wins. Stashing them and flushing from the ready path makes the order
+   *  irrelevant. */
+  private pendingIBL: PendingIBL | null = null;
 
   /** Phase 3: per-batch GPU buffers, keyed by the core batch object. Mirrors
    *  the WebGL engine's `buffers` map so the two engines are auditable against
@@ -473,10 +507,163 @@ export class WebGPUEngine implements Renderer {
     );
   }
 
+  /**
+   * Upload the IBL maps.
+   *
+   * Safe at any point in the lifecycle, which is the point: the orchestrator's
+   * gate is evaluated synchronously right after `init()`, so with
+   * `supportsIBL` now true the fetch and the device acquisition race each
+   * other. Three cases:
+   *
+   *  - a D0 delegate exists -> forward verbatim. A WebGL2 delegate builds its
+   *    own textures from the same `TexData`; it is ready the moment it is
+   *    built, so there is nothing to queue.
+   *  - no device yet -> queue, and `acquireDevice` flushes before it signals
+   *    ready, so the first IBL frame is already lit.
+   *  - otherwise -> convert and upload now, then rebuild the bind group.
+   */
   setIBLMaps(refl: TexData[], diffuse: TexData, brdf: TexData): void {
-    // `capabilities.supportsIBL` is false, so the orchestrator's
-    // `W.ibl && supportsIBL` gate never reaches this on the WebGPU track.
-    if (this.delegate) this.delegate.setIBLMaps(refl, diffuse, brdf);
+    if (this.delegate) {
+      this.delegate.setIBLMaps(refl, diffuse, brdf);
+      return;
+    }
+    if (!this.ready || !this.device || !this.iblResources) {
+      this.pendingIBL = { refl, diffuse, brdf };
+      return;
+    }
+    this.uploadIBLMaps(refl, diffuse, brdf);
+  }
+
+  /**
+   * Convert the decoded maps to `rgba16float` and write them in, replacing the
+   * textures the bind group currently points at.
+   *
+   * The reflection environment becomes one `texture_2d` with a **mip level per
+   * roughness step**, not a 2D array. The nine `refl*.exr` images are a real
+   * size pyramid -- level `j` is `1024/2^j x 512/2^j`, measured against the
+   * assets -- so they are valid mip levels of a single texture, and sampling one
+   * at an explicit LOD is exactly what the GL path does with `textureLod`. An
+   * array would have forced every layer up to 1024x512 (~36 MiB where the chain
+   * needs 5.3) and thrown away the inter-level blending that keeps roughness
+   * transitions smooth. See fragment.wgsl's header.
+   *
+   * The old textures are destroyed here rather than left for the collector,
+   * mirroring `WebGLEngine.setIBLMaps` deleting its previous three: a scene that
+   * swaps environments would otherwise accumulate a full 5.3 MiB chain each
+   * time, and `GPUTexture.destroy()` is the only way to reclaim it eagerly.
+   */
+  private uploadIBLMaps(refl: TexData[], diffuse: TexData, brdf: TexData): void {
+    const device = this.device;
+    const old = this.iblResources;
+    if (!device) return;
+
+    // The samplers carry no per-texture state, so they are carried over rather
+    // than recreated: only the three views change.
+    const samplers = old
+      ? {
+          reflBRDFSampler: old.reflBRDFSampler,
+          diffuseSampler: old.diffuseSampler,
+          reflImgSampler: old.reflImgSampler,
+        }
+      : this.createIBLSamplers(device);
+
+    const reflImg = this.createReflTexture(device, refl);
+    const diffuseMap = device.createTexture({
+      label: "asygl-ibl-diffuse",
+      size: [diffuse.width, diffuse.height],
+      format: IBL_FORMAT,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    const brdfMap = device.createTexture({
+      label: "asygl-ibl-brdf",
+      size: [brdf.width, brdf.height],
+      format: IBL_FORMAT,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+
+    device.queue.writeTexture(
+      { texture: diffuseMap, origin: [0, 0, 0] },
+      texDataToRGBA16F(diffuse),
+      rgba16FLayout(diffuse.width),
+      [diffuse.width, diffuse.height, 1]
+    );
+    device.queue.writeTexture(
+      { texture: brdfMap, origin: [0, 0, 0] },
+      texDataToRGBA16F(brdf),
+      rgba16FLayout(brdf.width),
+      [brdf.width, brdf.height, 1]
+    );
+
+    this.iblResources = {
+      ...samplers,
+      reflImg,
+      reflImgView: reflImg.createView(),
+      diffuseMap,
+      diffuseView: diffuseMap.createView(),
+      brdfMap,
+      brdfView: brdfMap.createView(),
+    };
+
+    // The bind group freezes the *views*, so it has to be rebuilt around the
+    // new ones; the layout and the uniform/storage bindings are unchanged.
+    this.bindGroup = this.buildBindGroup();
+
+    if (old) {
+      old.reflImg.destroy();
+      old.diffuseMap.destroy();
+      old.brdfMap.destroy();
+    }
+  }
+
+  /** Build the `texture_2d` that holds the reflection mip chain, and fill it.
+   *
+   *  The base size comes from level 0, and every level is checked against the
+   *  chain WebGPU would derive from that size (`mipSize`). A mismatch means the
+   *  decoded image is not the size its level is -- which a `writeTexture` would
+   *  reject -- so that level is skipped and reported rather than taking the
+   *  whole upload down. Skipping leaves the level zero-filled, i.e. that one
+   *  roughness samples black; the alternative is a thrown error out of a
+   *  fire-and-forget bootstrap promise, which is worse to debug.
+   */
+  private createReflTexture(device: GPUDevice, refl: TexData[]): GPUTexture {
+    const [w0, h0] = [refl[0].width, refl[0].height];
+    // WebGPU derives the chain by halving until a dimension reaches 1, so a
+    // base of 1024x512 has 11 levels; asking for more is a creation error.
+    const natural = Math.floor(Math.log2(Math.max(w0, h0))) + 1;
+    const mipLevelCount = Math.min(refl.length, natural);
+    if (refl.length > natural) {
+      console.warn(
+        `AsyGL: IBL reflection chain has ${refl.length} levels but a ` +
+          `${w0}x${h0} base supports ${natural}; the extra levels are dropped.`
+      );
+    }
+
+    const reflImg = device.createTexture({
+      label: "asygl-ibl-refl",
+      size: [w0, h0],
+      mipLevelCount,
+      format: IBL_FORMAT,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+
+    for (let level = 0; level < mipLevelCount; ++level) {
+      const tex = refl[level];
+      const [w, h] = mipSize(w0, h0, level);
+      if (tex.width !== w || tex.height !== h) {
+        console.warn(
+          `AsyGL: IBL reflection level ${level} is ${tex.width}x${tex.height}, ` +
+            `expected ${w}x${h} for a ${w0}x${h0} base; level left unfilled.`
+        );
+        continue;
+      }
+      device.queue.writeTexture(
+        { texture: reflImg, mipLevel: level, origin: [0, 0, 0] },
+        texDataToRGBA16F(tex),
+        rgba16FLayout(w),
+        [w, h, 1]
+      );
+    }
+    return reflImg;
   }
 
   /**
@@ -557,6 +744,9 @@ export class WebGPUEngine implements Renderer {
     // A disposed engine must not trigger a redraw later, even if acquisition
     // is still in flight.
     this.readyCallbacks = [];
+    // Nor upload maps that were queued for it: the device they would be written
+    // into is about to be destroyed.
+    this.pendingIBL = null;
     if (this.delegate) {
       this.delegate.dispose();
       return;
@@ -639,7 +829,51 @@ export class WebGPUEngine implements Renderer {
       return;
     }
     this.ready = true;
+    // Upload any maps the bootstrap handed us while acquisition was in flight,
+    // and do it *before* signalling ready: `notifyReady` is what makes the
+    // orchestrator redraw, so flushing afterwards would paint one frame lit from
+    // the 1x1 placeholders and then repaint.
+    this.flushPendingIBL();
     this.notifyReady();
+  }
+
+  /** Upload the maps queued by a `setIBLMaps` that landed before the device.
+   *
+   *  Called only from the ready path, so `device` and `iblResources` are
+   *  Called from two places, and the destination depends on how acquisition
+   *  ended: on success, from `acquireDevice` just before `notifyReady` (so the
+   *  first redraw is already lit), and on failure, from `fallbackToWebGL`
+   *  (where the delegate is the only engine that can still use them).
+   *
+   *  A failure is reported and dropped rather than thrown, in both cases. The
+   *  scene then renders unlit, which is the degradation a failed fetch produces
+   *  anyway; throwing instead would escape `fallbackToWebGL`, skip its
+   *  `notifyReady()`, and leave the canvas blank for a reason nobody logged.
+   */
+  private flushPendingIBL(): void {
+    const pending = this.pendingIBL;
+    if (!pending) return;
+    this.pendingIBL = null;
+    try {
+      if (this.delegate) {
+        // Acquisition failed: hand the maps to the delegate rather than
+        // dropping them. This case is not hypothetical -- the bootstrap
+        // resolves entirely on microtasks during webGLStart(), while an
+        // adapter rejection is a later task, so the maps are almost always
+        // queued before anyone knows whether WebGPU will work. Dropping them
+        // would leave an IBL scene unlit on exactly the machines with no
+        // adapter, which are the ones most likely to hit it.
+        this.delegate.setIBLMaps(pending.refl, pending.diffuse, pending.brdf);
+        return;
+      }
+      this.uploadIBLMaps(pending.refl, pending.diffuse, pending.brdf);
+    } catch (error) {
+      console.warn(
+        `AsyGL: could not upload the queued IBL maps ` +
+          `(${error instanceof Error ? error.message : String(error)}); ` +
+          `rendering without image-based lighting.`
+      );
+    }
   }
 
   /**
@@ -700,43 +934,54 @@ export class WebGPUEngine implements Renderer {
     });
 
     this.iblResources = this.createIBLPlaceholders(device);
+    this.bindGroup = this.buildBindGroup();
+  }
 
-    this.bindGroup = device.createBindGroup({
+  /**
+   * Bind the uniform, storage and IBL resources into one group.
+   *
+   * Factored out because it runs twice: once at init around the 1x1 IBL
+   * placeholders, and again from `uploadIBLMaps`, which replaces those
+   * placeholders with real textures. A `GPUBindGroup` freezes the texture
+   * *views* it was given, so rebuilding it is how the new maps become visible
+   * without touching the pipelines or the layout.
+   */
+  private buildBindGroup(): GPUBindGroup {
+    const ibl = this.iblResources;
+    if (!this.pipelines || !this.cameraBuffer || !this.sceneBuffer || !ibl || !this.device) {
+      throw new Error("buildBindGroup called before the engine resources exist");
+    }
+    return this.device.createBindGroup({
       label: "asygl-bind-group",
       layout: this.pipelines.bindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: this.cameraBuffer } },
         { binding: 1, resource: { buffer: this.sceneBuffer } },
-        { binding: 2, resource: this.iblResources.reflBRDFSampler },
-        { binding: 3, resource: this.iblResources.diffuseSampler },
-        { binding: 4, resource: this.iblResources.reflImgSampler },
-        { binding: 5, resource: this.iblResources.reflImgView },
-        { binding: 6, resource: this.iblResources.diffuseView },
-        { binding: 7, resource: this.iblResources.brdfView },
+        { binding: 2, resource: ibl.reflBRDFSampler },
+        { binding: 3, resource: ibl.diffuseSampler },
+        { binding: 4, resource: ibl.reflImgSampler },
+        { binding: 5, resource: ibl.reflImgView },
+        { binding: 6, resource: ibl.diffuseView },
+        { binding: 7, resource: ibl.brdfView },
       ],
     });
   }
 
   /**
-   * 1x1 placeholder maps so the bind group is valid before phase 4.
+   * 1x1 placeholder maps, so the bind group is valid from the first frame.
    *
-   * The reflection map is a 2D **array** with one layer per roughness level,
-   * not a mipmapped texture: WebGL's nine `refl*.exr` images are not a mipmap
-   * chain, and WebGPU requires mip levels to be derived from one image. A
-   * texture created `dimension: "2d"` with more than one layer gets a
-   * `"2d-array"` view by default, which is what the shader's
-   * `texture_2d_array<f32>` binding wants.
+   * `setIBLMaps` replaces all three with real textures and rebuilds the bind
+   * group; until then the shader never reads them, because the IBL path is gated
+   * on the runtime `ibl` uniform. They exist so a scene with `ibl` on but no
+   * maps yet (a fetch still in flight) still binds -- and so a page that turns
+   * `ibl` on without the EXR loader present does not draw against null views.
+   *
+   * All three are plain `2d`, matching the bind group layout: the reflection map
+   * is a mip chain sampled at an explicit LOD, not a 2D array (see
+   * `uploadIBLMaps`). The 1x1 base has a natural mip count of 1, which is why
+   * these are created without a `mipLevelCount`.
    */
   private createIBLPlaceholders(device: GPUDevice): IBLResources {
-    const sampler = (label: string): GPUSampler =>
-      device.createSampler({
-        label,
-        magFilter: "linear",
-        minFilter: "linear",
-        addressModeU: "repeat",
-        addressModeV: "repeat",
-      });
-
     const flat = (label: string): GPUTexture =>
       device.createTexture({
         label,
@@ -745,27 +990,45 @@ export class WebGPUEngine implements Renderer {
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
       });
 
-    const reflImg = device.createTexture({
-      label: "asygl-ibl-refl",
-      size: [1, 1, ROUGHNESS_LEVELS],
-      dimension: "2d",
-      format: IBL_FORMAT,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-
+    const reflImg = flat("asygl-ibl-refl");
     const diffuseMap = flat("asygl-ibl-diffuse");
     const brdfMap = flat("asygl-ibl-brdf");
 
     return {
-      reflBRDFSampler: sampler("asygl-ibl-brdf-sampler"),
-      diffuseSampler: sampler("asygl-ibl-diffuse-sampler"),
-      reflImgSampler: sampler("asygl-ibl-refl-sampler"),
+      ...this.createIBLSamplers(device),
       reflImg,
       reflImgView: reflImg.createView(),
       diffuseMap,
       diffuseView: diffuseMap.createView(),
       brdfMap,
       brdfView: brdfMap.createView(),
+    };
+  }
+
+  /**
+   * The three IBL samplers, shared by the placeholders and by every real upload.
+   *
+   * Filtered-linear in both directions with repeating U/V: the reflection and
+   * irradiance maps are equirectangular and wrap around the horizon, and the
+   * roughness selection is the shader's business (an explicit LOD), not the
+   * sampler's -- so nothing here needs mip-specific filtering.
+   */
+  private createIBLSamplers(device: GPUDevice): Pick<
+    IBLResources,
+    "reflBRDFSampler" | "diffuseSampler" | "reflImgSampler"
+  > {
+    const sampler = (label: string): GPUSampler =>
+      device.createSampler({
+        label,
+        magFilter: "linear",
+        minFilter: "linear",
+        addressModeU: "repeat",
+        addressModeV: "repeat",
+      });
+    return {
+      reflBRDFSampler: sampler("asygl-ibl-brdf-sampler"),
+      diffuseSampler: sampler("asygl-ibl-diffuse-sampler"),
+      reflImgSampler: sampler("asygl-ibl-refl-sampler"),
     };
   }
 
@@ -827,6 +1090,10 @@ export class WebGPUEngine implements Renderer {
     const delegate = new WebGLEngine();
     delegate.init(this.canvas, this.alpha);
     this.delegate = delegate;
+    // IBL maps that were queued while acquisition was in flight belong to the
+    // delegate now. Flushed before notifyReady for the same reason as on the
+    // success path: the redraw it triggers should be the lit one.
+    this.flushPendingIBL();
     // The delegate is ready to draw now, so this is a terminal state too: the
     // orchestrator's pending redraw has somewhere to go.
     this.notifyReady();

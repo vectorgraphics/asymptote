@@ -18,12 +18,14 @@ export const roughnessStepCount = 8;
 /**
  * Whether the IBL bootstrap may run for `renderer`.
  *
- * `initIBLOnceEXRLoaderReady` fetches and decodes the EXR maps and hands them
- * to the renderer's `setIBLMaps`, but the texture construction behind that is
- * WebGL-only (`buildIBLTextures` needs a `gl` context). A `WebGPUEngine`
- * reports `supportsIBL: false`, so the orchestrator's gate has to consult the
- * capability and not merely `W.ibl` -- otherwise a page with `ibl` on and no
- * WebGPU IBL would hand a renderer the loader cannot serve.
+ * `initIBLOnceEXRLoaderReady` fetches and decodes the EXR maps and hands them to
+ * the renderer's `setIBLMaps`. Both engines can now serve that -- WebGPU since
+ * phase 6, WebGL2 since the beginning -- but a renderer is still not obliged to:
+ * `WebGLEngine` decides `supportsIBL = isWebGL2` at init(), so it reads `false`
+ * before init and on a WebGL1 context, and an uninitialised `WebGPUEngine` has
+ * not committed to a device path yet. Consulting the capability rather than
+ * merely `W.ibl` is what keeps the loader away from a renderer that cannot use
+ * the maps.
  *
  * Extracted as a pure predicate so the gate is unit-testable without a DOM,
  * a GL context or a device.

@@ -181,10 +181,10 @@ export function webGLStart() {
   window.addEventListener("resize", resize, false);
 
   // Both bootstrap paths are gated on the engine capability, not just `W.ibl`.
-  // The loader builds WebGL textures, so a renderer reporting supportsIBL
-  // false -- WebGPU today -- must never be handed to it. Previously only the
-  // first path consulted the capability, so the second (`Module.EXRLoader`)
-  // would pass a WebGPUEngine straight into the WebGL-only loader.
+  // Both engines can serve the maps now (WebGPU since phase 6), but a renderer
+  // is not obliged to: WebGLEngine reports supportsIBL only once it knows it got
+  // a WebGL2 context, and a WebGPUEngine that has not acquired a device yet is
+  // handled by queueing -- see WebGPUEngine.setIBLMaps.
   const bootstrapIBL = shouldBootstrapIBL(W.ibl, renderer);
   if (bootstrapIBL)
     (Module as any).onRuntimeInitialized = async () => {

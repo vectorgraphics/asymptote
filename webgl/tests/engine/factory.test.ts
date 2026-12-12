@@ -130,33 +130,35 @@ describe("createRenderer() engine factory", () => {
     expect(createRenderer()).toBeInstanceOf(WebGPUEngine);
   });
 
-  // IBL is out of scope for the WebGPU engine (`capabilities.supportsIBL` is
-  // permanently false), and the orchestrator gates the EXR bootstrap on that
-  // capability. Without this redirect an IBL scene would silently render with
-  // 1x1 placeholder maps, so the factory sends it to WebGL and says so.
+  // INVERTED IN PHASE 6, deliberately -- this whole block used to assert that an
+  // IBL scene is redirected to WebGLEngine, with a warning, and that was correct
+  // at the time: the WebGPU engine had no setIBLMaps, so an IBL scene routed to
+  // it would have sampled 1x1 placeholders forever. Phase 6 gave WebGPUEngine a
+  // real upload and flipped supportsIBL, so the redirect is gone and these tests
+  // now pin its *absence* -- which is the regression worth guarding, since a
+  // stale redirect would silently undo the whole phase while every other test
+  // stayed green.
   describe("with IBL requested (W.ibl)", () => {
-    it("'auto' yields WebGLEngine, not WebGPUEngine", () => {
+    it("'auto' yields WebGPUEngine: IBL no longer redirects", () => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       stubGPU({ requestAdapter: async () => null });
       W.ibl = true;
       setEngine("auto");
-      expect(createRenderer()).toBeInstanceOf(WebGLEngine);
-      expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0][0]).toMatch(/IBL/i);
+      // Not a WebGLEngine, and no warning about IBL being unsupported.
+      expect(createRenderer()).toBeInstanceOf(WebGPUEngine);
+      expect(warn).not.toHaveBeenCalled();
     });
 
-    it("an explicit 'webgpu' is overridden, with a warning", () => {
+    it("an explicit 'webgpu' is honored, as it is without IBL", () => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       stubGPU({ requestAdapter: async () => null });
       W.ibl = true;
       setEngine("webgpu");
-      // Honoring 'webgpu' here would mean broken lighting, which is never what
-      // the caller wanted, so the opt-in yields to the capability.
-      expect(createRenderer()).toBeInstanceOf(WebGLEngine);
-      expect(warn).toHaveBeenCalledTimes(1);
+      expect(createRenderer()).toBeInstanceOf(WebGPUEngine);
+      expect(warn).not.toHaveBeenCalled();
     });
 
-    it("an explicit 'webgl' needs no warning", () => {
+    it("an explicit 'webgl' still yields WebGLEngine, silently", () => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       stubGPU({ requestAdapter: async () => null });
       W.ibl = true;
@@ -165,12 +167,19 @@ describe("createRenderer() engine factory", () => {
       expect(warn).not.toHaveBeenCalled();
     });
 
-    it("an IBL scene never touches navigator.gpu", () => {
-      const gpu = stubGPU({ requestAdapter: async () => null });
-      W.ibl = true;
+    it("IBL no longer changes the engine choice at all", () => {
+      // The cleanest statement that the redirect is gone: with `auto`, the engine
+      // handed back for an IBL scene is the same one handed back without it. The
+      // factory still never probes navigator.gpu -- acquisition happens in
+      // init() -- so what changed is only *which* engine, not when it is built.
+      stubGPU({ requestAdapter: async () => null });
       setEngine("auto");
-      expect(createRenderer()).toBeInstanceOf(WebGLEngine);
-      expect(gpu.read).toBe(false);
+      W.ibl = false;
+      const without = createRenderer();
+      W.ibl = true;
+      const withIbl = createRenderer();
+      expect(withIbl).toBeInstanceOf(WebGPUEngine);
+      expect(withIbl.constructor).toBe(without.constructor);
     });
   });
 });

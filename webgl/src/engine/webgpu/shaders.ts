@@ -50,8 +50,15 @@ export const LIGHT_STRIDE_BYTES = 32;
  *  directories are meant to stand alone. Change both or neither. */
 export const ROUGHNESS_STEP_COUNT = 8;
 
-/** Number of reflection layers: levels 0..ROUGHNESS_STEP_COUNT inclusive. */
-export const ROUGHNESS_LEVELS = ROUGHNESS_STEP_COUNT + 1;
+/** Number of reflection *mip levels*: levels 0..ROUGHNESS_STEP_COUNT inclusive.
+ *
+ *  Renamed from `ROUGHNESS_LEVELS` in phase 6, and the meaning changed with it.
+ *  The nine reflection images are a genuine mipmap pyramid -- measured against
+ *  the assets themselves (see engine/webgpu/ibl.ts): level `j` is
+ *  `1024/2^j x 512/2^j`, so level 8 is 4x2. They are therefore mip levels of a
+ *  single `texture_2d`, not layers of a `texture_2d_array` (whose layers must
+ *  all share a size), and that is what the shader samples. */
+export const IBL_MIP_LEVELS = ROUGHNESS_STEP_COUNT + 1;
 
 /** Compiled-in light array capacity (`NLIGHTS`).
  *
@@ -257,7 +264,7 @@ export function shaderPrelude(opts: WGSLShaderOptions): string {
     `const NMATERIALS: u32 = ${nmaterials}u;`,
     `const NLIGHTS: u32 = ${nlights}u;`,
     `const ROUGHNESS_STEP_COUNT: f32 = ${ROUGHNESS_STEP_COUNT.toFixed(2)};`,
-    `const ROUGHNESS_LEVELS: u32 = ${ROUGHNESS_LEVELS}u;`,
+    `const IBL_MIP_LEVELS: u32 = ${IBL_MIP_LEVELS}u;`,
     "",
   ].join("\n");
 }
@@ -294,16 +301,21 @@ export function createBindGroupLayout(device: GPUDevice): GPUBindGroupLayout {
         visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
         buffer: { type: "read-only-storage" },
       },
-      // IBL samplers. `capabilities.supportsIBL` is false until phase 4, but
-      // the bindings exist so the bind group stays valid; the shader gates the
-      // IBL path on the runtime `ibl` uniform.
+      // IBL samplers and maps. All three are bound from the first frame; the
+      // shader gates the IBL path on the runtime `ibl` uniform, so the maps can
+      // be 1x1 placeholders until `setIBLMaps` replaces them.
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
       { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
       {
+        // The reflection environment is a `texture_2d` sampled at an explicit
+        // LOD, one mip level per roughness step -- not a 2d-array. The nine
+        // `refl*.exr` images are a real size pyramid (1024x512 down to 4x2),
+        // so they are valid mip levels of one texture; an array would force
+        // every layer to the largest size and waste ~36 MiB.
         binding: 5,
         visibility: GPUShaderStage.FRAGMENT,
-        texture: { sampleType: "float", viewDimension: "2d-array" },
+        texture: { sampleType: "float", viewDimension: "2d" },
       },
       {
         binding: 6,

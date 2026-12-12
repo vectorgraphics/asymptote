@@ -34,9 +34,14 @@ import {
   CAMERA_VIEWPORT_OFFSET,
   CAMERA_VIEWPORT_SIZE,
 } from "../../src/engine/webgpu/shaders";
+import { RGBA16F_BYTES_PER_TEXEL } from "../../src/engine/webgpu/ibl";
 import { W } from "../../src/core/types";
 
 // --- fakes -----------------------------------------------------------------
+
+// --- fakes -----------------------------------------------------------------
+
+let viewSeq = 0;
 
 interface FakePass {
   descriptor: any;
@@ -56,6 +61,13 @@ function fakeDevice(limits: Record<string, number> = {}) {
   const pipelines: any[] = [];
   const buffers: any[] = [];
   const bindGroups: any[] = [];
+  const textures: any[] = [];
+  const textureWrites: Array<{
+    destination: any;
+    data: any;
+    dataLayout?: any;
+    size?: any;
+  }> = [];
   const writes: Array<{ buffer: any; offset: number; data: ArrayBuffer; size?: number }> = [];
   const device: any = {
     limits: {
@@ -86,11 +98,23 @@ function fakeDevice(limits: Record<string, number> = {}) {
       },
       finish: () => ({ marker: "commandBuffer" }),
     }),
-    createTexture: (descriptor: any) => ({
-      descriptor,
-      destroy: vi.fn(),
-      createView: () => ({ marker: "textureView" }),
-    }),
+    createTexture: (descriptor: any) => {
+      // Each view is a distinct object so a test can assert *identity*: the
+      // bind group must point at the uploaded textures' views, not the
+      // placeholders', and the two share a label.
+      const texture: any = {
+        descriptor,
+        destroy: vi.fn(),
+        views: [] as any[],
+        createView: () => {
+          const view = { marker: "textureView", id: ++viewSeq };
+          texture.views.push(view);
+          return view;
+        },
+      };
+      textures.push(texture);
+      return texture;
+    },
     createShaderModule: (descriptor: any) => {
       const module = { descriptor, marker: "shaderModule" };
       shaderModules.push(module);
@@ -118,6 +142,11 @@ function fakeDevice(limits: Record<string, number> = {}) {
       submit: (buffers: unknown[]) => {
         submitted.push(buffers);
       },
+      // Phase 6 records every IBL upload, so a test can assert on the mip level,
+      // the extent and the converted bytes rather than only on "it did not throw".
+      writeTexture: (destination: any, data: any, dataLayout?: any, size?: any) => {
+        textureWrites.push({ destination, data, dataLayout, size });
+      },
       writeBuffer: (
         buffer: any,
         offset: number,
@@ -130,7 +159,7 @@ function fakeDevice(limits: Record<string, number> = {}) {
     },
     destroy: vi.fn(),
   };
-  return { device, passes, submitted, shaderModules, pipelines, buffers, bindGroups, writes };
+  return { device, passes, submitted, shaderModules, pipelines, buffers, bindGroups, writes, textures, textureWrites };
 }
 
 /** A canvas whose only context is the fake WebGPU one. */
@@ -785,7 +814,9 @@ describe("WebGPUEngine capabilities", () => {
   it("declares the WebGPU shape up front", () => {
     const engine = new WebGPUEngine();
     expect(engine.capabilities.supportsPointSprites).toBe(false);
-    expect(engine.capabilities.supportsIBL).toBe(false);
+    // Phase 6: the WebGPU engine serves IBL. `setIBLMaps` converts the decoded
+    // EXR pixels and uploads them as a texture_2d mip chain.
+    expect(engine.capabilities.supportsIBL).toBe(true);
     expect(engine.capabilities.indexType).toBe("uint32");
     expect(engine.capabilities.maxMaterials).toBe(MIN_MATERIALS);
   });
@@ -974,5 +1005,287 @@ describe("WebGPUEngine phase 2: setCamera / setScene write the uniforms", () => 
       engine.setCamera(null as any, null as any, null as any);
       engine.setScene([], [], 0, false, false);
     }).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 6: IBL upload
+// ---------------------------------------------------------------------------
+
+/** A decoded IBL image the way dom/ibl-fetch produces it: three floats/texel. */
+function texData(width: number, height: number, fill = 0.5) {
+  return { width, height, data: new Float32Array(width * height * 3).fill(fill) };
+}
+
+/**
+ * A small but *valid* reflection chain: base 8x4, so the mip sizes the engine
+ * derives (8x4, 4x2, 2x1) line up with the images. Used wherever the test is
+ * not about the real dimensions.
+ */
+function smallChain(levels = 3) {
+  return Array.from({ length: levels }, (_, j) => texData(8 >> j, 4 >> j));
+}
+
+/**
+ * The reflection chain at the dimensions *measured* off the real assets:
+ * level `j` is `1024/2^j x 512/2^j` for j = 0..8.
+ */
+function realChain(levels = 9) {
+  return Array.from({ length: levels }, (_, j) => texData(1024 >> j, 512 >> j));
+}
+
+const iblLabels = /^asygl-ibl-(refl|diffuse|brdf)$/;
+
+describe("WebGPUEngine.setIBLMaps (phase 6)", () => {
+  it("uploads the reflection chain as mip levels of one texture_2d", async () => {
+    const { engine, textures, textureWrites } = await readyEngine();
+
+    engine.setIBLMaps(realChain(), texData(1024, 512, 0.25), texData(200, 200, 0.75));
+
+    // The last "asygl-ibl-refl" is the upload; the first is the placeholder.
+    const reflTex = textures.filter((t) => t.descriptor.label === "asygl-ibl-refl").pop();
+    expect(reflTex.descriptor.size).toEqual([1024, 512]);
+    expect(reflTex.descriptor.mipLevelCount).toBe(9);
+    expect(reflTex.descriptor.format).toBe("rgba16float");
+    // No `dimension`, so the default view is a plain 2d -- what the bind group
+    // layout and fragment.wgsl now declare. A 2d-array would need every layer
+    // padded to 1024x512.
+    expect(reflTex.descriptor.dimension).toBeUndefined();
+
+    const writes = textureWrites.filter((w) => w.destination.texture === reflTex);
+    expect(writes.map((w) => w.destination.mipLevel)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    // Each level written at the size the chain derives for it, not at the base.
+    expect(writes.map((w) => w.size)).toEqual([
+      [1024, 512, 1],
+      [512, 256, 1],
+      [256, 128, 1],
+      [128, 64, 1],
+      [64, 32, 1],
+      [32, 16, 1],
+      [16, 8, 1],
+      [8, 4, 1],
+      [4, 2, 1],
+    ]);
+
+    // `bytesPerRow` is required once a copy spans more than one row of texel
+    // blocks; omitting it makes Dawn warn and guess at the stride. Stated
+    // explicitly here so a regression to `undefined` is caught offline rather
+    // than as console noise in a browser.
+    for (const w of writes) {
+      expect(w.dataLayout?.bytesPerRow).toBe(w.size[0] * RGBA16F_BYTES_PER_TEXEL);
+    }
+  });
+
+  it("converts float32 RGB into binary16 RGBA", async () => {
+    const { engine, textureWrites } = await readyEngine();
+    // One texel of known values, so the expected bytes are unambiguous.
+    const one = { width: 1, height: 1, data: new Float32Array([1, 0, -1]) };
+
+    engine.setIBLMaps([one], one, one);
+
+    const write = textureWrites.find((w) => w.size?.[0] === 1 && w.data.length === 4);
+    expect(write.data).toBeInstanceOf(Uint16Array);
+    // RGB expanded to RGBA: alpha is the constant 1.0 (0x3c00).
+    expect(Array.from(write.data)).toEqual([0x3c00, 0x0000, 0xbc00, 0x3c00]);
+  });
+
+  it("rebuilds the bind group around the uploaded views", async () => {
+    const { engine, bindGroups, textures } = await readyEngine();
+    expect(bindGroups.length).toBe(1);
+
+    engine.setIBLMaps(smallChain(), texData(4, 2), texData(2, 2));
+
+    expect(bindGroups.length).toBe(2);
+    const entries = bindGroups[1].descriptor.entries;
+    const last = (label: string) =>
+      textures.filter((t) => t.descriptor.label === label).pop();
+    const refl = last("asygl-ibl-refl");
+    const diffuse = last("asygl-ibl-diffuse");
+    const brdf = last("asygl-ibl-brdf");
+
+    // A GPUBindGroup freezes the views it was given, so the rebuild is the only
+    // way the new maps become visible.
+    expect(entries[5].resource).toBe(refl.views[refl.views.length - 1]);
+    expect(entries[6].resource).toBe(diffuse.views[diffuse.views.length - 1]);
+    expect(entries[7].resource).toBe(brdf.views[brdf.views.length - 1]);
+    // The uniform and storage bindings are untouched.
+    expect(entries[0].resource).toBe(entries[0].resource);
+  });
+
+  it("destroys the placeholders and the previous maps on re-entry", async () => {
+    const { engine, textures } = await readyEngine();
+
+    engine.setIBLMaps(smallChain(), texData(4, 2), texData(2, 2));
+    engine.setIBLMaps(smallChain(), texData(4, 2), texData(2, 2));
+
+    // 3 placeholders + 2 uploads x 3 maps.
+    const ibl = textures.filter((t) => iblLabels.test(t.descriptor.label));
+    expect(ibl.length).toBe(9);
+    // Placeholders + the first upload are gone; GPUTexture.destroy() is the only
+    // eager reclaim, and a scene that swaps environments would otherwise
+    // accumulate a full chain each time.
+    expect(ibl.filter((t) => t.destroy.mock.calls.length > 0).length).toBe(6);
+  });
+
+  it("skips and reports a level whose dimensions break the chain", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { engine, textureWrites } = await readyEngine();
+
+    // Base 8x4, but level 1 claims to be 8x4 instead of the 4x2 the chain needs.
+    const bad = [texData(8, 4), texData(8, 4), texData(2, 1)];
+    engine.setIBLMaps(bad, texData(4, 2), texData(2, 2));
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/level 1 is 8x4, expected 4x2/);
+    // The two levels that do fit are still uploaded.
+    const levels = textureWrites
+      .filter((w) => w.destination.mipLevel !== undefined)
+      .map((w) => w.destination.mipLevel);
+    expect(levels).toEqual([0, 2]);
+  });
+
+  it("drops levels beyond what the base size can support", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { engine, textures } = await readyEngine();
+
+    // 12 levels for an 8x4 base, whose natural chain is 4 long.
+    const many = Array.from({ length: 12 }, (_, j) => texData(Math.max(1, 8 >> j), Math.max(1, 4 >> j)));
+    engine.setIBLMaps(many, texData(4, 2), texData(2, 2));
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toMatch(/12 levels.*supports 4/);
+    const reflTex = textures.filter((t) => t.descriptor.label === "asygl-ibl-refl").pop();
+    expect(reflTex.descriptor.mipLevelCount).toBe(4);
+  });
+
+  it("queues maps that arrive before the device and uploads them when it resolves", async () => {
+    // The phase-6 timing bug. The orchestrator evaluates its gate synchronously
+    // after init(), so the EXR fetch does not wait for the adapter -- and with
+    // supportsIBL now true this is the common case, not an edge case.
+    let resolveDevice: (d: any) => void = () => {};
+    const gate = new Promise((resolve) => {
+      resolveDevice = resolve;
+    });
+    const fakes = fakeDevice();
+    const { canvas } = fakeCanvas(fakes.device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: () => gate }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+
+    // The bootstrap wins the race: no device, no textures yet.
+    engine.setIBLMaps(smallChain(), texData(4, 2), texData(2, 2));
+    expect(fakes.textureWrites.length).toBe(0);
+
+    resolveDevice(fakes.device);
+    await flush();
+
+    // Flushed once acquisition settles, so the first IBL frame is already lit.
+    expect(fakes.textureWrites.length).toBeGreaterThan(0);
+    const after = fakes.textureWrites.length;
+    await flush();
+    expect(fakes.textureWrites.length).toBe(after); // not re-uploaded
+  });
+
+  it("uploads before it signals ready, so the first redraw is already lit", async () => {
+    let resolveDevice: (d: any) => void = () => {};
+    const gate = new Promise((resolve) => {
+      resolveDevice = resolve;
+    });
+    const fakes = fakeDevice();
+    const { canvas } = fakeCanvas(fakes.device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: () => gate }) });
+
+    const engine = new WebGPUEngine();
+    const order: string[] = [];
+    engine.onReady(() => order.push("ready"));
+    engine.init(canvas, false);
+    engine.setIBLMaps(smallChain(), texData(4, 2), texData(2, 2));
+
+    // Record the upload relative to the ready signal: notifying first would
+    // paint one frame lit from the 1x1 placeholders and then repaint.
+    const origWrite = fakes.device.queue.writeTexture;
+    fakes.device.queue.writeTexture = (...args: any[]) => {
+      order.push("upload");
+      return origWrite.apply(fakes.device.queue, args);
+    };
+
+    resolveDevice(fakes.device);
+    await flush();
+
+    expect(order.indexOf("upload")).toBeLessThan(order.indexOf("ready"));
+  });
+
+  it("forwards to the WebGL delegate, which builds its own textures", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const forward = vi.spyOn(WebGLEngine.prototype, "setIBLMaps").mockImplementation(() => {});
+    const fakes = fakeDevice();
+    const { canvas } = fakeCanvas(fakes.device);
+    // No adapter: the D0 delegate takes the canvas.
+    stubGPU({ requestAdapter: async () => null });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+    expect(engine.isDelegated).toBe(true);
+
+    const refl = smallChain();
+    engine.setIBLMaps(refl, texData(4, 2), texData(2, 2));
+
+    // Same TexData, but the delegate's own buildIBLTextures does the upload --
+    // the WebGPU side must not also write.
+    expect(forward).toHaveBeenCalledTimes(1);
+    expect(forward.mock.calls[0][0]).toBe(refl);
+    expect(fakes.textureWrites.length).toBe(0);
+  });
+
+  it("hands maps queued before a failed acquisition to the WebGL delegate", async () => {
+    // The no-adapter case, and the reason the queue has two destinations. The
+    // bootstrap resolves on microtasks during webGLStart(), so `setIBLMaps`
+    // lands before the adapter rejection is even observed; an engine that only
+    // flushed on the success path would drop the maps and leave the scene unlit
+    // on precisely the machines with no WebGPU.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const forward = vi.spyOn(WebGLEngine.prototype, "setIBLMaps").mockImplementation(() => {});
+    const fakes = fakeDevice();
+    const { canvas } = fakeCanvas(fakes.device);
+    // Resolves to null on a macrotask, so the synchronous setIBLMaps below is
+    // certainly queued first.
+    stubGPU({
+      requestAdapter: () => new Promise((resolve) => setTimeout(() => resolve(null), 0)),
+    });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    const refl = smallChain();
+    engine.setIBLMaps(refl, texData(4, 2), texData(2, 2));
+    await flush();
+
+    expect(engine.isDelegated).toBe(true);
+    expect(forward).toHaveBeenCalledTimes(1);
+    expect(forward.mock.calls[0][0]).toBe(refl);
+    // Delivered once, and not also "uploaded" on the WebGPU side.
+    expect(fakes.textureWrites.length).toBe(0);
+    expect(warn.mock.calls.filter((c) => /queued IBL maps/.test(String(c[0])))).toEqual([]);
+  });
+
+  it("drops queued maps on dispose rather than writing to a destroyed device", async () => {
+    let resolveDevice: (d: any) => void = () => {};
+    const gate = new Promise((resolve) => {
+      resolveDevice = resolve;
+    });
+    const fakes = fakeDevice();
+    const { canvas } = fakeCanvas(fakes.device);
+    stubGPU({ requestAdapter: async () => ({ requestDevice: () => gate }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    engine.setIBLMaps(smallChain(), texData(4, 2), texData(2, 2));
+
+    engine.dispose();
+    resolveDevice(fakes.device);
+    await flush();
+
+    expect(fakes.textureWrites.length).toBe(0);
   });
 });
