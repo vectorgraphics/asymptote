@@ -4111,8 +4111,18 @@ void AsyVkRender::drawBuffer(FrameBufferPair& bufpair, VertexBuffer * data, vk::
   currentCommandBuffer.drawIndexed(data->indices.size(), 1, 0, 0, 0);
 }
 
+// Ending a subpass or render pass can resolve a multisample attachment.
+// Some drivers build the resolve pipeline on first use and divide by zero
+// doing so, so mask FPU traps around these calls (#667).
+static void nextSubpass(vk::CommandBuffer& commandBuffer)
+{
+  fpu_mask mask;
+  commandBuffer.nextSubpass(vk::SubpassContents::eInline);
+}
+
 void AsyVkRender::endFrameRender()
 {
+  fpu_mask mask;
   currentCommandBuffer.endRenderPass();
 }
 
@@ -4313,13 +4323,13 @@ void AsyVkRender::refreshBuffers(FrameObject & object, int imageIndex) {
                *trianglePipelines[PIPELINE_COUNT]);
   }
 
-  currentCommandBuffer.nextSubpass(vk::SubpassContents::eInline);
+  nextSubpass(currentCommandBuffer);
 
   // draw transparent
   drawBuffer(object.transparentBuffers, &transparentData,
              *transparentPipelines[PIPELINE_COUNT]);
 
-  currentCommandBuffer.nextSubpass(vk::SubpassContents::eInline);
+  nextSubpass(currentCommandBuffer);
 
   if (GPUcompress) {
     std::uint32_t* p = elemBfMappedMem->getCopyPtr();
@@ -4552,9 +4562,9 @@ void AsyVkRender::drawBuffers(FrameObject & object, int imageIndex)
     // path synchronously waited on the transfer fence) before preDrawBuffers
     // returned.
     copied=true;
-    currentCommandBuffer.nextSubpass(vk::SubpassContents::eInline);
+    nextSubpass(currentCommandBuffer);
     drawTransparent(object);
-    currentCommandBuffer.nextSubpass(vk::SubpassContents::eInline);
+    nextSubpass(currentCommandBuffer);
     blendFrame(imageIndex);
   }
 
@@ -4616,13 +4626,16 @@ void AsyVkRender::copyToSwapchainImg(vk::CommandBuffer& cmdBuffer, uint32_t cons
     vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)
   );
 
-  cmdBuffer.blitImage(
-    prePresentationImages[frameIndex].getImage(),
-    vk::ImageLayout::eTransferSrcOptimal,
-    backbufferImages[frameIndex],
-    vk::ImageLayout::eTransferDstOptimal,
-    1, &blit, vk::Filter::eNearest
-    );
+  {
+    fpu_mask mask; // NVK builds its blit pipeline on first use (#667).
+    cmdBuffer.blitImage(
+      prePresentationImages[frameIndex].getImage(),
+      vk::ImageLayout::eTransferSrcOptimal,
+      backbufferImages[frameIndex],
+      vk::ImageLayout::eTransferDstOptimal,
+      1, &blit, vk::Filter::eNearest
+      );
+  }
 
   transitionImageLayout(
     cmdBuffer,
