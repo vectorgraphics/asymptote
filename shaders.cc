@@ -40,9 +40,10 @@ GLuint compileAndLinkShader(std::vector<ShaderfileModePair> const& shaders,
   glBindAttribLocation(shader,colorAttrib,"color");
   glBindAttribLocation(shader,widthAttrib,"width");
 
-  fpu_trap(false); // Work around FE_INVALID
-  glLinkProgram(shader);
-  fpu_trap(settings::trap());
+  {
+    fpu_mask mask; // Work around FE_INVALID
+    glLinkProgram(shader);
+  }
 
   {
     GLint status;
