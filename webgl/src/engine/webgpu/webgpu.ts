@@ -53,8 +53,6 @@ import {
   CAMERA_FLAGS_SIZE,
   createShaders,
   packCamera,
-  packScene,
-  sceneBufferSize,
 } from "./shaders";
 import { texDataToRGBA16F, mipSize, RGBA16F_BYTES_PER_TEXEL } from "./ibl";
 import type { WebGPUPipelines } from "./shaders";
@@ -81,10 +79,10 @@ export const MIN_MATERIALS = 8;
  *  reports.
  *
  *  The hardware limit answers "how much *could* we hold", not "how much should
- *  we allocate". `initializeShaders()` creates the scene buffer eagerly at
- *  init at exactly `sceneBufferSize(nmaterials, MAX_LIGHTS)` bytes, so
- *  budgeting the whole limit would allocate 128 MiB of GPU memory on a typical
- *  Chrome device for a scene that has one or two materials -- and would bake
+ *  we allocate". Every batch owns a scene buffer sized
+ *  `sceneBufferSize(nmaterials, MAX_LIGHTS)`, so budgeting the whole limit
+ *  would allocate 128 MiB *per batch* on a typical Chrome device for a scene
+ *  that has one or two materials -- and would bake
  *  `NMATERIALS = 2097152` into the WGSL as a `const`.
  *
  *  1024 materials is 64 KiB, far above any real Asymptote scene (the WebGL
@@ -263,9 +261,18 @@ export class WebGPUEngine implements Renderer {
   private pipelines: WebGPUPipelines | null = null;
   /** Camera/frame data: the three matrices plus the runtime scene flags. */
   private cameraBuffer: GPUBuffer | null = null;
-  /** Materials then lights, packed by `packScene`. */
-  private sceneBuffer: GPUBuffer | null = null;
-  private bindGroup: GPUBindGroup | null = null;
+  /**
+   * Bind groups for the per-batch scene buffers, keyed by that buffer.
+   *
+   * A bind group binds a specific buffer object, so each batch's scene buffer
+   * needs its own. They are cached because the buffers are reused across frames
+   * (see `BatchBuffers.scene`); an entry is dropped whenever the IBL maps are
+   * replaced, since those are part of every group.
+   */
+  private sceneBindGroups: Map<GPUBuffer, GPUBindGroup> = new Map();
+  /** The scene lights from the last `setScene`, packed into every batch's
+   *  scene buffer. Materials are per-batch; lights are not. */
+  private sceneLights: LightData[] = [];
   private iblResources: IBLResources | null = null;
   /** Maps that arrived from the IBL bootstrap before the device existed.
    *
@@ -471,18 +478,16 @@ export class WebGPUEngine implements Renderer {
       this.delegate.setScene(lights, materials, nlightsActive, ibl, orthographic);
       return;
     }
-    if (!this.ready || !this.device || !this.sceneBuffer || !this.cameraBuffer) return;
+    if (!this.ready || !this.device || !this.cameraBuffer) return;
 
     // Keep the engine's copy current so the next `setCamera` pack is right.
     this.sceneIbl = ibl;
     this.sceneOrthographic = orthographic;
     this.sceneNlights = Math.max(0, Math.floor(nlightsActive));
-
-    this.device.queue.writeBuffer(
-      this.sceneBuffer,
-      0,
-      packScene(materials, lights, this.capabilities.maxMaterials, MAX_LIGHTS)
-    );
+    // `materials` is deliberately unused: core renumbers material indices per
+    // *batch*, so the global list cannot be packed here. `drawBatch` packs each
+    // batch's own materials into that batch's own scene buffer.
+    this.sceneLights = lights;
 
     // The orchestrator calls `setCamera` *before* `setScene` (index.ts), so
     // the flags `setCamera` packed were the previous frame's. Rewriting just
@@ -604,9 +609,10 @@ export class WebGPUEngine implements Renderer {
       brdfView: brdfMap.createView(),
     };
 
-    // The bind group freezes the *views*, so it has to be rebuilt around the
-    // new ones; the layout and the uniform/storage bindings are unchanged.
-    this.bindGroup = this.buildBindGroup();
+    // The per-batch bind groups freeze the *views*, so the cached ones have to go;
+    // `drawBatch` rebuilds them around the new maps on the next draw. The
+    // layout and the uniform/storage bindings are unchanged.
+    this.invalidateSceneBindGroups();
 
     if (old) {
       old.reflImg.destroy();
@@ -704,15 +710,19 @@ export class WebGPUEngine implements Renderer {
     }
     // `pass` is non-null only between beginFrame() and present().
     if (!this.ready || !this.device || !this.pass) return;
-    if (!this.pipelines || !this.bindGroup || !this.cameraBuffer) return;
+    // `iblResources` stands in for "the engine is fully stood up": every bind
+    // group needs its views, and `drawBatch` cannot draw without one.
+    if (!this.pipelines || !this.iblResources || !this.cameraBuffer) return;
 
     drawBatchInto(
       {
         device: this.device,
         pass: this.pass,
         pipelines: this.pipelines,
-        bindGroup: this.bindGroup,
+        makeSceneBindGroup: (scene) => this.makeSceneBindGroup(scene),
         cameraBuffer: this.cameraBuffer,
+        lights: this.sceneLights,
+        maxMaterials: this.capabilities.maxMaterials,
         buffers: this.batchBuffers,
         transparentSort: this.transparentSort,
         scene: {
@@ -897,11 +907,12 @@ export class WebGPUEngine implements Renderer {
   }
 
   /**
-   * Compile the WGSL and stand up the uniform/storage buffers and bind group.
+   * Compile the WGSL and stand up the camera buffer and the IBL placeholders.
    *
-   * Phase 3 binds `bindGroup` into the render pass from `drawBatch`, once per
-   * batch. Everything `setCamera`/`setScene`/`setViewport` write into exists by
-   * the time `ready` is set.
+   * The per-batch scene buffers and their bind groups are created lazily by
+   * `drawBatch`, since only a draw knows which batches it has. Everything
+   * `setCamera`/`setScene`/`setViewport` write into exists by the time `ready`
+   * is set.
    */
   private initializeShaders(device: GPUDevice): void {
     const nmaterials = this.capabilities.maxMaterials;
@@ -927,14 +938,10 @@ export class WebGPUEngine implements Renderer {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
-    this.sceneBuffer = device.createBuffer({
-      label: "asygl-scene",
-      size: sceneBufferSize(nmaterials, MAX_LIGHTS),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-
+    // No engine-level scene buffer: materials are per-batch, so each batch owns
+    // its own (see `BatchBuffers.scene`). Bind groups are built per batch on
+    // first use and cached in `sceneBindGroups`.
     this.iblResources = this.createIBLPlaceholders(device);
-    this.bindGroup = this.buildBindGroup();
   }
 
   /**
@@ -946,9 +953,9 @@ export class WebGPUEngine implements Renderer {
    * *views* it was given, so rebuilding it is how the new maps become visible
    * without touching the pipelines or the layout.
    */
-  private buildBindGroup(): GPUBindGroup {
+  private buildBindGroup(scene: GPUBuffer): GPUBindGroup {
     const ibl = this.iblResources;
-    if (!this.pipelines || !this.cameraBuffer || !this.sceneBuffer || !ibl || !this.device) {
+    if (!this.pipelines || !this.cameraBuffer || !ibl || !this.device) {
       throw new Error("buildBindGroup called before the engine resources exist");
     }
     return this.device.createBindGroup({
@@ -956,7 +963,7 @@ export class WebGPUEngine implements Renderer {
       layout: this.pipelines.bindGroupLayout,
       entries: [
         { binding: 0, resource: { buffer: this.cameraBuffer } },
-        { binding: 1, resource: { buffer: this.sceneBuffer } },
+        { binding: 1, resource: { buffer: scene } },
         { binding: 2, resource: ibl.reflBRDFSampler },
         { binding: 3, resource: ibl.diffuseSampler },
         { binding: 4, resource: ibl.reflImgSampler },
@@ -965,6 +972,30 @@ export class WebGPUEngine implements Renderer {
         { binding: 7, resource: ibl.brdfView },
       ],
     });
+  }
+
+  /**
+   * The bind group for one batch's scene buffer, cached per buffer.
+   *
+   * Each batch draws against its own scene buffer (see `BatchBuffers.scene`),
+   * and a bind group binds a specific buffer object -- so the cache is what
+   * keeps this from allocating a group on every draw.
+   */
+  private makeSceneBindGroup(scene: GPUBuffer): GPUBindGroup {
+    let group = this.sceneBindGroups.get(scene);
+    if (!group) {
+      group = this.buildBindGroup(scene);
+      this.sceneBindGroups.set(scene, group);
+    }
+    return group;
+  }
+
+  /** Drop every cached per-batch bind group.
+   *
+   *  Required when the IBL maps are replaced: the maps are part of every group,
+   *  so the old ones would keep pointing at destroyed texture views. */
+  private invalidateSceneBindGroups(): void {
+    this.sceneBindGroups.clear();
   }
 
   /**
@@ -1042,8 +1073,8 @@ export class WebGPUEngine implements Renderer {
     releaseBatchBuffers(this.batchBuffers);
     this.transparentSort = false;
     this.cameraBuffer = null;
-    this.sceneBuffer = null;
-    this.bindGroup = null;
+    this.sceneBindGroups.clear();
+    this.sceneLights = [];
     this.pipelines = null;
     if (this.iblResources) {
       this.iblResources.reflImg.destroy();

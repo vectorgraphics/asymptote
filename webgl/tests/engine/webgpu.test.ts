@@ -48,6 +48,12 @@ interface FakePass {
   ended: boolean;
   viewports: number[][];
   scissors: number[][];
+  /** What `drawBatch` bound, so a test can assert the draw was wired up. */
+  pipelines: any[];
+  bindGroups: any[];
+  vertexBuffers: any[];
+  indexBuffers: any[];
+  draws: number;
 }
 
 /** A GPUDevice stand-in that records what the engine asked of it. */
@@ -82,6 +88,11 @@ function fakeDevice(limits: Record<string, number> = {}) {
           ended: false,
           viewports: [],
           scissors: [],
+          pipelines: [],
+          bindGroups: [],
+          vertexBuffers: [],
+          indexBuffers: [],
+          draws: 0,
         };
         passes.push(pass);
         return {
@@ -93,6 +104,24 @@ function fakeDevice(limits: Record<string, number> = {}) {
           },
           setScissorRect: (...args: number[]) => {
             pass.scissors.push(args);
+          },
+          setPipeline: (p: any) => {
+            pass.pipelines.push(p);
+          },
+          setBindGroup: (index: number, group: any) => {
+            pass.bindGroups.push({ index, group });
+          },
+          setVertexBuffer: (slot: number, buffer: any) => {
+            pass.vertexBuffers.push({ slot, buffer });
+          },
+          setIndexBuffer: (buffer: any, format: string) => {
+            pass.indexBuffers.push({ buffer, format });
+          },
+          draw: () => {
+            pass.draws++;
+          },
+          drawIndexed: () => {
+            pass.draws++;
           },
         };
       },
@@ -855,6 +884,39 @@ async function readyEngine(limits: Record<string, number> = {}) {
 const bufferByLabel = (buffers: any[], label: string) =>
   buffers.find((b) => b.descriptor.label === label);
 
+/** A minimal but genuinely drawable batch: one triangle, one material. */
+function drawableBatch() {
+  return {
+    vertices: [0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1],
+    materialIndices: [0, 0, 0],
+    colors: [],
+    indices: [0, 1, 2],
+    nvertices: 3,
+    materials: [
+      {
+        diffuse: [1, 0, 0, 1],
+        emissive: [0, 0, 0, 1],
+        specular: [1, 1, 1, 0],
+        shininess: 10,
+        metallic: 0,
+        fresnel0: 0.5,
+        lightOn: true,
+      },
+    ],
+    type: "triangles",
+    rendered: false,
+    partial: false,
+  } as any;
+}
+
+/** An engine with a device resolved and a render pass open, so `drawBatch`
+ *  actually records something. */
+async function framedEngine(limits: Record<string, number> = {}) {
+  const h = await readyEngine(limits);
+  h.engine.beginFrame();
+  return h;
+}
+
 describe("WebGPUEngine phase 2: programs and buffers at init", () => {
   it("compiles both stages and builds the nine pipeline variants", async () => {
     // Phase 3 raised this from four: topology and depth-write state are frozen
@@ -864,12 +926,12 @@ describe("WebGPUEngine phase 2: programs and buffers at init", () => {
     const { shaderModules, pipelines, buffers, bindGroups } = await readyEngine();
     expect(shaderModules).toHaveLength(2);
     expect(pipelines).toHaveLength(9);
-    expect(bindGroups).toHaveLength(1);
-    // camera + scene only. Per-batch buffers are allocated lazily by
-    // `drawBatch`, so init still allocates exactly these two.
-    expect(buffers).toHaveLength(2);
+    // Nothing else at init. Materials are per-batch, so the scene buffer and
+    // its bind group are created lazily by `drawBatch` and cached in
+    // `sceneBindGroups`; init allocates the camera buffer alone.
+    expect(bindGroups).toHaveLength(0);
+    expect(buffers).toHaveLength(1);
     expect(bufferByLabel(buffers, "asygl-camera")).toBeDefined();
-    expect(bufferByLabel(buffers, "asygl-scene")).toBeDefined();
   });
 
   it("bakes the hardware-derived cap into the WGSL it compiles", async () => {
@@ -883,16 +945,20 @@ describe("WebGPUEngine phase 2: programs and buffers at init", () => {
     );
   });
 
-  it("allocates the scene buffer for the cap plus the light capacity", async () => {
+  it("sizes each batch's scene buffer to the cap plus the light capacity", async () => {
     const maxStorageBufferBindingSize = 1 << 16;
-    const { buffers } = await readyEngine({ maxStorageBufferBindingSize });
+    const { engine, buffers } = await framedEngine({ maxStorageBufferBindingSize });
     const nmaterials = materialsFromLimits({ maxStorageBufferBindingSize });
-    const scene = bufferByLabel(buffers, "asygl-scene");
+
+    engine.drawBatch(drawableBatch(), "material", "fill");
+
+    const scene = bufferByLabel(buffers, "asygl-batch-scene");
     expect(scene.descriptor.size).toBe(
       nmaterials * MATERIAL_STRIDE_BYTES + MAX_LIGHTS * LIGHT_STRIDE_BYTES
     );
     // The allocation must fit the limit it was derived from -- this is the
-    // assertion whose absence let a 128 MiB+2048 B buffer through.
+    // assertion whose absence let a 128 MiB+2048 B buffer through. It matters
+    // more now that every batch owns one.
     expect(scene.descriptor.size).toBeLessThanOrEqual(maxStorageBufferBindingSize);
     // UNIFORM for the camera, STORAGE for the scene; both rewritten per frame.
     expect(bufferByLabel(buffers, "asygl-camera").descriptor.usage).toBe(
@@ -902,7 +968,9 @@ describe("WebGPUEngine phase 2: programs and buffers at init", () => {
   });
 
   it("binds all eight layout entries, IBL placeholders included", async () => {
-    const { bindGroups } = await readyEngine();
+    const { engine, bindGroups } = await framedEngine();
+    engine.drawBatch(drawableBatch(), "material", "fill");
+    expect(bindGroups).toHaveLength(1);
     expect(bindGroups[0].descriptor.entries).toHaveLength(8);
   });
 
@@ -951,7 +1019,7 @@ describe("WebGPUEngine phase 2: setCamera / setScene write the uniforms", () => 
     expect(writes[0].data.byteLength).toBe(CAMERA_UNIFORM_SIZE);
   });
 
-  it("writes the scene payload and refreshes the 12 flag bytes", async () => {
+  it("refreshes the 12 flag bytes (materials are per-batch, not written here)", async () => {
     const { engine, writes } = await readyEngine();
     const materials = [
       {
@@ -968,15 +1036,14 @@ describe("WebGPUEngine phase 2: setCamera / setScene write the uniforms", () => 
 
     engine.setScene(lights as any, materials as any, 1, false, true);
 
-    expect(writes).toHaveLength(2);
-    // First: the material/light payload at offset 0.
-    expect(writes[0].offset).toBe(0);
-    const f32 = new Float32Array(writes[0].data);
-    expect(Array.from(f32.slice(0, 4))).toEqual([1, 0, 0, 1]);
-    // Second: the runtime flags, clamped into the camera buffer.
-    expect(writes[1].offset).toBe(176);
-    expect(writes[1].size).toBe(12);
-    const flags = new Uint32Array(writes[1].data, 0, 3);
+    // Exactly one write: the runtime flags in the camera buffer. `setScene`
+    // deliberately does *not* pack materials -- core renumbers material indices
+    // per batch, so packing the global list here is what caused the wrong
+    // materials to be drawn. `drawBatch` packs each batch's own.
+    expect(writes).toHaveLength(1);
+    expect(writes[0].offset).toBe(176);
+    expect(writes[0].size).toBe(12);
+    const flags = new Uint32Array(writes[0].data, 0, 3);
     expect(flags[0]).toBe(1); // nlights
     expect(flags[1]).toBe(0); // ibl
     expect(flags[2]).toBe(1); // orthographic
@@ -1089,12 +1156,18 @@ describe("WebGPUEngine.setIBLMaps (phase 6)", () => {
     expect(Array.from(write.data)).toEqual([0x3c00, 0x0000, 0xbc00, 0x3c00]);
   });
 
-  it("rebuilds the bind group around the uploaded views", async () => {
-    const { engine, bindGroups, textures } = await readyEngine();
+  it("rebinds the per-batch groups around the uploaded views", async () => {
+    const { engine, bindGroups, textures } = await framedEngine();
+    engine.drawBatch(drawableBatch(), "material", "fill");
     expect(bindGroups.length).toBe(1);
 
     engine.setIBLMaps(smallChain(), texData(4, 2), texData(2, 2));
 
+    // The cached groups froze the *old* views, so they are dropped here rather
+    // than reused; the next draw rebuilds around the new ones.
+    expect(bindGroups.length).toBe(1);
+
+    engine.drawBatch(drawableBatch(), "material", "fill");
     expect(bindGroups.length).toBe(2);
     const entries = bindGroups[1].descriptor.entries;
     const last = (label: string) =>

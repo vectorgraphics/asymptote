@@ -38,9 +38,9 @@
 // The layouts themselves live in shaders.ts and are bound by the pipelines
 // built there; this module never restates a stride or a shader location.
 
-import type { BatchData, DrawKind, DrawMode } from "../renderer";
+import type { BatchData, DrawKind, DrawMode, LightData } from "../renderer";
 import type { DrawPipelineKey, WebGPUPipelines } from "./shaders";
-import { CAMERA_FLAGS_OFFSET, CAMERA_FLAGS_SIZE } from "./shaders";
+import { CAMERA_FLAGS_OFFSET, CAMERA_FLAGS_SIZE, MAX_LIGHTS, packScene } from "./shaders";
 
 // ---------------------------------------------------------------------------
 // Buffer bookkeeping
@@ -53,13 +53,25 @@ import { CAMERA_FLAGS_OFFSET, CAMERA_FLAGS_SIZE } from "./shaders";
  *  0. Points never get an index buffer: the quad path is non-indexed. */
 export interface BatchBuffers {
   vertices: GPUBuffer | null;
+  /** The material *index* buffer (Int32, one per vertex) -- not the material
+   *  payload. Named `materials` by the legacy WebGL code; kept for parity. */
   materials: GPUBuffer | null;
   colors: GPUBuffer | null;
   indices: GPUBuffer | null;
+  /**
+   * This batch's own scene buffer (material payload + lights).
+   *
+   * Per-batch, not shared. `queue.writeBuffer` is applied at `submit()` time,
+   * after every draw in the frame has been recorded, so a single shared buffer
+   * can only ever hold the *last* batch's materials -- every draw would then
+   * read them. Each batch needs its own buffer so its materials are the ones
+   * visible when its own draw runs.
+   */
+  scene: GPUBuffer | null;
 }
 
 export function newBatchBuffers(): BatchBuffers {
-  return { vertices: null, materials: null, colors: null, indices: null };
+  return { vertices: null, materials: null, colors: null, indices: null, scene: null };
 }
 
 /** Map from a core batch object to its GPU-side bookkeeping, mirroring the
@@ -88,8 +100,20 @@ export interface DrawTarget {
   device: GPUDevice;
   pass: GPURenderPassEncoder;
   pipelines: WebGPUPipelines;
-  bindGroup: GPUBindGroup;
+  /**
+   * Build the bind group whose scene binding is `scene`.
+   *
+   * A bind group binds a specific buffer object, so each batch's scene buffer
+   * needs its own group. The engine caches them; this is called once per batch
+   * per frame at most, and only actually constructs on first use.
+   */
+  makeSceneBindGroup: (scene: GPUBuffer) => GPUBindGroup;
   cameraBuffer: GPUBuffer;
+  /** The scene lights, packed into every batch's scene buffer. Lights do not
+   *  vary per batch; materials do, which is why the buffer is per-batch. */
+  lights: LightData[];
+  /** The compiled-in material cap the scene buffers are sized for. */
+  maxMaterials: number;
   /** Per-batch GPU buffers, owned by the engine and reused across frames. */
   buffers: BatchBufferMap;
   /** The `beginTransparentSort()` flag: selects the depth-write-off
@@ -316,8 +340,27 @@ export function drawBatch(
     );
   }
 
+  // The material payload, in this batch's *own* scene buffer.
+  //
+  // Always rewritten (not gated on `copy`): materials can change between frames
+  // without the geometry being dirty, and a stale payload is exactly the bug
+  // this replaces. The buffer is small (maxMaterials*64 + MAX_LIGHTS*32 bytes)
+  // and per-batch, so there is nothing to share.
+  //
+  // It must be per-batch. `queue.writeBuffer` is applied at `submit()` time,
+  // after every draw in the frame has been recorded, so one shared buffer would
+  // hold only the last batch's materials and every draw would read them.
+  b.scene = uploadBuffer(
+    target.device,
+    "asygl-batch-scene",
+    GPUBufferUsage.STORAGE,
+    b.scene,
+    new Float32Array(packScene(batch.materials, target.lights, target.maxMaterials, MAX_LIGHTS)),
+    true
+  );
+
   target.pass.setPipeline(pipeline);
-  target.pass.setBindGroup(0, target.bindGroup);
+  target.pass.setBindGroup(0, target.makeSceneBindGroup(b.scene));
   // Bound unconditionally, like WebGL's vertexAttribPointer calls. A null slot
   // is legal WebGPU (it unbinds); for these batches it cannot happen, since
   // `batch.vertices` is empty only when `indices` is, and that returned above.
@@ -365,6 +408,7 @@ export function releaseBatchBuffers(buffers: BatchBufferMap): void {
     b.materials?.destroy();
     b.colors?.destroy();
     b.indices?.destroy();
+    b.scene?.destroy();
   }
   buffers.clear();
 }

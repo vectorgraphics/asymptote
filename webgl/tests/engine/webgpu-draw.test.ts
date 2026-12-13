@@ -287,8 +287,19 @@ async function readyEngine(): Promise<Harness> {
 /** Writes that target a *per-batch* buffer, i.e. everything except the camera
  *  and scene uniforms. `drawBatch` rewrites the camera flag bytes on every
  *  call, so a naive "no new writes" assertion would fail for the wrong reason. */
+/** Writes that target a *per-batch geometry* buffer, i.e. everything except the
+ *  camera and scene uniforms. `drawBatch` rewrites the camera flag bytes on every
+ *  call, so a naive "no new writes" assertion would fail for the wrong reason.
+ *
+ *  `asygl-batch-scene` is excluded on purpose: the material payload is rewritten
+ *  on *every* draw, because materials can change between frames without the
+ *  geometry being dirty. It is not part of the dirty-flag contract this helper
+ *  tests. */
 const batchWrites = (writes: any[]) =>
-  writes.filter((w) => String(w.buffer?.descriptor?.label ?? "").startsWith("asygl-batch"));
+  writes.filter((w) => {
+    const label = String(w.buffer?.descriptor?.label ?? "");
+    return label.startsWith("asygl-batch") && label !== "asygl-batch-scene";
+  });
 
 const buffersByLabel = (buffers: any[], label: string) =>
   buffers.filter((b) => b.descriptor.label === label);
@@ -527,6 +538,100 @@ describe("drawBatch: the Int32 material-index DEVIATION", () => {
 // ---------------------------------------------------------------------------
 // 4. dirty flags
 // ---------------------------------------------------------------------------
+
+describe("drawBatch: per-batch scene buffers", () => {
+  // Regression for the "wrong material" bug (test2.asy: the blue triangle drew
+  // black, the green square drew blue).
+  //
+  // Core renumbers material indices *per batch* (setMaterial -> materialTable),
+  // so the shaders must read that batch's own materials. A single shared scene
+  // buffer cannot express this: `queue.writeBuffer` is applied at `submit()`
+  // time, after every draw in the frame has been recorded, so the last batch's
+  // materials would win for all of them. Each batch therefore needs its own
+  // buffer -- and its own bind group, since a group binds one buffer object.
+  const BLUE = {
+    diffuse: [0, 0, 1, 1],
+    emissive: [0, 0, 0, 1],
+    specular: [0.75, 0.75, 0.75, 1],
+    shininess: 0.7,
+    metallic: 0,
+    fresnel0: 0.04,
+    lightOn: true,
+  };
+  const GREEN = {
+    diffuse: [0, 1, 0, 1],
+    emissive: [0, 0, 0, 1],
+    specular: [0.75, 0.75, 0.75, 1],
+    shininess: 0.7,
+    metallic: 0,
+    fresnel0: 0.04,
+    lightOn: true,
+  };
+
+  /** Slot 0 of a scene-buffer write, matching the `Material` struct. */
+  const slot0 = (data: ArrayBuffer) => {
+    const f32 = new Float32Array(data);
+    return { diffuse: Array.from(f32.slice(0, 4)), emissive: Array.from(f32.slice(4, 8)) };
+  };
+
+  const sceneWritesOf = (writes: any[]) =>
+    writes.filter((w) => w.buffer?.descriptor?.label === "asygl-batch-scene");
+
+  it("gives each batch its own scene buffer, holding its own materials", async () => {
+    const h = await readyEngine();
+    const a = makeBatch("material");
+    a.materials = [BLUE];
+    a.rendered = true;
+    const b = makeBatch("material");
+    b.materials = [GREEN];
+    b.rendered = true;
+
+    h.engine.drawBatch(a, "material", "fill");
+    h.engine.drawBatch(b, "material", "fill");
+
+    const writes = sceneWritesOf(h.writes);
+    // Two batches must not share one buffer -- that is the whole bug.
+    expect(new Set(writes.map((w) => w.buffer)).size).toBe(2);
+    // And each must carry its own materials, not the other's.
+    expect(slot0(writes[0].data).diffuse).toEqual([0, 0, 1, 1]); // blue
+    expect(slot0(writes[1].data).diffuse).toEqual([0, 1, 0, 1]); // green
+  });
+
+  it("binds each batch's draw to that batch's scene buffer", async () => {
+    const h = await readyEngine();
+    const a = makeBatch("material");
+    a.materials = [BLUE];
+    a.rendered = true;
+    const b = makeBatch("material");
+    b.materials = [GREEN];
+    b.rendered = true;
+
+    h.engine.drawBatch(a, "material", "fill");
+    h.engine.drawBatch(b, "material", "fill");
+
+    // Binding 1 is the scene storage buffer.
+    const bound = h.pass.bindGroups.map((bg) => bg.bindGroup.descriptor.entries[1].resource.buffer);
+    expect(bound).toHaveLength(2);
+    expect(bound[0]).not.toBe(bound[1]);
+  });
+
+  it("reuses one buffer and one bind group across frames for the same batch", async () => {
+    const h = await readyEngine();
+    const batch = makeBatch("material");
+    batch.materials = [BLUE];
+    batch.rendered = true;
+
+    h.engine.drawBatch(batch, "material", "fill");
+    const first = sceneWritesOf(h.writes)[0];
+    h.engine.drawBatch(batch, "material", "fill");
+    const second = sceneWritesOf(h.writes)[1];
+
+    // Same buffer object (not reallocated), but rewritten: materials can change
+    // between frames without the geometry being dirty.
+    expect(second.buffer).toBe(first.buffer);
+    expect(sceneWritesOf(h.writes)).toHaveLength(2);
+  });
+});
 
 describe("drawBatch: dirty-driven upload", () => {
   it("does not re-upload an unmodified batch", async () => {
