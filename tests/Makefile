@@ -1,10 +1,15 @@
 .NOTPARALLEL:
 
-# Every subdirectory is a test suite, except the byte-cache Python leaves behind
-# once any .py script here has been imported.
-TESTDIRS = $(filter-out __pycache__/,$(wildcard */))
+# The top-level Makefile exports PYTHON, so an interpreter chosen there (or in
+# the environment, e.g. on a system whose python3 is too old) runs these too.
+PYTHON ?= python3
 
-test: $(TESTDIRS) test_collections_errors test_executable_path test_relocatable test_render3d
+# Every subdirectory is a test suite, except the byte-cache Python leaves behind
+# once any .py script here has been imported, and `idir/` which is a local
+# scratch directory (gitignored) with no .asy files.
+TESTDIRS = $(filter-out __pycache__/ idir/,$(wildcard */))
+
+test: $(TESTDIRS) test_collections_errors test_surface_errors test_executable_path test_relocatable test_render3d
 
 $(TESTDIRS)::
 	@echo
@@ -12,7 +17,11 @@ $(TESTDIRS)::
 
 test_collections_errors:
 	@echo
-	python3 test_collections_errors.py
+	$(PYTHON) test_collections_errors.py
+
+test_surface_errors:
+	@echo
+	$(PYTHON) test_surface_errors.py
 
 # getExecutablePath(), through the sysdir candidate it feeds.  Listed before
 # test_relocatable in `test:` above, and .NOTPARALLEL makes prerequisite order
@@ -20,15 +29,15 @@ test_collections_errors:
 # sysdir in every row of the matrix.
 test_executable_path:
 	@echo
-	python3 test_executable_path.py --asy ../asy --asy-base-dir ../base
+	$(PYTHON) test_executable_path.py --asy ../asy --asy-base-dir ../base
 
 test_relocatable:
 	@echo
-	python3 test_relocatable.py --asy ../asy --asy-base-dir ../base
+	$(PYTHON) test_relocatable.py --asy ../asy --asy-base-dir ../base
 
 test_render3d:
 	@echo
-	python3 test_render3d.py || test $$? -eq 77
+	$(PYTHON) test_render3d.py || test $$? -eq 77
 
 $(EXTRADIRS)::
 	@echo

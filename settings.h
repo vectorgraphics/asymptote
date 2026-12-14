@@ -25,6 +25,7 @@ void glrenderWrapper();
 
 namespace settings {
 extern char *argv0;
+extern string initdir;
 
 void Warn(const string& s);
 void noWarn(const string& s);
@@ -35,6 +36,14 @@ extern const string dirsep;
 
 extern bool safe;
 
+// Default -imageURL; also the only URL auto-downloaded in safe mode.
+extern const string defaultImageURL;
+
+// True if `name` may be used as the IBL image name: it is a relative path
+// (no leading separator) containing no '%' (ambiguous in a URL) and no ".."
+// path component (either separator), so that it resolves within the image
+// library directory. Relative subdirectories are ok.
+bool iblNameOK(string const& name);
 bool globalread();
 bool globalwrite();
 
@@ -82,10 +91,6 @@ int numArgs();
 char *getArg(int n);
 
 Int getScroll();
-
-#if !defined(_MSC_VER)
-extern mode_t mask;
-#endif
 
 bool xe(const string& texengine);
 bool lua(const string& texengine);

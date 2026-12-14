@@ -21,10 +21,7 @@ import sys
 import tempfile
 from typing import Optional
 
-# One directory up from this file is the asymptote source root.
-SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_DEFAULT_ASY = os.path.join(SCRIPT_DIR, "asy")
-_DEFAULT_BASE_DIR = os.path.join(SCRIPT_DIR, "base")
+import asy_test_common
 
 SKIP = 77
 
@@ -119,7 +116,7 @@ def vulkan_device_count() -> int:
     return 0
 
 
-def render(asy: str, base_dir: str, device: Optional[int] = None) -> tuple[bool, str]:
+def render(asy: str, base_dir: str, device: Optional[str] = None) -> tuple[bool, str]:
     """Render SCENE to PNG; return (success, diagnostic)."""
     with tempfile.TemporaryDirectory() as tmpdir:
         source = os.path.join(tmpdir, "render3d.asy")
@@ -162,33 +159,30 @@ def render(asy: str, base_dir: str, device: Optional[int] = None) -> tuple[bool,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="3D bitmap rendering test.")
-    parser.add_argument(
-        "--asy",
-        default=_DEFAULT_ASY,
-        help="path to the asy executable (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--asy-base-dir",
-        default=_DEFAULT_BASE_DIR,
-        help="path to the asy base/sysdir (default: %(default)s)",
-    )
+    asy_test_common.add_asy_arguments(parser)
     parser.add_argument(
         "--device",
-        type=int,
+        type=str,
         default=None,
-        help="Vulkan device index to force (overrides $ASYMPTOTE_GPU)",
+        help="Vulkan device (index or name) to force (overrides $ASYMPTOTE_DEVICE)",
     )
     args = parser.parse_args()
 
     device = args.device
-    if device is None and os.environ.get("ASYMPTOTE_GPU"):
-        device = int(os.environ["ASYMPTOTE_GPU"])
+    if device is None and os.environ.get("ASYMPTOTE_DEVICE"):
+        device = os.environ["ASYMPTOTE_DEVICE"]
 
     print("Testing 3D rendering ... ", end="", flush=True)
     if not asy_has_vulkan(args.asy):
         print("SKIPPED (asy was built without Vulkan)")
         return SKIP
-    if device is None and vulkan_device_count() == 0:
+    asy_dir = os.path.dirname(args.asy)
+    llvmpipe = "vulkan_lvp.dll" if sys.platform == "win32" else "lvp_icd.x86_64.json"
+    if (
+        device is None
+        and not os.path.isfile(os.path.join(asy_dir, llvmpipe))
+        and vulkan_device_count() == 0
+    ):
         print("SKIPPED (no Vulkan device found)")
         return SKIP
 

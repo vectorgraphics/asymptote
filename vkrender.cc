@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <limits>
 #include <chrono>
 #include <thread>
@@ -20,11 +23,6 @@
 #include "tile.h"
 #include "vkutils.h"
 #include "ThreadSafeQueue.h"
-
-// For debugging:
-#if defined(ENABLE_VK_VALIDATION)
-#define VALIDATION
-#endif
 
 #define SHADER_DIRECTORY "shaders/"
 #define VALIDATION_LAYER "VK_LAYER_KHRONOS_validation"
@@ -49,17 +47,6 @@ void exitHandler(int);
 
 #ifdef HAVE_VULKAN
 uint32_t apiVersion=VK_API_VERSION_1_4;
-
-std::vector<const char*> instanceExtensions
-{
-  VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
-  // VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
-#if defined(VALIDATION) || defined(DEBUG)
-  VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
-  VK_EXT_DEBUG_REPORT_EXTENSION_NAME
-#endif
-
-};
 
 using namespace glm;
 
@@ -709,19 +696,6 @@ std::set<std::string> AsyVkRender::getDeviceExtensions(vk::PhysicalDevice& devic
   return extensions;
 }
 
-std::vector<const char*> AsyVkRender::getRequiredInstanceExtensions()
-{
-  uint32_t glfwExtensionCount;
-  auto const glfwExtensions = glfwGetRequiredInstanceExtensions(&glfwExtensionCount);
-  std::vector<const char*> extensions(glfwExtensions, glfwExtensions + glfwExtensionCount);
-
-  for(auto& extension : instanceExtensions) {
-    extensions.emplace_back(extension);
-  }
-
-  return extensions;
-}
-
 void AsyVkRender::createInstance()
 {
   auto appInfo = vk::ApplicationInfo(
@@ -733,7 +707,6 @@ void AsyVkRender::createInstance()
   );
   auto supportedExtensions = getInstanceExtensions();
   auto supportedLayers = vk::enumerateInstanceLayerProperties();
-  auto extensions = getRequiredInstanceExtensions();
 
   auto isLayerSupported = [supportedLayers](std::string layerName) {
     return std::find_if(
@@ -753,19 +726,30 @@ void AsyVkRender::createInstance()
       }) != supportedExtensions.end();
   };
 
-#ifdef VALIDATION
-  if (isLayerSupported(VALIDATION_LAYER)) {
-    validationLayers.emplace_back(VALIDATION_LAYER);
-  } else if (settings::verbose > 1) {
-    std::cout << "Validation layers are not supported by the current Vulkan instance" << std::endl;
+  // Vulkan validation layers are enabled at runtime via the environment
+  // variable ASY_VK_VALIDATION (off if unset or 0, on otherwise).
+  const char* valEnv = std::getenv("ASY_VK_VALIDATION");
+  enableValidation = (valEnv != nullptr && valEnv[0] != '0' && valEnv[0] != '\0');
+  if (enableValidation) {
+    if (isLayerSupported(VALIDATION_LAYER)) {
+      validationLayers.emplace_back(VALIDATION_LAYER);
+    } else {
+      std::cerr << "ASY_VK_VALIDATION is set but " << VALIDATION_LAYER
+                << " is not available. Validation disabled." << std::endl;
+      enableValidation = false;
+    }
   }
-#endif
 
   std::vector<const char*> all_extensions;
   all_extensions.reserve(supportedExtensions.size());
 
   for (const auto& str : supportedExtensions) {
-      all_extensions.push_back(str.c_str());
+    if (!enableValidation &&
+        (str == VK_EXT_DEBUG_UTILS_EXTENSION_NAME ||
+         str == VK_EXT_DEBUG_REPORT_EXTENSION_NAME)) {
+      continue;
+    }
+    all_extensions.push_back(str.c_str());
   }
 
   auto const instanceCI = vk::InstanceCreateInfo(
@@ -778,16 +762,16 @@ void AsyVkRender::createInstance()
     VEC_VIEW(validationLayers),
     VEC_VIEW(all_extensions)
   );
-#ifdef VALIDATION
 #ifndef _WIN32
-  // Preload the validation layer into global scope so its function pointer
-  // chain works correctly even though libasyvulkan.so was loaded with RTLD_LOCAL.
-  void *layerHandle = dlopen("libVkLayer_khronos_validation.so", RTLD_GLOBAL | RTLD_NOW);
-  if (!layerHandle) {
-    std::cerr << "Warning: failed to preload validation layer: "
-              << dlerror() << std::endl;
+  if (enableValidation) {
+    // Preload the validation layer into global scope so its function pointer
+    // chain works correctly even though libasyvulkan.so was loaded with RTLD_LOCAL.
+    void *layerHandle = dlopen("libVkLayer_khronos_validation.so", RTLD_GLOBAL | RTLD_NOW);
+    if (!layerHandle) {
+      std::cerr << "Warning: failed to preload validation layer: "
+                << dlerror() << std::endl;
+    }
   }
-#endif
 #endif
 
   instance = vk::createInstanceUnique(instanceCI);
@@ -796,7 +780,8 @@ void AsyVkRender::createInstance()
 
 void AsyVkRender::createDebugMessenger()
 {
-#if defined(VALIDATION)
+  if (!enableValidation) return;
+
   vk::DebugUtilsMessageSeverityFlagsEXT severityFlags(vk::DebugUtilsMessageSeverityFlagBitsEXT::eError);
   vk::DebugUtilsMessageTypeFlagsEXT typeFlags(vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation);
   if (settings::verbose > 2)
@@ -842,7 +827,6 @@ void AsyVkRender::createDebugMessenger()
   debugUtilsMsg=
           instance->createDebugUtilsMessengerEXTUnique(
           debugCreateInfo);
-#endif
 }
 
 void AsyVkRender::createSurface()
@@ -906,22 +890,67 @@ void AsyVkRender::pickPhysicalDevice()
 {
   bool remote=View && isRemoteX11();
 
-  Int device=getSetting<Int>("device");
+  string deviceSpec=getSetting<string>("device");
 
-  ssize_t count=0;
+  auto devices=instance->enumeratePhysicalDevices();
+  ssize_t count=(ssize_t)devices.size();
+
   bool showDevices=settings::verbose > 1;
-  if(device >= 0 || showDevices) {
-    for(auto& dev: instance->enumeratePhysicalDevices()) {
-      if(showDevices)
-        std::cerr << "Device " << count << ": " << dev.getProperties().deviceName << std::endl;
-      count++;
+  if(showDevices)
+    for(ssize_t i=0;i<count;i++)
+      std::cerr << "Device " << i << ": " << devices[i].getProperties().deviceName << std::endl;
+
+  auto listDevices=[&](){
+    for(ssize_t i=0;i<count;i++)
+      std::cerr << "  " << i << ": " << devices[i].getProperties().deviceName << std::endl;
+  };
+
+  // Resolve settings.device to a device index.  It may be a non-negative
+  // integer (an index) or a device name (an exact match, or else a unique
+  // case-insensitive substring of a name).  An empty value selects
+  // automatically below.
+  ssize_t index=-1;
+  if(!deviceSpec.empty()) {
+    bool allDigits=true;
+    for(char c: deviceSpec)
+      if(c<'0'||c>'9'){allDigits=false;break;}
+    if(allDigits) {
+      unsigned long ul=std::strtoul(deviceSpec.c_str(),nullptr,10);
+      if(ul>=(unsigned long)count){
+        std::cerr << "device index " << deviceSpec << " out of range; available devices:\n";
+        listDevices();
+        runtimeError("device index out of range");
+      }
+      index=(ssize_t)ul;
+    } else {
+      size_t exactCount=0, exactIdx=0, subCount=0, subIdx=0;
+      string query=deviceSpec;
+      std::transform(query.begin(),query.end(),query.begin(),
+                     [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+      for(size_t i=0;i<(size_t)count;i++){
+        string const name=string(devices[i].getProperties().deviceName.data());
+        if(name==deviceSpec){exactCount++;exactIdx=i;}
+        string lower=name;
+        std::transform(lower.begin(),lower.end(),lower.begin(),
+                       [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+        if(lower.find(query)!=string::npos){subCount++;subIdx=i;}
+      }
+      if(exactCount==1)
+        index=(ssize_t)exactIdx;
+      else if(subCount==1)
+        index=(ssize_t)subIdx;
+      else {
+        std::cerr << "no unique device matching \"" << deviceSpec << "\"; available devices:\n";
+        listDevices();
+        runtimeError("could not resolve device");
+      }
     }
   }
 
   bool software=View && remote;
 
-  if(device >= 0 && device < count) {
-    physicalDevice=instance->enumeratePhysicalDevices()[device];
+  if(index >= 0) {
+    physicalDevice=devices[index];
     checkSoftwareRenderer();
   } else {
     auto const getDeviceScore =
@@ -974,7 +1003,7 @@ void AsyVkRender::pickPhysicalDevice()
 
     std::pair<size_t, vk::PhysicalDevice> highestDeviceScore;
 
-    for (auto & dev: instance->enumeratePhysicalDevices())
+    for (auto & dev: devices)
       {
         auto const score = getDeviceScore(dev);
 
@@ -1020,7 +1049,7 @@ void AsyVkRender::checkSoftwareRenderer()
 {
   if (View && isRemoteX11()) {
     if(physicalDevice && physicalDevice.getProperties().deviceType != vk::PhysicalDeviceType::eCpu)
-      runtimeError("remote onscreen rendering requires the llvmpipe device");
+      runtimeError("remote onscreen rendering requires -device llvmpipe");
   }
 }
 
@@ -2912,7 +2941,12 @@ void AsyVkRender::createDependentBuffers()
 
 void AsyVkRender::initIBL() {
 
-  string imageDir=settings::locateFile(settings::getSetting<string>("imageDir"))+"/";
+  string imageDir=camp::ensureIBLDir();
+  if(imageDir.empty()) {
+    ibl=false;
+    createIBLPlaceholders();
+    return;
+  }
   string imagePath=imageDir+settings::getSetting<string>("image")+"/";
 
   auto const createReflectionSampler = [=](
@@ -4243,7 +4277,7 @@ void AsyVkRender::resizeFragmentBuffer(FrameObject & object) {
   switchBlendPipeline(feedbackData[0]);
 
   if (fragments > maxFragments) {
-    maxFragments=11*fragments/10;
+    maxFragments=(uint32_t) std::min(11*(uint64_t) fragments/10,(uint64_t) UINT32_MAX);
     device->waitIdle();
     updateSceneDependentBuffers();
   }
