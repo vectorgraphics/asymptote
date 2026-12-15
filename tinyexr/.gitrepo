@@ -5,8 +5,8 @@
 ;
 [subrepo]
 	remote = git@github.com:syoyo/tinyexr
-	branch = release
-	commit = 5e523cd9c161cc17a0413cc69a06cfafd17a871a
-	parent = f77e74c541f74dbd4ca1ef27b3e24d1aeb4115d2
+	branch = v3.4.0
+	commit = 9b565f64599fe25accf6ba41245c07587c4fa7f4
+	parent = 1bc6eedcaaf7e6923ff7be540072e92b5f987ffe
 	method = merge
 	cmdver = 0.4.9

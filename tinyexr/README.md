@@ -1,584 +1,454 @@
-# Tiny OpenEXR image library.
+# Tiny EXR image library.
+
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Sponsor-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/syoyo)
+
+**Pull request policy:** Only those who have made a one-time sponsorship
+contribution of US$5,000 or more are eligible to submit pull requests.
+
+**Release history**
+
+- **v3.4.0** — [Lean formalization and validation](lean/VERIFICATION.md).
 
 ![Example](https://github.com/syoyo/tinyexr/blob/release/asakusa.png?raw=true)
 
-[![AppVeyor build status](https://ci.appveyor.com/api/projects/status/k07ftfe4ph057qau/branch/release?svg=true)](https://ci.appveyor.com/project/syoyo/tinyexr/branch/release)
+### 🚀 Live demos — all run entirely in your browser
 
-[![Coverity Scan Build Status](https://scan.coverity.com/projects/5827/badge.svg)](https://scan.coverity.com/projects/5827)
+| 🌐 [**EXR viewer**](https://syoyo.github.io/tinyexr/) | 🎨 [**tocio — OCIO + ACES 2.0**](https://syoyo.github.io/tinyexr/tocio/) | 🧊 [**texcomp — GPU texture compression**](https://syoyo.github.io/tinyexr/texcomp/) |
+|---|---|---|
+| Decode and view `.exr` by drag-and-drop — supported codecs (ZIP / PIZ / PXR24 / B44 / ZSTD / HTJ2K). Spectral EXRs get a wavelength scrubber with **CIE→sRGB** preview, deep images a 3D point cloud. Mobile/touch-friendly, with a fullscreen mode. | Apply an **OpenColorIO** transform — including the **ACES 2.0** output transforms — on **WebGL2**, from a live, editable OCIO config that **JIT-compiles to a GLSL shader**. [More ↓](#tocio--tiny-pure-c11-opencolorio-engine) | Compress to **BC1/3/5/6H/7, ETC2, EAC, ASTC (LDR + HDR)** and decompress back, beside an amplified error view. HDR vs 8-bit under exposure, normal maps ranked by **angular error** (BC5 beats BC7), cubemap/octahedral, downloadable **KTX2 / DDS**. [More ↓](#texcomp--gpu-texture-compression) |
 
-`tinyexr` is a small, single header-only library to load and save OpenEXR (.exr) images.
-`tinyexr` is written in portable C++ (no library dependency except for STL), thus `tinyexr` is good to embed into your application.
-To use `tinyexr`, simply copy `tinyexr.h`, `miniz.c` and `miniz.h`(for zlib. You can use system-installed zlib instead of miniz, or the zlib implementation included in `stb_image[_write].h`. Controlled with `TINYEXR_USE_MINIZ` and `TINYEXR_USE_STB_ZLIB` compile flags) into your project.
+[![CI](https://github.com/syoyo/tinyexr/actions/workflows/ci.yml/badge.svg?branch=release)](https://github.com/syoyo/tinyexr/actions/workflows/ci.yml)
 
-# Security
+`tinyexr` is a small, pure-C11 library to load and save OpenEXR (.exr)
+images, designed to embed into your application. See the
+[library overview](#tinyexr--pure-c11-library) for supported features
+and integration details.
 
-TinyEXR does not use C++ exception.
+**Performance at a glance** — single-thread decode/encode vs the reference
+OpenEXR library, with the vendored **libdeflate** backend on/off (and HTJ2K,
+which has no deflate path). With the same backend TinyEXR meets or beats OpenEXR
+on the deflate family:
 
-TinyEXR now does not use `assert` from v1.0.4(2023/06/04), except for miniz's assert.
-(We plan to use wuff's zlib for better security and performance)
+![Decode throughput: tinyexr libdeflate on/off vs OpenEXR](doc/perf-libdeflate-htj2k-decode.png)
 
-TinyEXR is fuzz tested and **currently no security issues**(No seg fault for any malcious/corrupted input EXR data) as of v1.0.7.
+![Encode throughput: tinyexr libdeflate on/off vs OpenEXR](doc/perf-libdeflate-htj2k-encode.png)
 
-# Features
+On **ARM64 (Apple M1 / NEON)**, single-thread throughput is now on-par with
+OpenEXR/OpenJPH for HTJ2K when using the opt-in M1 scheduler tuning:
 
-Current status of `tinyexr` is:
+![Decode throughput, single thread (Apple M1 / NEON)](doc/perf-arm-decode.png)
 
-- OpenEXR v1 image
-  - [x] Scanline format
-  - [x] Tiled format
-    - [x] Tile format with no LoD (load).
-    - [x] Tile format with LoD (load).
-    - [x] Tile format with no LoD (save).
-    - [x] Tile format with LoD (save).
-  - [x] Custom attributes
-- OpenEXR v2 image
-  - [ ] Multipart format
-    - [x] Load multi-part image
-    - [x] Save multi-part image
-    - [ ] Load multi-part deep image
-    - [ ] Save multi-part deep image
-  - [ ] deepscanline 
-- OpenEXR v2 deep image
-  - [x] Loading scanline + ZIPS + HALF or FLOAT pixel type.
-- Compression
-  - [x] NONE
-  - [x] RLE
-  - [x] ZIP
-  - [x] ZIPS
-  - [x] PIZ
-  - [x] ZFP (tinyexr extension)
-  - [ ] B44?
-  - [ ] B44A?
-  - [ ] PIX24?
-  - [ ] DWA (not planned, patent encumbered)
-- Line order.
-  - [x] Increasing, decreasing (load)
-  - [ ] Random?
-  - [x] Increasing (save)
-  - [ ] decreasing (save)
-- Pixel format (UINT, FLOAT).
-  - [x] UINT, FLOAT (load)
-  - [x] UINT, FLOAT (deep load)
-  - [x] UINT, FLOAT (save)
-  - [ ] UINT, FLOAT (deep save)
-- Support for big endian machine.
-  - [x] Loading scanline image
-  - [x] Saving scanline image
-  - [x] Loading multi-part channel EXR (not tested)
-  - [x] Saving multi-part channel EXR (not tested)
-  - [ ] Loading deep image
-  - [ ] Saving deep image
-- Optimization
-  - [x] C++11 thread loading
-  - [ ] C++11 thread saving
-  - [ ] ISPC?
-  - [x] OpenMP multi-threading in EXR loading.
-  - [x] OpenMP multi-threading in EXR saving.
-  - [ ] OpenMP multi-threading in deep image loading.
-  - [ ] OpenMP multi-threading in deep image saving.
-* C interface.
-  * You can easily write language bindings (e.g. golang)
+![Encode throughput, single thread (Apple M1 / NEON)](doc/perf-arm-encode.png)
 
-# Supported platform
+See [Performance vs OpenEXR](#performance-vs-openexr) below and
+[`doc/performance-vs-openexr.md`](doc/performance-vs-openexr.md) for the full
+codec-by-codec and multi-threaded numbers.
 
-* [x] x86-64
-  * [x] Windows 7 or later
-  * [x] Linux(posix) system
-  * [x] macOS
-* [x] AARCH64
-  * [x] aarch64 linux(e.g. Raspberry Pi)
-  * [x] Android
-  * [x] iOS
-  * [x] macOS
-* [ ] RISC-V(Should work)
-* [x] Big endian machine(not maintained, but should work)
-  * SPARC, PowerPC, ...
-* [x] WebAssembly(JavaScript)
-  * Loader only(See ![js](experimental/js/))
-* [x] Python binding
-  * Loader only https://pypi.org/project/pytinyexr/
+# TinyEXR — pure-C11 library
 
-# Requirements
+TinyEXR is a **pure-C11** library with a public C API in `include/exr.h` and
+implementations in `src/*.c`.
 
-* C++ compiler(C++11 recommended. C++03 may work)
+Highlights:
 
-# Use case
+| Area | Support |
+|---|---|
+| **Language** | Pure C11 core (no C++ in the library); the public header is C++-safe |
+| **Codecs** (read + write) | NONE · RLE · ZIP · ZIPS · PIZ · PXR24 · B44/B44A · ZSTD · HTJ2K — DWAA/DWAB intentionally unsupported |
+| **Image kinds** | Scanline + tiled (ONE_LEVEL / MIPMAP / RIPMAP), multipart, deep |
+| **Streaming** | Block-at-a-time I/O for bounded working memory (see below) |
+| **Custom attributes** | Read **and** write arbitrary header attributes; round-trip through save |
+| **Spectral** (JCGT 2021 / afichet `spectral-exr`) | Emissive / reflective / polarised; wavelength-cube load + save. Viewer: wavelength scrubber, CIE→sRGB color, per-pixel spectrum plot |
+| **Portability** | Freestanding-capable core, callback file I/O, Emscripten WASM (powers the [live viewer](https://syoyo.github.io/tinyexr/)) |
+| **Extras** | Allocator hook, runtime SIMD dispatch (SSE2/SSE4.1/AVX2/F16C, NEON), fuzzed sanitizer-clean test suite |
 
-## New TinyEXR (v0.9.5+)
+Build: `make lib` (`build/libtinyexr3.a`), `make test-c`, `make c11-gate`.
+Unit tests live in `test/unit/test_exr_v3.c` (run under ASan/UBSan via `make
+test-c`); `make fuzz-corpus` replays the fuzzer corpus.
 
-* Godot. Multi-platform 2D and 3D game engine https://godotengine.org/
-* Filament. PBR engine(used in a converter tool). https://github.com/google/filament
-* PyEXR. Loading OpenEXR (.exr) images using Python. https://github.com/ialhashim/PyEXR
-* The-Forge. The Forge Cross-Platform Rendering Framework PC, Linux, Ray Tracing, macOS / iOS, Android, XBOX, PS4 https://github.com/ConfettiFX/The-Forge
-* psdr-cuda. Path-space differentiable renderer. https://github.com/uci-rendering/psdr-cuda
-* Studying Microfacets BSDFs https://virtualgonio.pages.xlim.fr/
-* Your project here!
+The zlib backend for ZIP/ZIPS/PXR24 is selected with `DEFLATE=auto|libdeflate|intree`
+(default `auto` → vendored **libdeflate**, faster on natural-image data). `intree`
+builds the dependency-free pure-C codec only; freestanding and WASM builds always
+use it. Both codecs link under `auto`, so you can switch at runtime with
+`exr_zlib_set_backend()` (e.g. for testing or to honor a custom allocator).
 
-## Older TinyEXR (v0.9.0)
+## Performance vs OpenEXR
 
-* mallie https://github.com/lighttransport/mallie
-* Cinder 0.9.0 https://libcinder.org/notes/v0.9.0
-* Piccante (develop branch) http://piccantelib.net/
-* Your project here!
+Benchmarked against the reference **OpenEXR** library (4.0-dev) on an idle AMD
+Ryzen 9 3950X (Zen2), `asakusa.exr` 660×440, fully in-memory, both pinned to the
+same thread count. Throughput in megapixels/s. Full writeup + charts:
+[`doc/performance-vs-openexr.md`](doc/performance-vs-openexr.md).
 
-## Examples
+- **Single thread, dependency-free decode** (`DEFLATE=intree`): TinyEXR is faster
+  on the cheap codecs — **uncompressed ~3.4×** (2699 vs 789) and **RLE ~2.5×**
+  (230 vs 93). With the pure-C deflate codec OpenEXR leads the compressed family
+  (ZIP ~1.2×, PXR24 ~1.8×, ZIPS ~2.1×, PIZ ~2.7×, HTJ2K ~2.5–3×), thanks to its
+  libdeflate / tuned PIZ / OpenJPH backends.
+- **Single-thread encode:** ties/wins on RLE/PIZ/B44; OpenEXR is ~1.5× on
+  ZIP/ZIPS, ~1.8× on PXR24, ~4× on HTJ2K.
+- **Default decode uses libdeflate** (`DEFLATE=auto`): with the same backend
+  TinyEXR **matches or beats** OpenEXR on the deflate family — ZIP decode
+  **1.37×** (80.8 vs 58.8), sizes byte-identical. On a broad natural-image corpus
+  this is a large lift over the in-tree codec (ZIP ~+73%, ZIPS ~+63%, PXR24 ~+55%).
+  The in-tree inflate is *faster* than libdeflate on smooth, highly-compressible
+  data (~+8% on 4K texture packs) but slower on high-entropy natural images, so
+  libdeflate is the safer hosted default; both link and switch at runtime via
+  `exr_zlib_set_backend()`.
+- **In-tree codec tuning:** PIZ now has an OpenEXR-style two-window Huffman
+  reader and is effectively on-par on the Ryzen 9 3950X snapshot (**33.8 vs
+  35.6 MP/s** decode). ZSTD (vendored upstream) decodes ~410–420 Mpix/s here,
+  ahead of the libdeflate ZIP path.
+- **Multi-threaded** (opt-in C11 threads, `make … THREADS=1` +
+  `exr_set_num_threads(n)`): per-block parallel encode/decode scales **~5×
+  (ZIP) to ~8.8× (ZIPS)** to 16 threads. At 16 threads TinyEXR **out-decodes
+  OpenEXR on RLE/ZIP/ZIPS/B44** (in-tree), and leads the whole deflate family
+  decisively with libdeflate (ZIP decode 339.6 vs 226.6, ZIPS 358.5 vs 151.1).
 
-* [examples/deepview/](examples/deepview) Deep image view
-* [examples/rgbe2exr/](examples/rgbe2exr) .hdr to EXR converter
-* [examples/exr2rgbe/](examples/exr2rgbe) EXR to .hdr converter
-* [examples/ldr2exr/](examples/exr2rgbe) LDR to EXR converter
-* [examples/exr2ldr/](examples/exr2ldr) EXR to LDR converter
-* [examples/exr2fptiff/](examples/exr2fptiff) EXR to 32bit floating point TIFF converter
-  * for 32bit floating point TIFF to EXR convert, see https://github.com/syoyo/tinydngloader/tree/release/examples/fptiff2exr
-* [examples/cube2longlat/](examples/cube2longlat) Cubemap to longlat (equirectangler) converter
+Compressed sizes are essentially identical (the formats interoperate). Net:
+TinyEXR is the fast, dependency-free choice for read latency and cheap codecs;
+enabling libdeflate and/or threads puts it ahead of OpenEXR on the deflate family
+too.
 
-## Experimental
+## Streaming block I/O (bounded working memory)
 
-* [experimental/js/](experimental/js) JavaScript port using Emscripten
+The pure-C11 API (`include/exr.h`) can decode and encode an EXR one block at
+a time — one scanline block or one tile. File readers and callback sources fetch
+only the requested ranges: they retain metadata/offset tables and active chunk
+buffers rather than a copy of the whole encoded file. This covers scanline,
+tiled (ONE_LEVEL/MIPMAP/RIPMAP), multipart, and deep parts. Memory readers remain
+zero-copy.
 
-## Usage
+Callback sources require a known length and random access. Requests are at most
+64 KiB; `EXR_WOULD_BLOCK` exposes the pending range for prefix supplies and retry
+of the same operation. Header parsing uses a small read-ahead window. Whole-part
+reads retain their decoded output; parallel source reads additionally buffer a
+batch capped by the worker count (maximum 64 chunks), with callbacks invoked
+only on the calling thread. File-source resources close with the reader.
 
-NOTE: **API is still subject to change**. See the source code for details.
+**Decode** — iterate the chunks of a part, decode each into a small caller
+buffer, and unpack the channels you need:
 
-Include `tinyexr.h` with `TINYEXR_IMPLEMENTATION` flag (do this only for **one** .cc file).
-
-```cpp
-//Please include your own zlib-compatible API header before
-//including `tinyexr.h` when you disable `TINYEXR_USE_MINIZ`
-//#define TINYEXR_USE_MINIZ 0
-//#include "zlib.h"
-//Or, if your project uses `stb_image[_write].h`, use their
-//zlib implementation:
-//#define TINYEXR_USE_STB_ZLIB 1
-#define TINYEXR_IMPLEMENTATION
-#include "tinyexr.h"
-```
-
-### Compile flags
-
-* `TINYEXR_USE_MINIZ` Use miniz (default = 1). Please include `zlib.h` header before `tinyexr.h` if you disable miniz support(e.g. use system's zlib).
-* `TINYEXR_USE_STB_ZLIB` Use zlib from `stb_image[_write].h` instead of miniz or the system's zlib (default = 0).
-* `TINYEXR_USE_PIZ` Enable PIZ compression support (default = 1)
-* `TINYEXR_USE_ZFP` Enable ZFP compression support (TinyEXR extension, default = 0)
-* `TINYEXR_USE_THREAD` Enable threaded loading/storing using C++11 thread (Requires C++11 compiler, default = 0)
-  * Use `TINYEXR_MAX_THREADS` over 0 to use MIN(TINYEXR_MAX_THREADS,hardware_concurrency()) in stead off hardware_concurrency(). (default = 0)
-* `TINYEXR_USE_OPENMP` Enable OpenMP threading support (default = 1 if `_OPENMP` is defined)
-  * Use `TINYEXR_USE_OPENMP=0` to force disable OpenMP code path even if OpenMP is available/enabled in the compiler.
-* `TINYEXR_USE_COMPILER_FP16` Enable use of compiler provided FP16<>FP32 conversions when available (default = 0)
-
-### Quickly reading RGB(A) EXR file.
-
-```cpp
-  const char* input = "asakusa.exr";
-  float* out; // width * height * RGBA
-  int width;
-  int height;
-  const char* err = NULL; // or nullptr in C++11
-
-  int ret = LoadEXR(&out, &width, &height, input, &err);
-
-  if (ret != TINYEXR_SUCCESS) {
-    if (err) {
-       fprintf(stderr, "ERR : %s\n", err);
-       FreeEXRErrorMessage(err); // release memory of error message.
+```c
+exr_reader *r;
+exr_reader_open_memory(data, size, NULL, &r);     /* or _open_source for I/O */
+uint32_t n;
+exr_reader_num_blocks(r, /*part*/0, &n);
+for (uint32_t i = 0; i < n; ++i) {
+    exr_block_info bi;
+    exr_reader_block_info(r, 0, i, &bi);          /* geometry, no pixel I/O */
+    void *blk = malloc(bi.uncompressed_size);
+    exr_reader_decode_block(r, 0, i, blk, bi.uncompressed_size);
+    for (int c = 0; c < header->num_channels; ++c) {
+        /* per-channel planar samples for this block */
+        exr_block_extract_channel(header, &bi, blk, bi.uncompressed_size,
+                                  c, dst[c].data, dst[c].size);
     }
-  } else {
-    ...
-    free(out); // release memory of image data
-  }
-
+    free(blk);
+}
+exr_reader_close(r);
 ```
 
-### Reading layered RGB(A) EXR file.
+Deep parts use the two-step `exr_reader_decode_deep_counts` (which validates the
+count capacity and returns the total sample count) followed by
+`exr_reader_decode_deep_samples` with an `exr_buffer` per channel.
 
-If you want to read EXR image with layer info (channel has a name with delimiter `.`), please use `LoadEXRWithLayer` API.
+**Encode** — describe parts with `exr_writer_add_part`, then stream blocks to a
+file (or a custom seekable `exr_data_sink`); the offset table is backpatched at
+`end_stream`:
 
-You need to know layer name in advance (e.g. through `EXRLayers` API).
-
-```cpp
-  const char* input = ...;
-  const char* layer_name = "diffuse"; // or use EXRLayers to get list of layer names in .exr
-  float* out; // width * height * RGBA
-  int width;
-  int height;
-  const char* err = NULL; // or nullptr in C++11
-
-  // will read `diffuse.R`, `diffuse.G`, `diffuse.B`, (`diffuse.A`) channels
-  int ret = LoadEXRWithLayer(&out, &width, &height, input, layer_name, &err);
-
-  if (ret != TINYEXR_SUCCESS) {
-    if (err) {
-       fprintf(stderr, "ERR : %s\n", err);
-       FreeEXRErrorMessage(err); // release memory of error message.
-    }
-  } else {
-    ...
-    free(out); // release memory of image data
-  }
-
+```c
+exr_writer *w;
+exr_writer_create(NULL, &w);
+exr_writer_add_part(w, &header, NULL);            /* geometry/channels/tiling */
+exr_writer_begin_stream_file(w, "out.exr", EXR_COMPRESSION_ZIP);
+for (int y = ymin; y <= ymax; y += lines_per_block)
+    exr_writer_write_scanline_block(w, 0, y, channel_rows,
+                                    header.num_channels); /* sized buffers */
+exr_writer_end_stream(w);                          /* backpatch + close */
+exr_writer_destroy(w);
 ```
 
-### Loading Singlepart EXR from a file.
+Tiles use `exr_writer_write_tile` (the caller supplies each level's tiles for
+mipmap/ripmap); deep parts use `exr_writer_write_deep_scanline_block` /
+`exr_writer_write_deep_tile`.
 
-Scanline and tiled format are supported.
+## Spectral images
 
-```cpp
-  // 1. Read EXR version.
-  EXRVersion exr_version;
+The API reads and writes spectral EXRs in the JCGT 2021 layout
+(afichet/[spectral-exr](https://github.com/afichet/spectral-exr)) — emissive
+(`S{n}.{wavelength}nm`), reflective (`T.{wavelength}nm`), and polarised
+(Stokes S0–S3) spectra, with the comma decimal convention. Helpers
+(`exr_is_spectral`, `exr_spectrum_type_of`, `exr_spectral_channel_wavelength`,
+`exr_spectral_wavelengths`, …) plus a high-level wavelength-cube
+(`exr_spectral_load_from_file/memory`, `exr_spectral_setup_emissive/reflective`)
+live in `include/exr.h`. The [browser viewer](#freestanding--embedded--wasm)
+opens a spectral EXR as a wavelength scrubber with a per-pixel spectrum plot and
+a CIE→sRGB color composite. Multipart input is supported: the convenience
+loaders discover the first flat spectral part, while
+`exr_spectral_load_part_from_file/memory` select an explicit part index. Only the
+selected part's pixels are decoded; deep spectral parts remain unsupported.
 
-  int ret = ParseEXRVersionFromFile(&exr_version, argv[1]);
-  if (ret != 0) {
-    fprintf(stderr, "Invalid EXR file: %s\n", argv[1]);
-    return -1;
-  }
+## Freestanding / embedded / WASM
 
-  if (exr_version.multipart) {
-    // must be multipart flag is false.
-    return -1;
-  }
+The core (`src/*.c` except `src/exr_stdio.c`) is freestanding: it depends only
+on `<stdint.h>`, `<stddef.h>`, and `<limits.h>` — no `<stdio.h>`, `<stdlib.h>`,
+`<string.h>`, or `<math.h>`.
 
-  // 2. Read EXR header
-  EXRHeader exr_header;
-  InitEXRHeader(&exr_header);
+- **No stdio in the core.** All file I/O lives in the optional `src/exr_stdio.c`
+  (`exr_load_from_file`, `exr_save_to_file`, `exr_writer_finalize_to_file`,
+  `exr_writer_begin_stream_file`, `exr_reader_open_file`). Link it for the
+  convenient path-based helpers; omit it for embedded/WASM. Everything else does
+  I/O through caller callbacks: `exr_data_source` (read) for the reader and
+  `exr_data_sink` (write/seek/close) for the streaming writer.
+- **`-DEXR_FREESTANDING`** drops the default malloc/free allocator (the caller
+  must pass an `exr_allocator`; `exr_default_allocator()` returns NULL) and uses
+  the internal mem/str implementations in `src/exr_freestanding.c` instead of
+  `<string.h>`. `-DEXR_NO_ZSTD` drops the vendored zstd codec (and its
+  allocator); `-DEXR_NO_B44` drops the B44 codec. The B44 perceptual tables are
+  computed once at runtime (into `.bss`) using a small in-tree `exp`/`log`
+  (`src/exr_b44.c`), so the core needs no `<math.h>` and bakes no large table
+  into the object; the table test verifies they match a libm reference
+  bit-for-bit (`tools/gen_b44_tables.c` regenerates a precomputed variant if one
+  is ever wanted).
+- `make freestanding-gate` proves the core builds with no libc (scans every
+  object with `nm` for forbidden symbols) and runs a memory round-trip.
 
-  const char* err = NULL; // or `nullptr` in C++11 or later.
-  ret = ParseEXRHeaderFromFile(&exr_header, &exr_version, argv[1], &err);
-  if (ret != 0) {
-    fprintf(stderr, "Parse EXR err: %s\n", err);
-    FreeEXRErrorMessage(err); // free's buffer for an error message
-    return ret;
-  }
+**WASM** (`make wasm`, needs `emcc`): builds `build/exr_v3.mjs` + `.wasm` from
+the core plus the pure-C binding `examples/wasm/exr_wasm.c`
+(`exrw_decode_rgba` / `exrw_encode_rgba` / `exrw_free`), with `FILESYSTEM=0`.
+See `examples/wasm/README.md` and the `node examples/wasm/test.mjs` smoke test.
 
-  // // Read HALF channel as FLOAT.
-  // for (int i = 0; i < exr_header.num_channels; i++) {
-  //   if (exr_header.pixel_types[i] == TINYEXR_PIXELTYPE_HALF) {
-  //     exr_header.requested_pixel_types[i] = TINYEXR_PIXELTYPE_FLOAT;
-  //   }
-  // }
+**Browser viewer** (`web/viewer/`, needs `emcc` + CMake): a self-contained
+WebGL2 EXR viewer built on the streaming block API — drag-and-drop / upload,
+load progress, exposure / gamma / channel controls, zoom / pan, data/display
+window + region overlays, a pixel picker, a deep-image 3D point cloud, a
+spectral wavelength scrubber + CIE→sRGB color + per-pixel spectrum plot, and a
+mobile/touch-friendly UI with fullscreen. Build it with the Emscripten CMake
+toolchain (MinSizeRel + `-Oz`):
 
-  EXRImage exr_image;
-  InitEXRImage(&exr_image);
-
-  ret = LoadEXRImageFromFile(&exr_image, &exr_header, argv[1], &err);
-  if (ret != 0) {
-    fprintf(stderr, "Load EXR err: %s\n", err);
-    FreeEXRHeader(&exr_header);
-    FreeEXRErrorMessage(err); // free's buffer for an error message
-    return ret;
-  }
-
-  // 3. Access image data
-  // `exr_image.images` will be filled when EXR is scanline format.
-  // `exr_image.tiled` will be filled when EXR is tiled format.
-
-  // 4. Free image data
-  FreeEXRImage(&exr_image);
-  FreeEXRHeader(&exr_header);
+```sh
+cd web/viewer
+./build.sh          # emcmake cmake -S . -B build -DCMAKE_BUILD_TYPE=MinSizeRel && cmake --build build
+python3 -m http.server   # then open http://localhost:8000/
 ```
 
-### Loading Multipart EXR from a file.
+See `web/viewer/README.md` for details.
 
-Scanline and tiled format are supported.
+## Input validation and profiling
 
-```cpp
-  // 1. Read EXR version.
-  EXRVersion exr_version;
+Tiled channels require unit x/y sampling. Unsupported subsampling is rejected
+before mipmap/ripmap generation; scanline subsampling remains supported. The
+viewer reconstructs Y/RY/BY at every mipmap/ripmap level, including edge tiles.
 
-  int ret = ParseEXRVersionFromFile(&exr_version, argv[1]);
-  if (ret != 0) {
-    fprintf(stderr, "Invalid EXR file: %s\n", argv[1]);
-    return -1;
-  }
+`make wasm-source-test` runs the source, ownership, spectral, and viewer tests
+on WASM32 with checked memory accesses and UBSan. It verifies 32-bit pointers
+and exercises sparse files above 5 GiB without allocating the holes. Set
+`EMCC` and `NODE` for the local Emscripten SDK. Temporary EXRs stay inside the
+module's in-memory filesystem. Native `make test-c THREADS=1` also verifies
+caller-thread callbacks and low CPU use while the input source is delayed.
 
-  if (!exr_version.multipart) {
-    // must be multipart flag is true.
-    return -1;
-  }
+`make bench-source THREADS=1` compares memory, bounded file, and block reads;
+`make bench-source-large THREADS=1` adds 2048×2048 and 32-channel sweeps.
+See [the benchmark notes](benchmark/README-source.md) for methodology and results.
+When changing release-library thread flags, rebuild with `make -B lib THREADS=1`
+first (release object flags are not tracked).
 
-  // 2. Read EXR headers in the EXR.
-  EXRHeader **exr_headers; // list of EXRHeader pointers.
-  int num_exr_headers;
-  const char *err = NULL; // or nullptr in C++11 or later
+## Lean formalization and verification
 
-  // Memory for EXRHeader is allocated inside of ParseEXRMultipartHeaderFromFile,
-  ret = ParseEXRMultipartHeaderFromFile(&exr_headers, &num_exr_headers, &exr_version, argv[1], &err);
-  if (ret != 0) {
-    fprintf(stderr, "Parse EXR err: %s\n", err);
-    FreeEXRErrorMessage(err); // free's buffer for an error message
-    return ret;
-  }
+The [Lean formalization and verification summary](lean/VERIFICATION.md)
+describes the machine-checked OpenEXR container and codec models, including
+the complete successful PIZ block encoder/decoder round trip, proof
+preconditions, validation results and remaining boundaries. The C implementation
+is checked against these models through structural and codec differential tests;
+the Lean proofs establish properties of the models rather than the C code.
 
-  printf("num parts = %d\n", num_exr_headers);
+See the [Lean package documentation](lean/README.md) for the module inventory
+and build commands. DWAA/DWAB remain intentionally unsupported.
 
+## Third-party licenses
 
-  // 3. Load images.
+- **Core** — 3-clause BSD, dependency-free. The HTJ2K/JPH and DEFLATE/PIZ/B44
+  codec implementations are original in-tree code.
+- **zstd** (`deps/zstd/`, optional, on by default) — BSD-3-Clause, Facebook.
+- **libdeflate** (vendored ZIP/ZIPS/PXR24 backend, default on hosted builds via
+  `DEFLATE=auto`; `DEFLATE=intree` and freestanding/WASM use the pure-C codec) —
+  MIT.
 
-  // Prepare array of EXRImage.
-  std::vector<EXRImage> images(num_exr_headers);
-  for (int i =0; i < num_exr_headers; i++) {
-    InitEXRImage(&images[i]);
-  }
+---
 
-  ret = LoadEXRMultipartImageFromFile(&images.at(0), const_cast<const EXRHeader**>(exr_headers), num_exr_headers, argv[1], &err);
-  if (ret != 0) {
-    fprintf(stderr, "Parse EXR err: %s\n", err);
-    FreeEXRErrorMessage(err); // free's buffer for an error message
-    return ret;
-  }
+# tocio — tiny pure-C11 OpenColorIO engine
 
-  printf("Loaded %d part images\n", num_exr_headers);
+Alongside the EXR codec, this repo ships **tocio** (`sandbox/tocio/`): a tiny,
+self-contained, **pure-C11** [OpenColorIO](https://opencolorio.org) config engine
+and code generator. It parses an OCIO config (a YAML subset), resolves a colour
+transform into a flat op list, and runs it on the CPU, ahead-of-time as
+C / GLSL / Metal source, or through a small JIT — with first-class **ACES 2.0**
+support.
 
-  // 4. Access image data
-  // `exr_image.images` will be filled when EXR is scanline format.
-  // `exr_image.tiled` will be filled when EXR is tiled format.
+> 🎨 **Live demo:** [**tocio OCIO + ACES 2.0 viewer**](https://syoyo.github.io/tinyexr/tocio/)
+> — decode an EXR and apply an OCIO transform on **WebGL2**, with a live, editable
+> OCIO config that **JIT-compiles to a GLSL shader**.
 
-  // 5. Free images
-  for (int i =0; i < num_exr_headers; i++) {
-    FreeEXRImage(&images.at(i));
-  }
+Highlights:
 
-  // 6. Free headers.
-  for (int i =0; i < num_exr_headers; i++) {
-    FreeEXRHeader(exr_headers[i]);
-    free(exr_headers[i]);
-  }
-  free(exr_headers);
+| Area | Support |
+|---|---|
+| **Language** | Pure C11, freestanding-capable (no libc/libm beyond `stdint`/`stddef`; all heap via an allocator hook), zero external dependencies |
+| **Config** | OCIO YAML-subset parser: colorspaces, roles, displays/views, view transforms, looks, scene↔display reference bridging; Iridas `.cube`, Sony `.spi1d`/`.spi3d`, and ACES **CLF** LUT files |
+| **Execution** | CPU interpreter (scalar + **SSE2/AVX2**, **NEON**), AOT **C** source, **GLSL** (WebGL2 / Vulkan) and **Metal** shader generators, and a **JIT** (x86-64 SSE2/AVX + AArch64 NEON machine code; emits GLSL under WASM) |
+| **ACES** | **ACES 2.0** output transforms (CAM16 *JMh* tonescale + chroma / gamut compression) — SDR, HDR, and **D60-simulation** variants; ACEScc / ACEScct / ACEScg / ACES2065-1, the 1.3 RGC gamut-compress LMT, ARRI / Sony / RED / Panasonic camera-log inputs, and sRGB / Rec.1886 / PQ / DCDM / Display-P3 display encodings |
+| **Ops** | Matrix, range, exponent / MonCurve, log / log-camera, fixed-function, 1D/3D LUT — invertible where the math allows |
+
+**Validated against the real configs.** `make tocio-validate` parses the
+AcademySoftwareFoundation ACES OCIO configs and compares every transform tocio
+builds against PyOpenColorIO (the C++ reference engine) on fixed samples —
+currently **350 / 377 transforms verified, 0 mismatches** on in-range samples.
+
+Build & test:
+
+```sh
+make tocio-lib         # build/libtocio.a
+make tocio-test        # unit tests
+make tocio-fetch-ref   # fetch the ACES OCIO configs (once)
+make tocio-validate    # numerical validation vs PyOpenColorIO
+make wasm-tocio-demo   # web/tocio/ browser demo (needs Emscripten)
 ```
 
+See [`sandbox/tocio/`](sandbox/tocio/) for the engine and
+[`web/tocio/`](web/tocio/) for the demo.
 
-Saving Scanline EXR file.
+---
 
-```cpp
-  // See `examples/rgbe2exr/` for more details.
-  bool SaveEXR(const float* rgb, int width, int height, const char* outfilename) {
+# tir — tiny content-aware image resize
 
-    EXRHeader header;
-    InitEXRHeader(&header);
+The repo also ships **tir** (`tools/resize/`): a small, fast, **pure-C11**
+image resizer that is HDR-, normal-map-, and displacement/height-map-aware.
+Standalone (no dependency on the EXR codec — only the CLI and benchmark link
+`libtinyexr3.a` for file I/O), one arena allocation per resize, with runtime
+SIMD dispatch. Separable two-pass resampling over f32 with precomputed,
+edge-folded, zero-padded coefficient tables and a streaming ring buffer
+(O(support) memory).
 
-    EXRImage image;
-    InitEXRImage(&image);
-
-    image.num_channels = 3;
-
-    std::vector<float> images[3];
-    images[0].resize(width * height);
-    images[1].resize(width * height);
-    images[2].resize(width * height);
-
-    // Split RGBRGBRGB... into R, G and B layer
-    for (int i = 0; i < width * height; i++) {
-      images[0][i] = rgb[3*i+0];
-      images[1][i] = rgb[3*i+1];
-      images[2][i] = rgb[3*i+2];
-    }
-
-    float* image_ptr[3];
-    image_ptr[0] = &(images[2].at(0)); // B
-    image_ptr[1] = &(images[1].at(0)); // G
-    image_ptr[2] = &(images[0].at(0)); // R
-
-    image.images = (unsigned char**)image_ptr;
-    image.width = width;
-    image.height = height;
-
-    header.num_channels = 3;
-    header.channels = (EXRChannelInfo *)malloc(sizeof(EXRChannelInfo) * header.num_channels);
-    // Must be (A)BGR order, since most of EXR viewers expect this channel order.
-    strncpy(header.channels[0].name, "B", 255); header.channels[0].name[strlen("B")] = '\0';
-    strncpy(header.channels[1].name, "G", 255); header.channels[1].name[strlen("G")] = '\0';
-    strncpy(header.channels[2].name, "R", 255); header.channels[2].name[strlen("R")] = '\0';
-
-    header.pixel_types = (int *)malloc(sizeof(int) * header.num_channels);
-    header.requested_pixel_types = (int *)malloc(sizeof(int) * header.num_channels);
-    for (int i = 0; i < header.num_channels; i++) {
-      header.pixel_types[i] = TINYEXR_PIXELTYPE_FLOAT; // pixel type of input image
-      header.requested_pixel_types[i] = TINYEXR_PIXELTYPE_HALF; // pixel type of output image to be stored in .EXR
-    }
-
-    const char* err = NULL; // or nullptr in C++11 or later.
-    int ret = SaveEXRImageToFile(&image, &header, outfilename, &err);
-    if (ret != TINYEXR_SUCCESS) {
-      fprintf(stderr, "Save EXR err: %s\n", err);
-      FreeEXRErrorMessage(err); // free's buffer for an error message
-      return ret;
-    }
-    printf("Saved exr file. [ %s ] \n", outfilename);
-
-    free(rgb);
-
-    free(header.channels);
-    free(header.pixel_types);
-    free(header.requested_pixel_types);
-
-  }
+```c
+#include "tir.h"
+tir_image_view src = {pixels, w, h, 4, TIR_F32, 0};
+tir_image_view dst = {out, w/2, h/2, 4, TIR_F32, 0};
+tir_options o; tir_options_init(&o);
+o.filter_x = o.filter_y = TIR_FILTER_LANCZOS3;
+o.antiring  = 1.0f;   /* confine ringing to the local source range */
+o.clamp_min = 0.0f;   /* hard guarantee: no negative pixels */
+tir_resize(NULL, &src, &dst, &o);
 ```
 
+Highlights:
 
-Reading deep image EXR file.
-See `example/deepview` for actual usage.
+| Area | Support |
+|---|---|
+| **Language** | Pure C11, `-Wall -Wextra -Werror` clean, overflow-checked size arithmetic; own prefix / allocator hook, zero external dependencies |
+| **HDR-aware** | Values never clamped by default; negative-lobe ringing confined by `antiring` (blend toward a reduced-footprint min/max, applied **once after both passes**), so `antiring=1` + `clamp_min=0` is a hard no-negative-pixels guarantee; optional OIIO/SPI highlight compression |
+| **Content modes** | **Normal maps** (snorm / unorm / NVTT-C127 / 2-channel RG with `z` reconstructed; renormalized once, `|N|` side output for Toksvig); **height/displacement** (mean-preserving area downscale, grid-vertex registration for 2ⁿ+1 terrains); correct **premultiplied-alpha** filtering; NaN/Inf scrub policies (`zero` / 3×3 `repair` / `error`) |
+| **Filters / edges** | Box, triangle, B-spline, Gaussian, Mitchell, Catmull-Rom, Lanczos-2/3; clamp / reflect / wrap; f32 / f16 / u8 / u16 pixel I/O |
+| **SIMD** | Runtime **SSE2 / SSE4.1 / AVX2 (+FMA, F16C)**, compile-time **NEON**, **SVE 1.0** behind a `HWCAP_SVE` gate; `deterministic=1` pins scalar kernels for bit-identical output across platforms / levels / thread counts |
+| **API** | One-shot `tir_resize`, reusable sampler, **streaming** `push_row`/`pull_row` (O(support) memory), and optional C11-threads band parallelism (byte-identical to serial) |
 
-```cpp
-  const char* input = "deepscanline.exr";
-  const char* err = NULL; // or nullptr
-  DeepImage deepImage;
+Beats the in-tree `exr_resize_float` by **2–5×** and is competitive with
+stb_image_resize2 (wins every 4-channel/HDR case on the Zen2 bench).
+Validated against an independent double-precision reference resampler under the
+full sanitizer matrix (ASan / UBSan / LeakSanitizer / ThreadSanitizer), an
+exhaustive f16↔f32 converter sweep, and a libFuzzer harness.
 
-  int ret = LoadDeepEXR(&deepImage, input, &err);
+Build & test:
 
-  // access to each sample in the deep pixel.
-  for (int y = 0; y < deepImage.height; y++) {
-    int sampleNum = deepImage.offset_table[y][deepImage.width-1];
-    for (int x = 0; x < deepImage.width-1; x++) {
-      int s_start = deepImage.offset_table[y][x];
-      int s_end   = deepImage.offset_table[y][x+1];
-      if (s_start >= sampleNum) {
-        continue;
-      }
-      s_end = (s_end < sampleNum) ? s_end : sampleNum;
-      for (int s = s_start; s < s_end; s++) {
-        float val = deepImage.image[depthChan][y][s];
-        ...
-      }
-    }
-  }
-
+```sh
+make resize-lib          # build/libtir.a
+make resize-cli          # build/tir_resize (EXR in/out)
+make resize-test         # unit tests (ASan+UBSan) vs a double-precision oracle
+make resize-test-tsan    # ThreadSanitizer
+make resize-bench        # MP/s vs exr_resize_float (STB=1 adds stb2)
+make resize-fuzz-corpus  # deterministic fuzz replay (ASan+UBSan)
 ```
 
-### deepview
+```sh
+./build/tir_resize in.exr -o out.exr --scale 0.5 --filter lanczos3 \
+    --antiring 1 --clamp-min 0 --stats
+```
 
-`examples/deepview` is simple deep image viewer in OpenGL. It can be tested with `deepscanline.exr`.
+See [`tools/resize/`](tools/resize/) for the library and its README.
 
-![DeepViewExample](https://github.com/syoyo/tinyexr/blob/release/examples/deepview/deepview_screencast.gif?raw=true)
+---
 
-## TinyEXR extension
+# texcomp — GPU texture compression
 
-### ZFP
+The last mile of a VFX/CG asset pipeline is turning scene-linear EXRs into
+something a GPU can sample, and that step usually drags in a pile of C++
+dependencies. **texcomp** (`tools/texcomp/`) is a **pure-C11** block compressor —
+and decompressor — that does it in-tree:
 
-#### NOTE
+| codec | bpp | for |
+|---|---|---|
+| BC1 / BC3 / BC7 | 4 / 8 / 8 | desktop colour |
+| BC5 | 8 | desktop **normal maps** (UNORM + SNORM) |
+| BC6H | 8 | desktop **HDR** / IBL (uf16 + sf16) |
+| ETC2 / EAC | 4–8 | mobile |
+| ASTC (LDR + HDR) | 0.9–8 | mobile + desktop, variable block |
+| `uni` | 8 | UASTC intermediate: encode once, **transcode** per device |
 
-TinyEXR adds ZFP compression as an experimemtal support (Linux and MacOSX only).
+It comes with **tir** (resize, above), **texpipe** (`tools/texpipe/`: mip chains,
+alpha coverage, seam-free cube LOD, normal/roughness coherence, **KTX2 + DDS**
+read *and* write) and **envmap** (`tools/envmap/`: equirect ⇄ cubemap ⇄
+octahedral, SH, spherical gaussians).
 
-ZFP only supports FLOAT format pixel, and its image width and height must be the multiple of 4, since ZFP compresses pixels with 4x4 pixel block.
+### texcomp BC benchmark
 
-#### Setup
+On the benchmark host, texcomp's real-time BC7 mode-6 profiles reach **55.34
+MPix/s (`speed`)** and **66.29 MPix/s (`fastest`)**, versus **45.33 MPix/s** for
+Basis Universal's analytical `bc7f` reference. The broader BC-family snapshot
+is **BC1 46.46**, **BC3 37.49**, **BC5 118.70**, and **BC6H AVX2 16.15 MPix/s**.
+The QuickBC7-derived texcomp profile measures **4.37 MPix/s at 53.62 dB**;
+`speed` measures **51.43 dB** and `fastest` **48.94 dB** on the benchmark's
+gradient quality check.
 
-Checkout zfp repo as an submodule.
+[![BC-family encode throughput](doc/texcomp-bench.png)](doc/texcomp-bench.md)
 
-    $ git submodule update --init
+See the [full texcomp benchmark notes](doc/texcomp-bench.md) for methodology,
+quality caveats, and the exact command to reproduce the snapshot.
 
-#### Build
+```c
+#include "texpipe.h"          /* resize -> mips -> compress -> container */
+tp_options opt;
+tp_options_init(&opt, TP_CONTENT_COLOR, TP_CODEC_BC7);
+opt.container  = TP_CONTAINER_KTX2;
+opt.srgb_aware = 1;           /* filter in linear light, not in sRGB */
 
-Then build ZFP
+uint8_t *ktx2; size_t n;
+tp_process(NULL, &view, 1, &opt, &ktx2, &n);
+```
 
-    $ cd deps/ZFP
-    $ mkdir -p lib   # Create `lib` directory if not exist
-    $ make
+```sh
+make texcomp && build/texcomp/texcomp --help
+make tools-test        # pure-C gates
+make tools-test-all    # + astcenc C++ conformance cross-checks
+```
 
-Set `1` to `TINYEXT_USE_ZFP` define in `tinyexr.h`
+**Every decoder is cross-checked against an independent implementation** — BC7
+against [bcdec](https://github.com/iOrange/bcdec), ETC2/EAC against
+[Mesa](https://gitlab.freedesktop.org/mesa/mesa), ASTC (LDR and HDR) against
+[astcenc](https://github.com/ARM-software/astc-encoder), bit-exact on tens of
+thousands of foreign blocks. A round-trip test cannot catch a codec whose encoder
+and decoder share the same wrong assumption; doing this found six real bugs that
+every round-trip test had passed.
 
-Build your app with linking `deps/ZFP/lib/libzfp.a`
+See [`doc/texcomp.md`](doc/texcomp.md) for the full documentation — codecs,
+containers, the HDR / normal-map / cubemap / alpha-coverage cases, and the
+validation story.
 
-#### ZFP attribute
+---
 
-For ZFP EXR image, the following attribute must exist in its EXR image.
+# License
 
-* `zfpCompressionType` (uchar).
-  * 0 = fixed rate compression
-  * 1 = precision based variable rate compression
-  * 2 = accuracy based variable rate compression
+3-clause BSD. See [Third-party licenses](#third-party-licenses) and
+[NOTICE](NOTICE) for third-party notices.
 
-And the one of following attributes must exist in EXR, depending on the `zfpCompressionType` value.
-
-* `zfpCompressionRate` (double)
-  * Specifies compression rate for fixed rate compression.
-* `zfpCompressionPrecision` (int32)
-  * Specifies the number of bits for precision based variable rate compression.
-* `zfpCompressionTolerance` (double)
-  * Specifies the tolerance value for accuracy based variable rate compression.
-
-#### Note on ZFP compression.
-
-At least ZFP code itself works well on big endian machine.
-
-## Unit tests
-
-See `test/unit` directory.
-
-## TODO
-
-Contribution is welcome!
-
-- [ ] Compression
-  - [ ] B44?
-  - [ ] B44A?
-  - [ ] PIX24?
-- [ ] Custom attributes
-  - [x] Normal image (EXR 1.x)
-  - [ ] Deep image (EXR 2.x)
-- [ ] JavaScript library (experimental, using Emscripten)
-  - [x] LoadEXRFromMemory
-  - [ ] SaveMultiChannelEXR
-  - [ ] Deep image save/load
-- [ ] Write from/to memory buffer.
-  - [ ] Deep image save/load
-- [ ] Tile format.
-  - [x] Tile format with no LoD (load).
-  - [ ] Tile format with LoD (load).
-  - [ ] Tile format with no LoD (save).
-  - [ ] Tile format with LoD (save).
-- [ ] Support for custom compression type.
-  - [x] zfp compression (Not in OpenEXR spec, though)
-  - [ ] zstd?
-- [x] Multi-channel.
-- [ ] Multi-part (EXR2.0)
-  - [x] Load multi-part image
-  - [ ] Load multi-part deep image
-- [ ] Line order.
-  - [x] Increasing, decreasing (load)
-  - [ ] Random?
-  - [ ] Increasing, decreasing (save)
-- [ ] Pixel format (UINT, FLOAT).
-  - [x] UINT, FLOAT (load)
-  - [x] UINT, FLOAT (deep load)
-  - [x] UINT, FLOAT (save)
-  - [ ] UINT, FLOAT (deep save)
-- [ ] Support for big endian machine.
-  - [ ] Loading multi-part channel EXR
-  - [ ] Saving multi-part channel EXR
-  - [ ] Loading deep image
-  - [ ] Saving deep image
-- [ ] Optimization
-  - [ ] ISPC?
-  - [x] OpenMP multi-threading in EXR loading.
-  - [x] OpenMP multi-threading in EXR saving.
-  - [ ] OpenMP multi-threading in deep image loading.
-  - [ ] OpenMP multi-threading in deep image saving.
-
-## Python bindings
-
-`pytinyexr` is available: https://pypi.org/project/pytinyexr/ (loading only as of 0.9.1)
-
-## Similar or related projects
-
-* miniexr: https://github.com/aras-p/miniexr (Write OpenEXR)
-* stb_image_resize.h: https://github.com/nothings/stb (Good for HDR image resizing)
-
-## License
-
-3-clause BSD
-
-`tinyexr` uses miniz, which is developed by Rich Geldreich <richgel99@gmail.com>, and licensed under public domain.
-
-`tinyexr` tools uses stb, which is licensed under public domain: https://github.com/nothings/stb
-`tinyexr` uses some code from OpenEXR, which is licensed under 3-clause BSD license.
-`tinyexr` uses nanozlib and wuffs, whose are licensed unnder Apache 2.0 license.
-
-## Author(s)
+# Author(s)
 
 Syoyo Fujita (syoyo@lighttransport.com)
-
-## Contributor(s)
-
-* Matt Ebb (http://mattebb.com): deep image example. Thanks!
-* Matt Pharr (http://pharr.org/matt/): Testing tinyexr with OpenEXR(IlmImf). Thanks!
-* Andrew Bell (https://github.com/andrewfb) & Richard Eakin (https://github.com/richardeakin): Improving TinyEXR API. Thanks!
-* Mike Wong (https://github.com/mwkm): ZIPS compression support in loading. Thanks!
