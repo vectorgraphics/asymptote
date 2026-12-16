@@ -1286,8 +1286,12 @@ void displayFeatures(bool enabled)
     feature("kpsewhich Lookup system directory with kpsewhich",kpsewhich);
 }
 
+string lookup(const string& symbol); // defined below, near initDir()
+
+namespace {
+
 // Short license summary printed by asy --licenses.
-static const char *const licensesSummary =
+const char *const licensesSummary =
   "\n"
 #if defined(_WIN32)
   "Asymptote is free software under the GNU General Public\n"
@@ -1320,17 +1324,29 @@ static const char *const licensesSummary =
   "Use --licenses=full for complete copyright notices and license texts.\n"
   "Source: https://github.com/vectorgraphics/asymptote/\n";
 
-// Resolve the directory containing the license files at runtime.
-// Search order: dirname(argv0)/doc/licenses/ (local/build-tree layout),
-// then the compile-time install path ASYMPTOTE_LICENSEDIR.
-static string resolveLicenseDir() {
-  if (argv0) {
-    string local = stripFile(string(argv0)) + "doc" + dirsep + "licenses";
-    string probe = local + dirsep + "LICENSE";
-    struct stat st;
-    if (stat(probe.c_str(), &st) == 0)
-      return local;
-  }
+#ifdef KPSEWHICH
+// The TeX Live tree that kpsewhich reports as TEXMFMAIN, with a trailing
+// separator; empty if kpsewhich gives no answer.
+string texmfMain() {
+  string s = lookup("TEXMFMAIN");
+  return s.size() > 1 ? s + dirsep : "";
+}
+
+// Asymptote's documentation directory in that tree, where the asymptote doc
+// package unpacks.
+string texmfDocdir(const string& texmf) {
+  return texmf + "doc" + dirsep + "asymptote";
+}
+#endif
+
+// True if dir holds the LICENSE sentinel of a staged license directory.
+bool isLicenseDir(const string& dir) {
+  struct stat st;
+  return stat((dir + dirsep + "LICENSE").c_str(), &st) == 0;
+}
+
+// The compile-time install path of the license files.
+string compiledLicenseDir() {
 #ifdef ASYMPTOTE_LICENSEDIR
   return ASYMPTOTE_LICENSEDIR;
 #else
@@ -1338,8 +1354,41 @@ static string resolveLicenseDir() {
 #endif
 }
 
+// Resolve the directory containing the license files at runtime.  The first
+// of these that holds LICENSE is used:
+// 1. dirname(argv0)/doc/licenses -- build tree / relocatable layout;
+// 2. TeX Live (KPSEWHICH) builds: <TEXMFMAIN>/doc/asymptote/licenses.
+//    --licenses is parsed before initDir() sets docdir from kpathsea, so ask
+//    kpsewhich here, the same way;
+// 3. the compile-time install path ASYMPTOTE_LICENSEDIR.
+// If none does, the result is the directory whose missing files get reported:
+// the texmf one if kpsewhich answered, since for a TeX Live binary the
+// compiled-in path is a path on the build machine; otherwise the compiled-in one.
+string resolveLicenseDir() {
+  string texmfDir;
+  if (argv0) {
+    string local = stripFile(string(argv0)) + "doc" + dirsep + "licenses";
+    if (isLicenseDir(local))
+      return local;
+#ifdef KPSEWHICH
+    string texmf = texmfMain();
+    if (!texmf.empty()) {
+      texmfDir = texmfDocdir(texmf) + dirsep + "licenses";
+      if (isLicenseDir(texmfDir))
+        return texmfDir;
+    }
+#endif
+  }
+  string compiled = compiledLicenseDir();
+  if (isLicenseDir(compiled))
+    return compiled;
+  if (!texmfDir.empty())
+    return texmfDir;
+  return compiled;
+}
+
 // Print the contents of a file to out. Returns true on success.
-static bool printLicenseFile(const string& path, ostream& out) {
+bool printLicenseFile(const string& path, ostream& out) {
   std::ifstream f(path.c_str());
   if (!f.is_open()) return false;
   out << f.rdbuf();
@@ -1348,7 +1397,7 @@ static bool printLicenseFile(const string& path, ostream& out) {
 
 // Print the full license text, reading from license files at runtime.
 // Returns true if all files were found and printed, false otherwise.
-static bool printLicensesFull(ostream& out) {
+bool printLicensesFull(ostream& out) {
   string ldir = resolveLicenseDir();
   int missing = 0;
 
@@ -1497,6 +1546,8 @@ static bool printLicensesFull(ostream& out) {
 
   return missing == 0;
 }
+
+} // namespace
 
 struct licensesOption : public option {
   licensesOption(string name, char code, string desc)
@@ -2142,12 +2193,11 @@ void initDir() {
   // Other builds never run this, and there an empty sysdir can only come
   // from an explicit -sysdir "".
   if(getSetting<string>("sysdir").empty()) {
-    string s=lookup("TEXMFMAIN");
-    if(s.size() > 1) {
-      string texmf=s+dirsep;
-      docdir=texmf+"doc"+dirsep+"asymptote";
+    string texmf=texmfMain();
+    if(!texmf.empty()) {
+      docdir=texmfDocdir(texmf);
       Setting("sysdir")=texmf+"asymptote";
-      s=lookup("ASYMPTOTE_HOME");
+      string s=lookup("ASYMPTOTE_HOME");
       if(s.size() > 1)
         initdir=s;
     }
