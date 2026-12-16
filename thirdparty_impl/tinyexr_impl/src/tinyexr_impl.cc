@@ -28,5 +28,14 @@ inline size_t strnlen(const char *s, size_t maxlen)
 
 #define TINYEXR_USE_THREAD 0
 
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+
 #define TINYEXR_IMPLEMENTATION
 #include <tinyexr.h>
+
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif

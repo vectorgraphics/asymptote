@@ -39,11 +39,11 @@ test_relocatable:
 # The top-level test: depends on copy-licenses, which stages ../doc/licenses.
 test_texlive_licenses:
 	@echo
-	$(PYTHON) test_texlive_licenses.py --asy ../asy --licenses ../doc/licenses || test $$? -eq 77
+	@$(PYTHON) test_texlive_licenses.py --asy ../asy --licenses ../doc/licenses || test $$? -eq 77
 
 test_render3d:
 	@echo
-	$(PYTHON) test_render3d.py || test $$? -eq 77
+	@$(PYTHON) test_render3d.py || test $$? -eq 77
 
 $(EXTRADIRS)::
 	@echo
