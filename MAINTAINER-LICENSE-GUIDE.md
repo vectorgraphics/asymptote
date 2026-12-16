@@ -21,9 +21,9 @@ The canonical mapping (source path -> installed name) lives in
 The same files are also listed in the `copy-licenses` / `uninstall-docdir`
 targets of [Makefile.in](Makefile.in).
 
-At build time (`make asy` or CMake build), all license files are copied into
-`doc/licenses/` in the build tree so that a locally built `asy` binary can
-find them without being installed.
+At build time (`make all`, `make check` or a CMake build), all license files
+are copied into `doc/licenses/` in the build tree so that a locally built `asy`
+binary can find them without being installed.
 
 ## Configuring the License Installation Directory
 
@@ -103,6 +103,17 @@ Include the `licenses/` folder alongside the binary, plus
 `LICENSE.LESSER`, and all third-party license files. The `asy --licenses=full`
 command reads from this folder and is suitable for auditing and convenience
 but is not a substitute for distributing the actual `licenses/` folder.
+
+### TeX Live
+TeX Live imports Asymptote's runtime files (everything except the binaries)
+with `make install-prebuilt`. That target runs `install-licenses`, so it
+installs the license files into `$(licensedir)` and `LICENSES-THIRD-PARTY.md`
+into `$(docdir)`; this is how the license files reach TeX Live, in
+`texmf-dist/doc/asymptote/licenses/`. TeX Live binaries look for them there
+through `kpsewhich`. Someone shipping a TeX Live binary without installing can
+copy the build's `doc/licenses/` there instead. Do not use `--with-licensedir`
+for TeX Live: it bakes in one absolute path, but the TeX Live root varies
+between installations (by release year, install location and distribution).
 
 ### OS Package Managers (apt, yum, brew, macports)
 - SPDX license metadata: `LGPL-3.0-or-later AND Unlicense AND MIT AND Boost-1.0 AND BSD-3-Clause AND GPL-2.0-only`
