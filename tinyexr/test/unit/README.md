@@ -5,11 +5,15 @@
 Clone `https://github.com/openexr/openexr-images` to `../../../` directory.
 (Or edit path to openexr-images in `tester.cc`)
 
-## Use makefile
+## V1 API (Stable Release)
+
+The original TinyEXR API - stable and production-ready.
+
+### Use makefile
 
     $ make check
 
-## Use ninja + kuroga
+### Use ninja + kuroga
 
 Assume
 
@@ -18,13 +22,17 @@ Assume
 
 Are installed.
 
-### Linux/MacOSX
+#### Linux/MacOSX
 
     $ python kuroga.py config-posix.py
     $ ninja
 
-### Windows
+#### Windows
 
     > python kuroga.py config-msvc.py
     > vcbuild.bat
 
+## V2 API (Deprecated)
+
+The experimental V2 API and its old unit tests have moved to `../../attic/` for
+reference only. They are no longer part of the active unit-test suite.
