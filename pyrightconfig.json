@@ -14,6 +14,7 @@
         "findsym.py",
         "generate_enums.py",
         ".github/actions/vcpkg-cache-restore/gnu-mirror.py",
+        "tests/asy_test_common.py",
         "tests/test_collections_errors.py",
         "tests/test_executable_path.py",
         "tests/test_relocatable.py",

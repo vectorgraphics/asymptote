@@ -3,8 +3,9 @@
 Those scripts are run directly (``python3 tests/test_foo.py``) with this
 directory on ``sys.path``, so they import this module to share the small amount
 of boilerplate each one would otherwise repeat: locating the asy executable and
-base directory, running a snippet of Asymptote code in a subprocess, and the
-matching ``--asy`` / ``--asy-base-dir`` command-line options.
+base directory, running a snippet of Asymptote code in a subprocess, the
+matching ``--asy`` / ``--asy-base-dir`` command-line options, and asking a
+binary whether it is a TeX Live (kpsewhich) build.
 """
 
 from __future__ import annotations
@@ -14,7 +15,8 @@ import os
 import subprocess
 import tempfile
 import textwrap
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Optional
 
 # One directory up from this file is the asymptote source root.
 SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -63,3 +65,32 @@ def run_asy(
         return result.stderr, result.returncode
     finally:
         os.unlink(tmpfile)
+
+
+def is_kpsewhich_build(
+    asy_to_run: str, env: Optional[Mapping[str, str]] = None
+) -> Optional[bool]:
+    """Whether ``asy -version`` lists kpsewhich among its ENABLED OPTIONS, i.e.
+    the binary was compiled with KPSEWHICH; None if -version could not be read.
+    ``env`` is the child's environment; None means the inherited one.
+
+    Asked of the binary itself so the build system need not relay how it was
+    configured -- and so a stale binary cannot be mistaken for a fresh one.
+    """
+    try:
+        run = subprocess.run(
+            [asy_to_run, "-version"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+            check=False,
+        )
+    except OSError:
+        return None
+    # -version writes to stderr; ENABLED precedes DISABLED.
+    _, sep, tail = run.stderr.partition("ENABLED OPTIONS:")
+    if not sep:
+        return None
+    enabled = tail.split("DISABLED OPTIONS:")[0]
+    return any(line.split()[:1] == ["kpsewhich"] for line in enabled.splitlines())
