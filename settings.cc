@@ -1841,9 +1841,8 @@ void initSettings() {
                             "Use two-sided 3D lighting model for rendering",
                             true));
   addOption(new boolSetting("GPUindexing", 0,
-                            "Compute indexing partial sums on GPU", true));
-  addOption(new boolSetting("GPUinterlock", 0,
-                            "Use fragment shader interlock", true));
+                            "Compute OpenGL partial sum indexing on GPU", true));
+  addOption(new boolSetting("GPUinterlock", 0, "", true));
   addOption(new boolSetting("GPUcompress", 0,
                             "Compress GPU transparent fragment counts",
                             false));

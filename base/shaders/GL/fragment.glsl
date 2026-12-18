@@ -25,11 +25,9 @@ uniform bool ibl;
 const float gamma=2.2;
 const float invGamma=1.0/gamma;
 
-/**
- * @brief Converts linear color (measuring photon count) to srgb (what our brain thinks
- * is the brightness
- * example linearToPerceptual(vec3(0.5)) is approximately vec3(0.729)
- */
+// Converts linear color (measuring photon count) to srgb, what our brain
+// thinks of as brightness; e.g. linearToPerceptual(vec3(0.5)) is
+// approximately vec3(0.729).
 vec3 linearToPerceptual(vec3 inColor)
 {
   // an actual 0.5 brightness (half amount of photons) would
@@ -83,16 +81,6 @@ layout(binding=4, std430) buffer fragmentBuffer
 layout(binding=5, std430) buffer depthBuffer
 {
   float depth[];
-};
-
-layout(binding=6, std430) buffer opaqueBuffer
-{
-  vec4 opaqueColor[];
-};
-
-layout(binding=7, std430) buffer opaqueDepthBuffer
-{
-  float opaqueDepth[];
 };
 
 #ifdef GPUCOMPRESS
@@ -156,8 +144,8 @@ vec3 IBLColor(vec3 viewDir)
   //
   // based on the split sum formula approximation
   // L(v)=\int_\Omega L(l)f(l,v) \cos \theta_l
-  // which, by the split sum approiximation (assuming independence+GGX distrubition),
-  // roughly equals (within a margin of error)
+  // which, by the split sum approximation (assuming independence+GGX
+  // distribution), roughly equals (within a margin of error)
   // [\int_\Omega L(l)] * [\int_\Omega f(l,v) \cos \theta_l].
   // the first term is the reflectance irradiance integral
 
@@ -285,8 +273,8 @@ void main()
 
 #ifndef WIDTH
 #ifdef HAVE_SSBO
+#if defined(TRANSPARENT) || (!defined(OPAQUE) && !defined(OPAQUECAPTURE))
   uint pixel=uint(gl_FragCoord.y)*width+uint(gl_FragCoord.x);
-#if defined(TRANSPARENT) || (!defined(HAVE_INTERLOCK) && !defined(OPAQUE))
   uint element=INDEX(pixel);
 #ifdef GPUINDEXING
   uint listIndex=atomicAdd(offset[element],-1u)-1u;
@@ -299,14 +287,25 @@ void main()
   // discarding here matches the Vulkan shader's behavior in all modes
   discard;
 #else
-#if defined(HAVE_INTERLOCK) && !defined(OPAQUE)
-  beginInvocationInterlockARB();
-  if(opaqueDepth[pixel] == 0.0 || gl_FragCoord.z < opaqueDepth[pixel])
-    {
-    opaqueDepth[pixel]=gl_FragCoord.z;
-    opaqueColor[pixel]=linearColor;
-  }
-  endInvocationInterlockARB();
+#if defined(OPAQUECAPTURE)
+  // Opaque capture. This pipeline draws with GL_LESS and depth writes on, so
+  // the hardware depth test does all of the winner selection: a fragment that
+  // loses writes neither depth nor color, and the winner writes both from the
+  // same invocation. Nearest wins; equal-depth ties go to first arrival.
+  //
+  // A mixed frame has one color attachment and it is this capture; the window
+  // gets its opaque base from the blend pass, which reads this texture and
+  // writes every pixel (see SKIP_EMPTY_PIXEL in blend.glsl). Vulkan keeps a
+  // second, visible color attachment beside its capture instead, so that its
+  // blend pass can go on discarding empty pixels.
+  //
+  // Opaque fragments always have linearColor.a == 1 (anything with alpha
+  // < 1 is in the transparent list), so alpha is free to carry
+  // gl_FragCoord.z and the blend pass rebuilds the base as vec4(cap.rgb, 1.0).
+  // Cleared to alpha=0 each frame, which is the "no opaque geometry here"
+  // sentinel -- gl_FragCoord.z == 0 would mean a fragment exactly on the near
+  // plane, which Asymptote never generates.
+  outColor=vec4(linearColor.rgb,gl_FragCoord.z);
 #endif
 #endif
 #endif
