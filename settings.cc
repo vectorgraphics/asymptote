@@ -1844,6 +1844,9 @@ void initSettings() {
                             "Compute indexing partial sums on GPU", true));
   addOption(new boolSetting("GPUinterlock", 0,
                             "Use fragment shader interlock", true));
+  addOption(new boolSetting("GPUdepthPrepass", 0,
+                            "Capture opaque fragments into a framebuffer attachment during the opaque draw instead of demoting them into the transparent fragment lists; requires !GPUinterlock, !GPUcompress, !fxaa and multisample=1",
+                            false));
   addOption(new boolSetting("GPUcompress", 0,
                             "Compress GPU transparent fragment counts",
                             false));

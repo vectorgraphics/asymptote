@@ -157,6 +157,26 @@ private:
   bool fxaa=false;
   bool srgb=false;
 
+  // Opaque capture without interlock (nointerlock3.md).  In a transparency
+  // scene the opaque geometry kinds are drawn in subpass 0, which owns both the
+  // depth attachment and (now) a transient float colour attachment.  Rather than
+  // demoting every opaque fragment into the transparent fragment[]/depth[] lists,
+  // each opaque fragment is shaded once and writes its linear colour plus
+  // gl_FragCoord.z into that attachment; because framebuffer writes are gated by
+  // the depth test on every implementation (unlike storage-buffer stores, which
+  // are not discardable and so defeat early-Z and degenerate to last-writer-wins),
+  // the nearest fragment is the one that lands.  The blend pass reads it back
+  // through an input attachment.  Session-fixed like GPUcompress, because it is
+  // baked into the shader modules; restricted to MSAA=1, !fxaa and !GPUcompress,
+  // so every other configuration keeps today's behaviour byte-for-byte.
+  bool depthPrepass=false;
+
+  // Transient capture attachment: linear opaque colour in rgb, gl_FragCoord.z
+  // in alpha (alpha==0 is the "no opaque geometry here" sentinel).  Cleared by
+  // its loadOp each frame, so it needs no per-pixel reset from the blend pass.
+  vma::cxx::UniqueImage captureImg;
+  vk::UniqueImageView captureImageView;
+
   vk::UniqueSemaphore renderTimelineSemaphore;
   uint64_t currentTimelineValue = 0;
   vk::UniqueSemaphore createTimelineSemaphore(uint64_t initialValue = 0);
@@ -588,6 +608,9 @@ private:
   void createDescriptorSets();
   void writeDescriptorSets();
   void writePostProcessDescSets();
+  // Re-write just binding 14 (the opaque capture) after createAttachments(),
+  // which is what creates the image view it points at.  See the definition.
+  void writeCaptureDescriptor();
   void writeMaterialAndLightDescriptors();
   void updateSceneDependentBuffers();
 
@@ -610,6 +633,15 @@ private:
   void createBlendRenderPass();
   void createGraphicsPipelineLayout();
   void modifyShaderOptions(std::vector<std::string>& options, PipelineType type);
+  // True when a pipeline drawing into `subpass` must declare two colour blend
+  // attachment states.  Under depthPrepass, subpass 0 gains the opaque capture
+  // attachment, and VUID-VkGraphicsPipelineCreateInfo-renderPass-07609 then
+  // requires attachmentCount to equal that subpass's colorAttachmentCount.
+  // The count/compress pipelines are exempt: they draw into countRenderPass,
+  // whose subpasses declare no attachments at all, so the rule does not reach
+  // them -- the same escape hatch subpass 1 already relies on for the
+  // transparent pipelines.
+  bool usesCaptureAttachment(PipelineType type, int subpass) const;
   template<typename V>
   void createGraphicsPipeline(PipelineType type, vk::UniquePipeline & graphicsPipeline, vk::PrimitiveTopology topology,
                               vk::PolygonMode fillMode, vk::ShaderModule vertexModule, vk::ShaderModule fragmentModule,

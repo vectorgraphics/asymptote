@@ -105,6 +105,17 @@ vec4 outColor;
 layout(location = 0) out vec4 outColor;
 #endif
 
+#ifdef OPAQUECAPTURE
+// Second colour attachment of subpass 0 (see nointerlock3.md).  Carries the
+// captured opaque base to the blend pass as an input attachment: linear colour
+// in rgb, and gl_FragCoord.z in alpha.  Opaque fragments always have
+// linearColor.a == 1, so the alpha channel is free to carry depth; blend
+// rebuilds the base as vec4(cap.rgb, 1.0).  Cleared to alpha=0 each frame,
+// which is the "no opaque geometry here" sentinel -- gl_FragCoord.z == 0 would
+// mean a fragment exactly on the near plane, which Asymptote never generates.
+layout(location = 1) out vec4 captureOut;
+#endif
+
 vec3 Emissive;
 
 vec3 normal;
@@ -233,7 +244,6 @@ vec3 BRDF(vec3 viewDirection, vec3 lightDirection)
 }
 
 void main() {
-
   uint nlights = push.constants[0];
 
 #ifdef NORMAL
@@ -291,7 +301,7 @@ void main() {
   }
 
 #ifndef WIDTH
-#if defined(TRANSPARENT) || (!defined(HAVE_INTERLOCK) && !defined(OPAQUE))
+#if defined(TRANSPARENT) || (!defined(HAVE_INTERLOCK) && !defined(OPAQUECAPTURE) && !defined(OPAQUE))
   uint pixel=uint(gl_FragCoord.y)*push.constants[1]+uint(gl_FragCoord.x);
   uint element=INDEX(pixel);
   uint listIndex=atomicAdd(offset[element],-1u)-1u;
@@ -299,7 +309,19 @@ void main() {
   depth[listIndex]=gl_FragCoord.z;
   discard;
 #else
-#if defined(HAVE_INTERLOCK) && !defined(OPAQUE)
+#if defined(OPAQUECAPTURE) && !defined(OPAQUE)
+  // Capture without interlock (see nointerlock3.md).  This pipeline draws with
+  // depthCompareOp=LESS and depth write ON, so the hardware depth test does all
+  // of the winner selection for us: a fragment that loses writes neither depth
+  // nor either colour attachment, and the winner writes all three from the same
+  // invocation.  The captured base therefore lands in a framebuffer attachment,
+  // whose writes are gated by the depth test on every implementation -- unlike
+  // a storage buffer store, which is not discardable and so defeats early-Z and
+  // degenerates to last-writer-wins (the bug this replaces).  Nearest wins with
+  // no critical section and no atomics; equal-depth ties go to the first arrival,
+  // exactly as the interlock path's strict < does.
+  captureOut=vec4(linearColor.rgb,gl_FragCoord.z);
+#elif defined(HAVE_INTERLOCK) && !defined(OPAQUE)
   uint pixel=uint(gl_FragCoord.y)*push.constants[1]+uint(gl_FragCoord.x);
   beginInvocationInterlockARB();
   if(opaqueDepth[pixel] == 0.0 || gl_FragCoord.z < opaqueDepth[pixel])
