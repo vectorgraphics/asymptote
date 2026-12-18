@@ -2354,6 +2354,16 @@ void AsyVkRender::writeDescriptorSets()
     uboInfo.offset = 0;
     uboInfo.range = sizeof(UniformBufferObject);
 
+    // Declared here rather than inside the if() below: `writes` stores pointers
+    // to these and updateDescriptorSets() runs after that block has closed, so
+    // declaring them there would leave those pointers dangling (and reading
+    // zeroed stack), which is what made -GPUcompress fail its descriptor
+    // validation on binding 10.
+    auto countBufferInfo = vk::DescriptorBufferInfo();
+    auto offsetBufferInfo = vk::DescriptorBufferInfo();
+    auto indexBufferInfo = vk::DescriptorBufferInfo();
+    auto elementBufferInfo = vk::DescriptorBufferInfo();
+
     std::array<vk::WriteDescriptorSet, 5> writes;
 
     writes[0].dstSet = *frameObjects[i].descriptorSet;
@@ -2364,25 +2374,17 @@ void AsyVkRender::writeDescriptorSets()
     writes[0].pBufferInfo = &uboInfo;
 
     if(!Opaque) {
-      auto countBufferInfo = vk::DescriptorBufferInfo();
-
       countBufferInfo.buffer = countBf.getBuffer();
       countBufferInfo.offset = 0;
       countBufferInfo.range = countBufferSize;
-
-      auto offsetBufferInfo = vk::DescriptorBufferInfo();
 
       offsetBufferInfo.buffer = offsetBf.getBuffer();
       offsetBufferInfo.offset = 0;
       offsetBufferInfo.range = offsetBufferSize;
 
-      auto indexBufferInfo = vk::DescriptorBufferInfo();
-
       indexBufferInfo.buffer = indexBf.getBuffer();
       indexBufferInfo.offset = 0;
       indexBufferInfo.range = indexBufferSize;
-
-      auto elementBufferInfo = vk::DescriptorBufferInfo();
 
       elementBufferInfo.buffer = elementBf.getBuffer();
       elementBufferInfo.offset = 0;
