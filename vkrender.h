@@ -157,16 +157,12 @@ private:
   bool fxaa=false;
   bool srgb=false;
 
-  // Transient capture attachment (nointerlock3.md): in a transparency scene the
-  // opaque geometry kinds are drawn in subpass 0, which owns both the depth
-  // attachment and this float colour attachment.  Rather than demoting every
-  // opaque fragment into the transparent fragment[]/depth[] lists, each opaque
-  // fragment is shaded once and writes its linear colour plus gl_FragCoord.z
-  // into that attachment; because framebuffer writes are gated by the depth test
-  // on every implementation (unlike storage-buffer stores, which are not
-  // discardable and so defeat early-Z and degenerate to last-writer-wins), the
-  // nearest fragment is the one that lands.  The blend pass reads it back through
-  // an input attachment.  Single-sample always: it is read through a subpassInput.
+  // Transient capture attachment for the transparency path.  Subpass 0 owns
+  // both the depth attachment and this float color attachment; each opaque
+  // fragment writes its linear color in rgb and gl_FragCoord.z in alpha.
+  // Framebuffer writes are gated by the depth test on every implementation, so
+  // the nearest fragment is the one that lands.  The blend pass reads it back
+  // through an input attachment, which requires a single-sample image.
   vma::cxx::UniqueImage captureImg;
   vk::UniqueImageView captureImageView;
 
@@ -267,10 +263,10 @@ private:
   vma::cxx::UniqueImage depthImg;
   vk::UniqueImageView depthImageView;
 
-  // Single-sample depth attachment for graphicsRenderPass (the transparency
-  // path).  That pass is single-sample end to end while opaqueGraphicsRenderPass
-  // is multisampled, and an ImageView carries exactly one sample count, so the
-  // two paths cannot share one depth image.
+  // Single-sample depth attachment for graphicsRenderPass, which is
+  // single-sample end to end while opaqueGraphicsRenderPass is multisampled.
+  // An ImageView carries exactly one sample count, so the two paths cannot
+  // share one.
   vma::cxx::UniqueImage graphicsDepthImg;
   vk::UniqueImageView graphicsDepthImageView;
 
@@ -620,46 +616,34 @@ private:
   void createCountRenderPass();
 
   // Two graphics render passes, because the two cases need different sample
-  // counts and different attachments (see nointerlock3.md 9):
+  // counts and different attachments:
   //
-  //   opaqueGraphicsRenderPass  -- used when Opaque == true.  One subpass, plain
-  //                                depth-tested rendering into a *multisampled*
-  //                                colour+depth pair resolved to the backbuffer,
-  //                                so an opaque-only scene keeps hardware MSAA.
-  //   graphicsRenderPass        -- used when Opaque == false (the transparency
-  //                                path).  Three subpasses, and single-sample end
-  //                                to end: blend.glsl's subpassInput compiles to
-  //                                an OpTypeImage with MS operand 0, so the
-  //                                capture attachment must be single-sample
-  //                                (VUID-RuntimeSpirv-samples-08725), and e1
-  //                                pipelines cannot draw into multisampled
-  //                                attachments without the
-  //                                multisampledRenderToSingleSampled feature,
-  //                                which this renderer never requests (VUID-
-  //                                VkGraphicsPipelineCreateInfo-multisampled-
-  //                                RenderToSingleSampled-06853).
+  // opaqueGraphicsRenderPass -- used when Opaque == true.  One subpass of
+  // depth-tested rendering into a multisampled color+depth pair resolved to
+  // the backbuffer, so an opaque-only scene keeps hardware MSAA.
+  //
+  // graphicsRenderPass -- used when Opaque == false (the transparency path).
+  // Three subpasses, single-sample end to end; see its definition for why that
+  // is forced.
   void createOpaqueGraphicsRenderPass();
   void createGraphicsRenderPass();
   void createGraphicsPipelineLayout();
   void modifyShaderOptions(std::vector<std::string>& options, PipelineType type);
-  // True when a pipeline drawing into `subpass` must declare two colour blend
-  // attachment states.  graphicsRenderPass's subpass 0 carries the opaque capture
-  // attachment, and VUID-VkGraphicsPipelineCreateInfo-renderPass-07609 then
+  // True when a pipeline drawing into `subpass` must declare two color blend
+  // attachment states: graphicsRenderPass's subpass 0 carries the opaque
+  // capture, and VUID-VkGraphicsPipelineCreateInfo-renderPass-07609 then
   // requires attachmentCount to equal that subpass's colorAttachmentCount.
-  // The count/compress pipelines are exempt: they draw into countRenderPass,
-  // whose subpasses declare no attachments at all, so the rule does not reach
-  // them -- the same escape hatch subpass 1 already relies on for the
-  // transparent pipelines.  PIPELINE_OPAQUE is exempt too: it draws into
-  // opaqueGraphicsRenderPass, whose subpass 0 has no capture attachment.
+  // Pipelines drawing elsewhere are exempt -- countRenderPass declares no
+  // attachments at all (the same escape hatch subpass 1 relies on for the
+  // transparent pipelines), and opaqueGraphicsRenderPass has no capture.
   bool usesCaptureAttachment(PipelineType type, int subpass) const;
 
   // Sample count for a pipeline of this type.  Derived from the type alone
-  // because the two render passes differ but createPipelineSet fills the
-  // OPAQUE and TRANSPARENT slots of each geometry array from *one* config: the
-  // OPAQUE slot targets opaqueGraphicsRenderPass (msaaSamples) while the
-  // TRANSPARENT slot targets graphicsRenderPass (single-sample), so no per-config
-  // flag can express that.  At multisample == 1 everything is e1 anyway, so this
-  // only changes behaviour for sessions that ask for MSAA > 1.
+  // because createPipelineSet fills the OPAQUE and TRANSPARENT slots of each
+  // geometry array from *one* config: the OPAQUE slot targets
+  // opaqueGraphicsRenderPass (msaaSamples) while the TRANSPARENT slot
+  // targets graphicsRenderPass (single-sample), so no per-config flag can
+  // express that.
   vk::SampleCountFlagBits pipelineSamples(PipelineType type) const;
 
   template<typename V>

@@ -20,20 +20,14 @@ layout(binding = 6, std430) buffer DepthBuffer
   float depth[];
 };
 
-// nointerlock3.md: the captured opaque base reaches this pass as a framebuffer
-// input attachment.  rgb is the linear colour of the nearest opaque fragment at
-// the pixel and alpha carries its gl_FragCoord.z; alpha==0 is the "no opaque
+// The captured opaque base reaches this pass as a framebuffer input
+// attachment.  rgb is the linear color of the nearest opaque fragment at the
+// pixel and alpha carries its gl_FragCoord.z; alpha==0 is the "no opaque
 // geometry here" sentinel, because the attachment is cleared to zero by its
 // loadOp at the start of every frame.  Opaque fragments always have
 // linearColor.a == 1 (anything with alpha < 1 is in the transparent list), so
-// the base colour is rebuilt with a = 1 and nothing is lost.
+// the base color is rebuilt with a = 1 and nothing is lost.
 layout(input_attachment_index = 0, binding = 14) uniform subpassInput opaqueCapture;
-
-// The capture attachment is re-cleared every frame by its loadOp, so unlike a
-// storage buffer it needs no per-pixel reset here.  Call sites append the
-// semicolon.
-#define CLEAR_OPAQUE_DEPTH(pixel) do { } while(false)
-
 
 #ifdef GPUCOMPRESS
 layout(binding=9, std430) buffer indexBuffer
@@ -65,24 +59,18 @@ vec4 blend(vec4 outColor, vec4 color)
 const float gamma=2.2;
 const float invGamma=1.0/gamma;
 
-/**
- * @brief Converts linear color (measuring photon count) to srgb (what our brain thinks
- * is the brightness
- * example linearToPerceptual(vec3(0.5)) is approximately vec3(0.729)
- */
 vec3 linearToPerceptual(vec3 inColor)
 {
-  // an actual 0.5 brightness (half amount of photons) would
-  // look brighter than what our eyes think is "half" light
   return pow(inColor, vec3(invGamma));
 }
 
 void main()
 {
   uint pixel=uint(gl_FragCoord.y)*push.constants[1]+uint(gl_FragCoord.x);
-  // subpassLoad has to run in uniform control flow, so the capture is read once
-  // here at the very top of main and reused everywhere below.  Everything after
-  // this point branches on per-pixel values, which would be illegal there.
+  // subpassLoad has to run in uniform control flow, so the capture is read
+  // once here at the very top of main and reused everywhere below.
+  // Everything after this point branches on per-pixel values, which would be
+  // illegal there.
   vec4 cap=subpassLoad(opaqueCapture);
   float OpaqueDepth=cap.a;
   vec4 opaqueBase=vec4(cap.rgb,1.0);
@@ -90,8 +78,6 @@ void main()
 
 #ifdef GPUCOMPRESS
   if(element == 0u) {
-   if(OpaqueDepth != 0.0)
-      CLEAR_OPAQUE_DEPTH(pixel);
     discard;
   }
 #endif
@@ -101,8 +87,6 @@ void main()
 
 #ifndef GPUCOMPRESS
   if(size == 0u) {
-    if(OpaqueDepth != 0.0)
-      CLEAR_OPAQUE_DEPTH(pixel);
     discard;
   }
 #endif
@@ -151,9 +135,6 @@ void main()
       for(uint j=0u; j < i; ++j)
         outColor=blend(outColor,fragment[listIndex+E[j].index]);
     }
-
-    if(OpaqueDepth != 0.0)
-      CLEAR_OPAQUE_DEPTH(pixel);
   } else {
     for(uint i=k+1u; i < size; i++) {
       vec4 temp=fragment[listIndex+i];
@@ -177,7 +158,6 @@ void main()
         if(depth[i] < OpaqueDepth)
           outColor=blend(outColor,fragment[i]);
       }
-      CLEAR_OPAQUE_DEPTH(pixel);
     }
   }
 

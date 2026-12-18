@@ -66,9 +66,10 @@ public:
     vmaInvalidateAllocation(sourceBuffer->getAllocator(), sourceBuffer->getAllocation(), 0, VK_WHOLE_SIZE);
   }
 
-  // Push host writes out to the device. Required by the Vulkan specification for
-  // memory types that lack VK_MEMORY_PROPERTY_HOST_COHERENT_BIT; VMA ignores the
-  // call when the allocation is coherent, so it is safe to use unconditionally.
+  // Push host writes out to the device. Required by the Vulkan specification
+  // for memory types that lack VK_MEMORY_PROPERTY_HOST_COHERENT_BIT; VMA
+  // ignores the call when the allocation is coherent, so it is safe to use
+  // unconditionally.
   void flush() const
   {
     vmaFlushAllocation(sourceBuffer->getAllocator(), sourceBuffer->getAllocation(), 0, VK_WHOLE_SIZE);
