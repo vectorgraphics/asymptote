@@ -157,23 +157,16 @@ private:
   bool fxaa=false;
   bool srgb=false;
 
-  // Opaque capture without interlock (nointerlock3.md).  In a transparency
-  // scene the opaque geometry kinds are drawn in subpass 0, which owns both the
-  // depth attachment and (now) a transient float colour attachment.  Rather than
-  // demoting every opaque fragment into the transparent fragment[]/depth[] lists,
-  // each opaque fragment is shaded once and writes its linear colour plus
-  // gl_FragCoord.z into that attachment; because framebuffer writes are gated by
-  // the depth test on every implementation (unlike storage-buffer stores, which
-  // are not discardable and so defeat early-Z and degenerate to last-writer-wins),
-  // the nearest fragment is the one that lands.  The blend pass reads it back
-  // through an input attachment.  Session-fixed like GPUcompress, because it is
-  // baked into the shader modules; restricted to MSAA=1, !fxaa and !GPUcompress,
-  // so every other configuration keeps today's behaviour byte-for-byte.
-  bool depthPrepass=false;
-
-  // Transient capture attachment: linear opaque colour in rgb, gl_FragCoord.z
-  // in alpha (alpha==0 is the "no opaque geometry here" sentinel).  Cleared by
-  // its loadOp each frame, so it needs no per-pixel reset from the blend pass.
+  // Transient capture attachment (nointerlock3.md): in a transparency scene the
+  // opaque geometry kinds are drawn in subpass 0, which owns both the depth
+  // attachment and this float colour attachment.  Rather than demoting every
+  // opaque fragment into the transparent fragment[]/depth[] lists, each opaque
+  // fragment is shaded once and writes its linear colour plus gl_FragCoord.z
+  // into that attachment; because framebuffer writes are gated by the depth test
+  // on every implementation (unlike storage-buffer stores, which are not
+  // discardable and so defeat early-Z and degenerate to last-writer-wins), the
+  // nearest fragment is the one that lands.  The blend pass reads it back through
+  // an input attachment.  Single-sample always: it is read through a subpassInput.
   vma::cxx::UniqueImage captureImg;
   vk::UniqueImageView captureImageView;
 
@@ -274,8 +267,12 @@ private:
   vma::cxx::UniqueImage depthImg;
   vk::UniqueImageView depthImageView;
 
-  vma::cxx::UniqueImage depthResolveImg;
-  vk::UniqueImageView depthResolveImageView;
+  // Single-sample depth attachment for graphicsRenderPass (the transparency
+  // path).  That pass is single-sample end to end while opaqueGraphicsRenderPass
+  // is multisampled, and an ImageView carries exactly one sample count, so the
+  // two paths cannot share one depth image.
+  vma::cxx::UniqueImage graphicsDepthImg;
+  vk::UniqueImageView graphicsDepthImageView;
 
   vk::SampleCountFlagBits msaaSamples;
   vma::cxx::UniqueImage colorImg;
@@ -364,12 +361,6 @@ private:
 
   size_t depthBufferSize;
   vma::cxx::UniqueBuffer depthBf;
-
-  size_t opaqueBufferSize;
-  vma::cxx::UniqueBuffer opaqueBf;
-
-  size_t opaqueDepthBufferSize;
-  vma::cxx::UniqueBuffer opaqueDepthBf;
 
   size_t indexBufferSize;
   vma::cxx::UniqueBuffer indexBf;
@@ -627,27 +618,55 @@ private:
   void updateIBL();
 
   void createCountRenderPass();
+
+  // Two graphics render passes, because the two cases need different sample
+  // counts and different attachments (see nointerlock3.md 9):
+  //
+  //   opaqueGraphicsRenderPass  -- used when Opaque == true.  One subpass, plain
+  //                                depth-tested rendering into a *multisampled*
+  //                                colour+depth pair resolved to the backbuffer,
+  //                                so an opaque-only scene keeps hardware MSAA.
+  //   graphicsRenderPass        -- used when Opaque == false (the transparency
+  //                                path).  Three subpasses, and single-sample end
+  //                                to end: blend.glsl's subpassInput compiles to
+  //                                an OpTypeImage with MS operand 0, so the
+  //                                capture attachment must be single-sample
+  //                                (VUID-RuntimeSpirv-samples-08725), and e1
+  //                                pipelines cannot draw into multisampled
+  //                                attachments without the
+  //                                multisampledRenderToSingleSampled feature,
+  //                                which this renderer never requests (VUID-
+  //                                VkGraphicsPipelineCreateInfo-multisampled-
+  //                                RenderToSingleSampled-06853).
+  void createOpaqueGraphicsRenderPass();
   void createGraphicsRenderPass();
-  void createOpaqueRenderPass();
-  void createTransparentRenderPass();
-  void createBlendRenderPass();
   void createGraphicsPipelineLayout();
   void modifyShaderOptions(std::vector<std::string>& options, PipelineType type);
   // True when a pipeline drawing into `subpass` must declare two colour blend
-  // attachment states.  Under depthPrepass, subpass 0 gains the opaque capture
+  // attachment states.  graphicsRenderPass's subpass 0 carries the opaque capture
   // attachment, and VUID-VkGraphicsPipelineCreateInfo-renderPass-07609 then
   // requires attachmentCount to equal that subpass's colorAttachmentCount.
   // The count/compress pipelines are exempt: they draw into countRenderPass,
   // whose subpasses declare no attachments at all, so the rule does not reach
   // them -- the same escape hatch subpass 1 already relies on for the
-  // transparent pipelines.
+  // transparent pipelines.  PIPELINE_OPAQUE is exempt too: it draws into
+  // opaqueGraphicsRenderPass, whose subpass 0 has no capture attachment.
   bool usesCaptureAttachment(PipelineType type, int subpass) const;
+
+  // Sample count for a pipeline of this type.  Derived from the type alone
+  // because the two render passes differ but createPipelineSet fills the
+  // OPAQUE and TRANSPARENT slots of each geometry array from *one* config: the
+  // OPAQUE slot targets opaqueGraphicsRenderPass (msaaSamples) while the
+  // TRANSPARENT slot targets graphicsRenderPass (single-sample), so no per-config
+  // flag can express that.  At multisample == 1 everything is e1 anyway, so this
+  // only changes behaviour for sessions that ask for MSAA > 1.
+  vk::SampleCountFlagBits pipelineSamples(PipelineType type) const;
+
   template<typename V>
   void createGraphicsPipeline(PipelineType type, vk::UniquePipeline & graphicsPipeline, vk::PrimitiveTopology topology,
                               vk::PolygonMode fillMode, vk::ShaderModule vertexModule, vk::ShaderModule fragmentModule,
                               std::string const & name,
                               int graphicsSubpass, bool enableDepthWrite=true,
-                              bool transparent=false, bool disableMultisample=false,
                               bool screenVertex=false);
   void createBlendPipeline();
   void createComputePipeline(
@@ -702,8 +721,6 @@ private:
     std::string namePrefix;
     int graphicsSubpass;
     bool enableDepthWrite;
-    bool transparent;
-    bool disableMultisample;
     // Empty vertex input state (screen-space shaders: compress, blend).
     bool screenVertex = false;
   };

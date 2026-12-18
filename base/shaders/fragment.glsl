@@ -41,16 +41,6 @@ layout(binding = 6, std430) buffer DepthBuffer
   float depth[];
 };
 
-layout(binding = 7, std430) buffer OpaqueBuffer
-{
-  vec4 opaqueColor[];
-};
-
-layout(binding = 8, std430) buffer OpaqueDepthBuffer
-{
-  float opaqueDepth[];
-};
-
 #ifdef GPUCOMPRESS
 layout(binding=9, std430) buffer indexBuffer
 {
@@ -301,7 +291,9 @@ void main() {
   }
 
 #ifndef WIDTH
-#if defined(TRANSPARENT) || (!defined(HAVE_INTERLOCK) && !defined(OPAQUECAPTURE) && !defined(OPAQUE))
+#if defined(TRANSPARENT) || (!defined(OPAQUECAPTURE) && !defined(OPAQUE))
+  // Transparent geometry: push this fragment into the pixel's list for the blend
+  // pass to sort and composite.
   uint pixel=uint(gl_FragCoord.y)*push.constants[1]+uint(gl_FragCoord.x);
   uint element=INDEX(pixel);
   uint listIndex=atomicAdd(offset[element],-1u)-1u;
@@ -310,26 +302,16 @@ void main() {
   discard;
 #else
 #if defined(OPAQUECAPTURE) && !defined(OPAQUE)
-  // Capture without interlock (see nointerlock3.md).  This pipeline draws with
+  // Opaque capture (see nointerlock3.md).  This pipeline draws with
   // depthCompareOp=LESS and depth write ON, so the hardware depth test does all
   // of the winner selection for us: a fragment that loses writes neither depth
   // nor either colour attachment, and the winner writes all three from the same
   // invocation.  The captured base therefore lands in a framebuffer attachment,
   // whose writes are gated by the depth test on every implementation -- unlike
   // a storage buffer store, which is not discardable and so defeats early-Z and
-  // degenerates to last-writer-wins (the bug this replaces).  Nearest wins with
-  // no critical section and no atomics; equal-depth ties go to the first arrival,
-  // exactly as the interlock path's strict < does.
+  // degenerates to last-writer-wins.  Nearest wins with no critical section and
+  // no atomics; equal-depth ties go to the first arrival.
   captureOut=vec4(linearColor.rgb,gl_FragCoord.z);
-#elif defined(HAVE_INTERLOCK) && !defined(OPAQUE)
-  uint pixel=uint(gl_FragCoord.y)*push.constants[1]+uint(gl_FragCoord.x);
-  beginInvocationInterlockARB();
-  if(opaqueDepth[pixel] == 0.0 || gl_FragCoord.z < opaqueDepth[pixel])
-    {
-    opaqueDepth[pixel]=gl_FragCoord.z;
-    opaqueColor[pixel]=linearColor;
-  }
-  endInvocationInterlockARB();
 #endif
 #endif
 #endif
