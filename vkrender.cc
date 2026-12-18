@@ -4548,6 +4548,11 @@ void AsyVkRender::refreshBuffers(FrameObject & object, int imageIndex) {
   if (GPUcompress) {
     std::uint32_t* p = elemBfMappedMem->getCopyPtr();
     p[0]=1;
+    // elementBf is HOST_VISIBLE|HOST_CACHED without COHERENT, so this host write
+    // has to be flushed before it is submitted: otherwise the compress pass can
+    // read a stale element count and every downstream transparency computation
+    // (elements, g, the sum dispatches) is wrong.
+    elemBfMappedMem->flush();
 
     compressCount(object);
     endFrameRender();
