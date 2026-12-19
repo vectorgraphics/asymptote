@@ -271,22 +271,7 @@ void main()
     outColor=vec4(outColorInPerceptualSpace,linearColor.a);
   }
 
-#ifndef WIDTH
 #ifdef HAVE_SSBO
-#if defined(TRANSPARENT) || (!defined(OPAQUE) && !defined(OPAQUECAPTURE))
-  uint pixel=uint(gl_FragCoord.y)*width+uint(gl_FragCoord.x);
-  uint element=INDEX(pixel);
-#ifdef GPUINDEXING
-  uint listIndex=atomicAdd(offset[element],-1u)-1u;
-#else
-  uint listIndex=offset[element]-atomicAdd(count[element],1u)-1u;
-#endif
-  fragment[listIndex]=linearColor;
-  depth[listIndex]=gl_FragCoord.z;
-  // The fragment's color reaches the framebuffer through the blend pass;
-  // discarding here matches the Vulkan shader's behavior in all modes
-  discard;
-#else
 #if defined(OPAQUECAPTURE)
   // Opaque capture. This pipeline draws with GL_LESS and depth writes on, so
   // the hardware depth test does all of the winner selection: a fragment that
@@ -299,15 +284,38 @@ void main()
   // second, visible color attachment beside its capture instead, so that its
   // blend pass can go on discarding empty pixels.
   //
-  // Opaque fragments always have linearColor.a == 1 (anything with alpha
-  // < 1 is in the transparent list), so alpha is free to carry
-  // gl_FragCoord.z and the blend pass rebuilds the base as vec4(cap.rgb, 1.0).
+  // This requires linearColor.a == 1: alpha is overwritten with depth here and
+  // the blend pass rebuilds the base as vec4(cap.rgb, 1.0), so a semi-transparent
+  // fragment captured this way would silently render fully opaque. Patches
+  // satisfy it by construction -- anything with alpha < 1 goes to transparentData
+  // instead -- but points reach this path unconditionally, and pixels are opaque
+  // only because drawPixel::render never varies their alpha. If pixel() ever gains
+  // transparency it must be routed to the accumulate path below, not captured.
+  //
   // Cleared to alpha=0 each frame, which is the "no opaque geometry here"
   // sentinel -- gl_FragCoord.z == 0 would mean a fragment exactly on the near
   // plane, which Asymptote never generates.
+  //
+  // Deliberately outside the WIDTH guard below: WIDTH marks a point pipeline
+  // and excludes only the accumulate path, which a point never takes. Keeping
+  // points out of this store as well would write their lit color -- with pen
+  // alpha, and perceptual rather than linear under srgb -- into the capture
+  // attachment, giving the blend pass a base of the wrong colour space at a
+  // bogus depth.
   outColor=vec4(linearColor.rgb,gl_FragCoord.z);
+#elif !defined(WIDTH) && (defined(TRANSPARENT) || !defined(OPAQUE))
+  uint pixel=uint(gl_FragCoord.y)*width+uint(gl_FragCoord.x);
+  uint element=INDEX(pixel);
+#ifdef GPUINDEXING
+  uint listIndex=atomicAdd(offset[element],-1u)-1u;
+#else
+  uint listIndex=offset[element]-atomicAdd(count[element],1u)-1u;
 #endif
-#endif
+  fragment[listIndex]=linearColor;
+  depth[listIndex]=gl_FragCoord.z;
+  // The fragment's color reaches the framebuffer through the blend pass;
+  // discarding here matches the Vulkan shader's behavior in all modes
+  discard;
 #endif
 #endif
 }

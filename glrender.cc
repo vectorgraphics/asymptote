@@ -581,8 +581,20 @@ void AsyGLRender::initShaders()
   materials << "Nmaterials " << nmaterials;
   shaderParams.push_back(materials.str().c_str());
 
+  // WIDTH selects the point-size path in the vertex shader and, in the fragment
+  // shader, excludes the accumulate path. Points are captured like every other
+  // opaque batch -- OPAQUECAPTURE is what lets the capture store apply despite
+  // WIDTH -- so slot 0 carries it for a mixed scene and slot 1 draws straight
+  // into the window for an opaque-only one. Without capture both slots are the
+  // same plain program, which is what points have always been.
   shaderParams.push_back("WIDTH");
-  pixelShader=compileAndLinkShader(shaders,shaderParams,ssbo);
+  if(capture) {
+    shaderParams.push_back("OPAQUECAPTURE");
+    pixelShader[0]=compileAndLinkShader(shaders,shaderParams,ssbo);
+    shaderParams.pop_back();
+  } else
+    pixelShader[0]=compileAndLinkShader(shaders,shaderParams,ssbo);
+  pixelShader[1]=compileAndLinkShader(shaders,shaderParams,ssbo);
   shaderParams.pop_back();
 
   // NORMAL selects the lit path in both shaders and, with it, the vertex
@@ -690,8 +702,10 @@ void AsyGLRender::deleteShaders()
     if (materialShader[opaque] != 0)
       glDeleteProgram(materialShader[opaque]);
   }
-  if (pixelShader != 0)
-    glDeleteProgram(pixelShader);
+  for(int pixel=0; pixel < 2; ++pixel) {
+    if (pixelShader[pixel] != 0)
+      glDeleteProgram(pixelShader[pixel]);
+  }
 }
 
 void AsyGLRender::rebuildShaders()
@@ -1192,7 +1206,9 @@ void AsyGLRender::refreshBuffers()
 
 void AsyGLRender::setUniformsOpenGL(GLint shader)
 {
-  bool normal=shader != pixelShader;
+  // Both point programs skip the normal matrix and the width uniform, which
+  // only the lit geometry shaders declare.
+  bool normal=shader != pixelShader[0] && shader != pixelShader[1];
 
   if(shader != lastshader) {
     glUseProgram(shader);
@@ -1286,7 +1302,7 @@ void AsyGLRender::drawBuffer(VertexBuffer& data, GLint shader, bool color, unsig
      cerr << "drawBuffer: OpenGL error at start: " << err << endl;
     }
   }
-  bool normal=shader != pixelShader;
+  bool normal=shader != pixelShader[0] && shader != pixelShader[1];
 
   bool copy = (remesh || data.renderCount < 1) && !copied;
 
@@ -1374,7 +1390,10 @@ void AsyGLRender::drawBuffer(VertexBuffer& data, GLint shader, bool color, unsig
 
 void AsyGLRender::drawPoints()
 {
-  drawBuffer(pointData,pixelShader,false,0);  // GL_POINTS
+  // Slot by Opaque, as every geometry draw does: the capture variant writes the
+  // framebuffer attachment in a mixed scene, the plain one the window in an
+  // opaque-only frame.
+  drawBuffer(pointData,pixelShader[Opaque],false,0);  // GL_POINTS
   pointData.renderCount++;
 }
 
@@ -1539,8 +1558,8 @@ AsyGLRender::~AsyGLRender()
   }
 
   // Cleanup OpenGL resources
-  glDeleteProgram(pixelShader);
   for(int i=0; i<2; ++i) {
+    glDeleteProgram(pixelShader[i]);
     glDeleteProgram(materialShader[i]);
     glDeleteProgram(colorShader[i]);
     glDeleteProgram(generalShader[i]);

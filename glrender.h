@@ -102,7 +102,9 @@ private:
   string iblImageName; // environment image currently loaded ("" = none)
 
   // Shaders
-  GLint pixelShader = 0;
+  // Slot 0 captures in a mixed scene and slot 1 draws straight into the window
+  // for an opaque-only one, as materialShader/colorShader/generalShader do.
+  GLint pixelShader[2] = {0, 0};
   GLint materialShader[2] = {0, 0};
   GLint colorShader[2] = {0, 0};
   GLint generalShader[2] = {0, 0};
