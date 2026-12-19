@@ -19,13 +19,17 @@ layout(binding=5, std430) buffer depthBuffer
   float depth[];
 };
 
-layout(binding=6, std430) buffer opaqueBuffer {
-  vec4 opaqueColor[];
-};
-
-layout(binding=7, std430) buffer opaqueDepthBuffer {
-  float opaqueDepth[];
-};
+#ifdef OPAQUECAPTURE
+// The captured opaque base reaches this pass as the color attachment of the
+// offscreen framebuffer a mixed frame is rendered into. rgb is the linear
+// color of the nearest opaque fragment at the pixel and alpha carries its
+// gl_FragCoord.z; alpha==0 is the "no opaque geometry here" sentinel, because
+// the attachment is cleared to zero by glClear at the start of every frame.
+// Opaque fragments always have linearColor.a == 1 (anything with alpha < 1 is
+// in the transparent list), so the base color is rebuilt with a = 1 and
+// nothing is lost.
+uniform sampler2D capTex;
+#endif
 
 #ifdef GPUCOMPRESS
 layout(binding=1, std430) buffer indexBuffer
@@ -37,6 +41,18 @@ layout(binding=1, std430) buffer indexBuffer
 #else
 #define INDEX(pixel) pixel
 #define COUNT(pixel) count[pixel]
+#endif
+
+#ifdef OPAQUECAPTURE
+// The capture attachment never reaches the window by itself, so this pass
+// is the only thing that can write a pixel -- an empty one still has to be
+// written with its base below. Vulkan can skip it because its subpass 0
+// carries a second, visible color attachment beside the capture; without
+// one, discarding here would leave the clear color showing through wherever
+// no transparent fragment landed.
+#define SKIP_EMPTY_PIXEL /* falls through to the base write below */
+#else
+#define SKIP_EMPTY_PIXEL discard
 #endif
 
 out vec4 outColor;
@@ -51,15 +67,8 @@ uniform bool srgb;
 const float gamma=2.2;
 const float invGamma=1.0/gamma;
 
-/**
- * @brief Converts linear color (measuring photon count) to srgb (what our brain thinks
- * is the brightness
- * example linearToPerceptual(vec3(0.5)) is approximately vec3(0.729)
- */
 vec3 linearToPerceptual(vec3 inColor)
 {
-  // an actual 0.5 brightness (half amount of photons) would
-  // look brighter than what our eyes think is "half" light
   return pow(inColor, vec3(invGamma));
 }
 
@@ -71,14 +80,29 @@ vec4 blend(vec4 outColor, vec4 color)
 void main()
 {
   uint pixel=uint(gl_FragCoord.y)*width+uint(gl_FragCoord.x);
-  float OpaqueDepth=opaqueDepth[pixel];
+#ifdef OPAQUECAPTURE
+  // texelFetch rather than texture(): the capture is a per-pixel table, and
+  // filtering would mix a neighbor's base color *and* its depth into this
+  // pixel. gl_FragCoord is already in the space the attachment was rasterised
+  // in, so no conversion is needed. Deriving coordinates from `pixel` would
+  // mean dividing by `width`, which is an SSBO indexing stride rather than a
+  // statement of where a fragment landed, and coupling the two would break
+  // silently if they ever came apart.
+  vec4 cap=texelFetch(capTex,ivec2(gl_FragCoord.xy),0);
+  float OpaqueDepth=cap.a;
+  vec4 opaqueBase=vec4(cap.rgb,1.0);
+#else
+  // Demotion: every opaque fragment is already in the PSI lists, so there
+  // is no separate opaque base to composite over and no opaque depth to skip
+  // against.
+  float OpaqueDepth=0.0;
+  vec4 opaqueBase=background;
+#endif
   uint element=INDEX(pixel);
 
 #ifdef GPUCOMPRESS
   if(element == 0u) {
-   if(OpaqueDepth != 0.0)
-      opaqueDepth[pixel]=0.0;
-    discard;
+    SKIP_EMPTY_PIXEL;
   }
 #endif
 
@@ -91,13 +115,11 @@ void main()
 
 #ifndef GPUCOMPRESS
   if(size == 0u) {
-    if(OpaqueDepth != 0.0)
-      opaqueDepth[pixel]=0.0;
-    discard;
+    SKIP_EMPTY_PIXEL;
   }
 #endif
 
-  outColor=OpaqueDepth != 0.0 ? opaqueColor[pixel] : background;
+  outColor=OpaqueDepth != 0.0 ? opaqueBase : background;
 
 #ifndef GPUINDEXING
   uint listIndex=offset[element]-size;
@@ -143,9 +165,6 @@ void main()
       for(uint j=0u; j < i; ++j)
         outColor=blend(outColor,fragment[listIndex+E[j].index]);
     }
-
-    if(OpaqueDepth != 0.0)
-      opaqueDepth[pixel]=0.0;
   } else {
     for(uint i=k+1u; i < size; i++) {
       vec4 temp=fragment[listIndex+i];
@@ -169,7 +188,6 @@ void main()
         if(depth[i] < OpaqueDepth)
           outColor=blend(outColor,fragment[i]);
       }
-      opaqueDepth[pixel]=0.0;
     }
   }
 

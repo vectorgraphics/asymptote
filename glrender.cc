@@ -223,7 +223,7 @@ void AsyGLRender::initComputeShaders()
   shaderParams.push_back(s.str().c_str());
   s2 << "BLOCKSIZE " << blockSize << "u" << endl;
   shaderParams.push_back(s2.str().c_str());
-  GLuint rc=compileAndLinkShader(shaders,shaderParams,true,false,true,false);
+  GLuint rc=compileAndLinkShader(shaders,shaderParams,true,true,false);
   if(rc == 0) {
     GPUindexing=false; // Compute shaders are unavailable.
     if(settings::verbose > 2)
@@ -234,12 +234,10 @@ void AsyGLRender::initComputeShaders()
     sum1Shader=rc;
 
     shaders[0]=ShaderfileModePair(sum2.c_str(),GL_COMPUTE_SHADER);
-    sum2Shader=compileAndLinkShader(shaders,shaderParams,true,false,
-                                          true);
+    sum2Shader=compileAndLinkShader(shaders,shaderParams,true,true);
 
     shaders[0]=ShaderfileModePair(sum3.c_str(),GL_COMPUTE_SHADER);
-    sum3Shader=compileAndLinkShader(shaders,shaderParams,true,false,
-                                          true);
+    sum3Shader=compileAndLinkShader(shaders,shaderParams,true,true);
   }
 }
 
@@ -264,6 +262,11 @@ void AsyGLRender::initBlendShader()
       shaderParams.push_back("GPUINDEXING");
     if(GPUcompress)
       shaderParams.push_back("GPUCOMPRESS");
+    // The blend pass reads the captured opaque base from the capture texture
+    // when capture is on; otherwise every opaque fragment is in the lists and
+    // there is no separate base to read.
+    if(capture)
+      shaderParams.push_back("OPAQUECAPTURE");
     shaders[0]=ShaderfileModePair(screen.c_str(),GL_VERTEX_SHADER);
     shaders[1]=ShaderfileModePair(blend.c_str(),GL_FRAGMENT_SHADER);
     return compileAndLinkShader(shaders,shaderParams,ssbo);
@@ -298,9 +301,201 @@ void AsyGLRender::setBuffers()
   }
   glGenBuffers(1, &fragmentBuffer);
   glGenBuffers(1, &depthBuffer);
-  glGenBuffers(1, &opaqueBuffer);
-  glGenBuffers(1, &opaqueDepthBuffer);
 #endif
+}
+
+// Ask the driver once whether it can give us a renderable float color
+// attachment at all. The blend pass composites over this base, so an 8-bit
+// attachment would band; rather than parse the extension string, probe a 1x1
+// framebuffer with each candidate and keep the first that is complete. The
+// probe is size-independent so that it can run before the shaders are compiled
+// -- the capture variant is baked into them, so by then the answer is no longer
+// negotiable.
+void AsyGLRender::probeCaptureFormat()
+{
+  // Both outcomes are remembered, so this runs at most once per session: a
+  // positive one by captureColorFmt being set, a negative one by
+  // capturePossible. initShaders() runs again whenever the baked-in light or
+  // material counts grow, and re-probing would repeat the framebuffer round
+  // trip and the diagnostic for an answer that cannot have changed.
+  if(captureColorFmt || !capturePossible)
+    return;
+
+  struct CaptureFormat
+  {
+    GLenum internalFmt;
+    GLenum format;
+    GLenum type;
+  };
+
+  static CaptureFormat const formats[] = {
+    {GL_RGBA32F,GL_RGBA,GL_FLOAT},      // EXT_color_buffer_float or GL 4.3
+    {GL_RGBA16F,GL_RGBA,GL_HALF_FLOAT}  // EXT_color_buffer_half_float
+  };
+
+  // DEPTH_COMPONENT32F matches Vulkan's D32_SFLOAT capture depth; the integer
+  // format is the fallback where float depth is unavailable.
+  static GLenum const depthFormats[] = {GL_DEPTH_COMPONENT32F,
+                                        GL_DEPTH_COMPONENT24};
+
+  // glTexImage2D and glBindTexture act on the *currently active* texture unit,
+  // so put back whatever was bound there afterwards. A sampler reads its
+  // texture implicitly at draw time, so a deleted name left on that unit feeds
+  // undefined data to capTex (0) and the IBL images (4-6) until something
+  // rebinds them. The renderbuffer and framebuffer targets need no such
+  // treatment: every consumer there names its object explicitly first.
+  // The active unit itself is never changed here.
+  GLint savedBinding=0;
+  glGetIntegerv(GL_TEXTURE_BINDING_2D,&savedBinding);
+
+  GLuint fbo=0, tex=0, depthRB=0;
+  glGenFramebuffers(1,&fbo);
+  glGenTextures(1,&tex);
+  glGenRenderbuffers(1,&depthRB);
+  glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+
+  bool found=false;
+  for(size_t f=0; f < sizeof(formats)/sizeof(CaptureFormat) && !found; ++f) {
+    for(size_t d=0; d < sizeof(depthFormats)/sizeof(GLenum) && !found; ++d) {
+      // Attach before testing: the format change has to take effect on the
+      // object that is attached, not on a stale one.
+      glBindTexture(GL_TEXTURE_2D,tex);
+      glTexImage2D(GL_TEXTURE_2D,0,formats[f].internalFmt,1,1,0,
+                   formats[f].format,formats[f].type,NULL);
+      glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,
+                             GL_TEXTURE_2D,tex,0);
+      glBindRenderbuffer(GL_RENDERBUFFER,depthRB);
+      glRenderbufferStorage(GL_RENDERBUFFER,depthFormats[d],1,1);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,
+                                GL_RENDERBUFFER,depthRB);
+
+      if(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        captureColorFmt=formats[f].internalFmt;
+        captureDepthFmt=depthFormats[d];
+        found=true;
+      }
+    }
+  }
+
+  glBindFramebuffer(GL_FRAMEBUFFER,0);
+  glDeleteFramebuffers(1,&fbo);
+  glDeleteTextures(1,&tex);
+  glDeleteRenderbuffers(1,&depthRB);
+
+  // Restore the caller's binding before reporting or returning.
+  glBindTexture(GL_TEXTURE_2D,(GLuint)savedBinding);
+
+  if(!found) {
+    capturePossible=false;
+    if(settings::verbose > 1)
+      cout << "No renderable float color attachment; opaque capture is"
+           << " unavailable, demoting opaque fragments into the lists instead"
+           << endl;
+  } else if(settings::verbose > 2) {
+    // Report what was chosen and on what driver: an unexplained fallback (or a
+    // surprising one) is otherwise impossible to diagnose from a user's log, and
+    // the interesting cases -- software rasterisers, GL-over-Vulkan layers -- are
+    // exactly the ones we cannot test here.
+    cout << "Opaque capture attachment: "
+         << (captureColorFmt == GL_RGBA32F ? "RGBA32F" : "RGBA16F") << " color, "
+         << (captureDepthFmt == GL_DEPTH_COMPONENT32F ? "DEPTH_COMPONENT32F"
+                                                      : "DEPTH_COMPONENT24")
+         << " depth on " << (const char*)glGetString(GL_RENDERER) << ", "
+         << (const char*)glGetString(GL_VERSION) << endl;
+  }
+}
+
+// Create the capture attachment pair at the current drawing-buffer size, which
+// is also what the transparency storage buffers are sized from.
+void AsyGLRender::initCaptureFramebuffer()
+{
+  if(captureFBO || !captureColorFmt)
+    return; // already built, or the probe found no format
+
+  if(Width <= 0 || Height <= 0)
+    return;
+
+  glGenFramebuffers(1,&captureFBO);
+  glGenTextures(1,&captureTex);
+  glGenRenderbuffers(1,&captureDepthRB);
+
+  glBindTexture(GL_TEXTURE_2D,captureTex);
+  // NEAREST, clamped, no mips: the capture is a per-pixel table that the blend
+  // pass reads with texelFetch, and filtering would mix in a neighbor's base
+  // color *and* its depth.
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+  glTexImage2D(GL_TEXTURE_2D,0,captureColorFmt,Width,Height,0,
+               GL_RGBA,GL_FLOAT,NULL);
+
+  glBindRenderbuffer(GL_RENDERBUFFER,captureDepthRB);
+  glRenderbufferStorage(GL_RENDERBUFFER,captureDepthFmt,Width,Height);
+
+  glBindFramebuffer(GL_FRAMEBUFFER,captureFBO);
+  // One color attachment, so the default draw buffer (COLOR_ATTACHMENT0) is
+  // already where the capture lands; no glDrawBuffers needed.
+  glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,
+                         GL_TEXTURE_2D,captureTex,0);
+  glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,
+                            GL_RENDERBUFFER,captureDepthRB);
+
+  if(glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    // The probe said this format works at 1x1; failing here means the driver
+    // cannot back it at this size. Say so rather than render into an incomplete
+    // framebuffer, which GL reports once and then ignores.
+    if(settings::verbose > 1)
+      cout << "Opaque capture framebuffer incomplete at " << Width << "x"
+           << Height << endl;
+    deleteCaptureFramebuffer();
+    return;
+  }
+
+  glBindFramebuffer(GL_FRAMEBUFFER,0);
+}
+
+void AsyGLRender::deleteCaptureFramebuffer()
+{
+  glBindFramebuffer(GL_FRAMEBUFFER,0);
+  if(captureFBO) {
+    glDeleteFramebuffers(1,&captureFBO);
+    captureFBO=0;
+  }
+  if(captureTex) {
+    glDeleteTextures(1,&captureTex);
+    captureTex=0;
+  }
+  if(captureDepthRB) {
+    glDeleteRenderbuffers(1,&captureDepthRB);
+    captureDepthRB=0;
+  }
+}
+
+// Bind the capture pair and clear it. Called for the whole of a mixed frame, so
+// that the opaque capture, the transparent count and the transparent accumulate
+// all depth-test against one single-sample attachment pair: that is what keeps
+// the transparency path single-sample end to end. An opaque-only scene never
+// comes here and keeps hardware MSAA.
+void AsyGLRender::bindCaptureFramebuffer()
+{
+  glBindFramebuffer(GL_FRAMEBUFFER,captureFBO);
+
+  // alpha=0 is the "no opaque geometry here" sentinel blend.glsl tests; rgb is
+  // meaningless wherever alpha is 0. Depth clears to the far plane, as the
+  // window's own depth buffer does.
+  glClearColor(0.f,0.f,0.f,0.f);
+  glClearDepth(1.0);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+  // Put the window's clear color back at once: glClear has already latched
+  // these values, and every later clear of the default framebuffer -- an
+  // opaque-only frame, the tail of Export -- must still use Background.
+  // The depth value above is deliberately left as set rather than saved and
+  // restored like the color one: 1.0 is also the GL default and this is the
+  // only glClearDepth() call in the tree, so there is nothing to put back, and
+  // a glGetDoublev per frame would buy nothing.
+  glClearColor(Background[0],Background[1],Background[2],Background[3]);
 }
 
 void AsyGLRender::initShaders()
@@ -339,8 +534,7 @@ void AsyGLRender::initShaders()
   if(GPUcompress)
     shaderParams.push_back("GPUCOMPRESS");
   shaders[1]=ShaderfileModePair(count.c_str(),GL_FRAGMENT_SHADER);
-  countShader=compileAndLinkShader(shaders,shaderParams,
-                                         true,false,false,true);
+  countShader=compileAndLinkShader(shaders,shaderParams,true,false,true);
   if(countShader)
     shaderParams.push_back("HAVE_SSBO");
 #else
@@ -353,20 +547,28 @@ void AsyGLRender::initShaders()
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
   }
 
-  // interlock selects the compiled shader variant (HAVE_INTERLOCK), so
-  // capture it exactly once, like the other GPU options (see
-  // interlockCaptured in glrender.h)
-  if(!interlockCaptured) {
-    interlock=ssbo && getSetting<bool>("GPUinterlock");
-
-    if(isNVIDIA30xx((const char*)glGetString(GL_RENDERER)))
-      interlock = false;
-    interlockCaptured=true;
-  }
-
   if(!ssbo && settings::verbose > 2)
     cout << "No SSBO support; order-independent transparency unavailable"
          << endl;
+
+  // Opaque capture is how the opaque base of a mixed scene reaches the blend
+  // pass: fragments are captured into a framebuffer attachment instead of being
+  // demoted into the transparent lists. It is unconditional wherever there is an
+  // A-buffer to keep them out of -- without SSBOs there are no PSI lists (that
+  // path sorts on the CPU and blends with the hardware), so there is nothing for
+  // it to replace.
+  capture = ssbo;
+  if(capture) {
+    // The variant is baked into the shaders below, so the driver has to be
+    // asked now whether it can back a float capture attachment at all.
+    probeCaptureFormat();
+    if(!capturePossible)
+      // Fall back to demotion, which needs neither an attachment nor any
+      // extension beyond the SSBOs this path already requires: every opaque
+      // fragment goes into the lists instead. Correct, but the work the depth
+      // test has already settled is redone per fragment.
+      capture=false;
+  }
 
   shaders[1]=ShaderfileModePair(fragment.c_str(),GL_FRAGMENT_SHADER);
   shaderParams.push_back("MATERIAL");
@@ -379,43 +581,69 @@ void AsyGLRender::initShaders()
   materials << "Nmaterials " << nmaterials;
   shaderParams.push_back(materials.str().c_str());
 
+  // WIDTH selects the point-size path in the vertex shader and, in the fragment
+  // shader, excludes the accumulate path. Points are captured like every other
+  // opaque batch -- OPAQUECAPTURE is what lets the capture store apply despite
+  // WIDTH -- so slot 0 carries it for a mixed scene and slot 1 draws straight
+  // into the window for an opaque-only one. Without capture both slots are the
+  // same plain program, which is what points have always been.
   shaderParams.push_back("WIDTH");
-  pixelShader=compileAndLinkShader(shaders,shaderParams,ssbo);
+  if(capture) {
+    shaderParams.push_back("OPAQUECAPTURE");
+    pixelShader[0]=compileAndLinkShader(shaders,shaderParams,ssbo);
+    shaderParams.pop_back();
+  } else
+    pixelShader[0]=compileAndLinkShader(shaders,shaderParams,ssbo);
+  pixelShader[1]=compileAndLinkShader(shaders,shaderParams,ssbo);
   shaderParams.pop_back();
 
+  // NORMAL selects the lit path in both shaders and, with it, the vertex
+  // shader's material resolution; COLOR declares the per-vertex color attribute.
+  // Both are needed by everything below -- GENERAL reads `color` in its
+  // negative-material-index branch (a negative index is the signal for
+  // vertex-dependent colors), and TRANSPARENT needs NORMAL for the pen's alpha
+  // rather than the material's emissive -- so, as before, each is pushed once
+  // and never popped until the clear() at the end. Only pixelShader is built
+  // without them.
   shaderParams.push_back("NORMAL");
-  if(interlock) shaderParams.push_back("HAVE_INTERLOCK");
-  materialShader[0]=compileAndLinkShader(shaders,shaderParams,
-                                               ssbo,interlock,false,true);
-  if(interlock && !materialShader[0]) {
-    shaderParams.pop_back();
-    interlock=false;
-    materialShader[0]=compileAndLinkShader(shaders,shaderParams,ssbo);
-    if(settings::verbose > 2)
-      cout << "No fragment shader interlock support" << endl;
-  }
 
+  // Slot 0 of each geometry array draws opaque geometry in a *mixed* scene and
+  // slot 1 in an opaque-only one (see drawBuffers()). With capture, slot 0
+  // writes the captured opaque base to the framebuffer attachment; without it
+  // the fragment is demoted into the transparent lists. It appends and removes
+  // its own define, so the caller's accumulator is untouched.
+  auto compileMixed=[&]()->GLint {
+    if(!capture)
+      return compileAndLinkShader(shaders,shaderParams,ssbo);
+
+    shaderParams.push_back("OPAQUECAPTURE");
+    GLint p=compileAndLinkShader(shaders,shaderParams,ssbo);
+    shaderParams.pop_back();
+    return p;
+  };
+
+  // materialData: single pens, no per-vertex colors.
+  materialShader[0]=compileMixed();
   shaderParams.push_back("OPAQUE");
   materialShader[1]=compileAndLinkShader(shaders,shaderParams,ssbo);
   shaderParams.pop_back();
 
   shaderParams.push_back("COLOR");
-  colorShader[0]=compileAndLinkShader(shaders,shaderParams,ssbo,
-                                            interlock);
+  colorShader[0]=compileMixed();
   shaderParams.push_back("OPAQUE");
   colorShader[1]=compileAndLinkShader(shaders,shaderParams,ssbo);
   shaderParams.pop_back();
 
+  // triangleData: GENERAL is 1-based and uses the sign bit for vertex-dependent
+  // colors, so it needs COLOR as well as NORMAL.
   shaderParams.push_back("GENERAL");
-  generalShader[0]=compileAndLinkShader(shaders,shaderParams,ssbo,
-                                              interlock);
+  generalShader[0]=compileMixed();
   shaderParams.push_back("OPAQUE");
   generalShader[1]=compileAndLinkShader(shaders,shaderParams,ssbo);
   shaderParams.pop_back();
 
   shaderParams.push_back("TRANSPARENT");
-  transparentShader=compileAndLinkShader(shaders,shaderParams,ssbo,
-                                               interlock);
+  transparentShader=compileAndLinkShader(shaders,shaderParams,ssbo);
   shaderParams.clear();
 
   if(ssbo) {
@@ -474,20 +702,28 @@ void AsyGLRender::deleteShaders()
     if (materialShader[opaque] != 0)
       glDeleteProgram(materialShader[opaque]);
   }
-  if (pixelShader != 0)
-    glDeleteProgram(pixelShader);
+  for(int pixel=0; pixel < 2; ++pixel) {
+    if (pixelShader[pixel] != 0)
+      glDeleteProgram(pixelShader[pixel]);
+  }
+}
+
+void AsyGLRender::rebuildShaders()
+{
+  deleteShaders();
+  initShaders(); // leaves capture off while capturePossible is clear
+  captureFailed=false;
 }
 
 void AsyGLRender::drawFrame()
 {
-  // Shaders are recompiled only when the baked-in light/material counts
-  // must grow (array sizes).  A decrease, or outline mode's runtime
-  // nlights=0, is handled by the nlights runtime uniform and needs no
-  // recompilation.
-  if(nlights > Nlights || materials.size() > nmaterials) {
-    deleteShaders();
-    initShaders();
-  }
+  // Shaders are recompiled when the baked-in light/material counts must grow
+  // (array sizes), or when a capture attempt could not build its attachment at
+  // a valid size and left the compiled OPAQUECAPTURE variants unusable (see
+  // drawBuffers()).  A decrease, or outline mode's runtime nlights=0, is
+  // handled by the nlights runtime uniform and needs no recompilation.
+  if(nlights > Nlights || materials.size() > nmaterials || captureFailed)
+    rebuildShaders();
 
   // The sRGB conversion is done in the fragment/blend shaders via the
   // runtime `srgb` uniform, so the framebuffer's sRGB capability is not
@@ -505,6 +741,22 @@ void AsyGLRender::drawFrame()
   if(xmin >= xmax || ymin >= ymax || Zmin >= Zmax) return;
 
   drawBuffers();
+
+  // drawBuffers() can still abandon capture after the shaders were compiled:
+  // the driver may refuse the attachment at this size even though the 1x1 probe
+  // passed. Redraw once on the demote path rather than leaving an empty frame,
+  // because during tiled export each drawFrame() result is read back immediately
+  // and a bare return there ships one blank tile. The abandoned call returned
+  // before drawing anything and the window still holds this frame's clear, so
+  // only the programs need to change. This cannot loop: rebuildShaders() clears
+  // captureFailed and initShaders() keeps capture off for the session once
+  // capturePossible is clear. (The check at the top of this function stays as a
+  // fallback -- Export()'s tail calls drawBuffers() directly, where nothing else
+  // would clear the flag.)
+  if(captureFailed) {
+    rebuildShaders();
+    drawBuffers();
+  }
 
   if(queueExport) {
     queueExport=false;
@@ -837,19 +1089,6 @@ void AsyGLRender::refreshBuffers()
       glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,indexBuffer);
     }
 
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER,opaqueBuffer);
-    glBufferData(GL_SHADER_STORAGE_BUFFER,pixels*sizeof(vec4),NULL,
-                 GL_DYNAMIC_DRAW);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER,6,opaqueBuffer);
-
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER,opaqueDepthBuffer);
-    glBufferData(GL_SHADER_STORAGE_BUFFER,
-                 sizeof(GLuint)+pixels*sizeof(GLfloat),NULL,
-                 GL_DYNAMIC_DRAW);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER,7,opaqueDepthBuffer);
-    const GLfloat zerof=0.0;
-    glClearBufferData(GL_SHADER_STORAGE_BUFFER,GL_R32F,GL_RED,GL_FLOAT,&zerof);
-
     glBindBuffer(GL_SHADER_STORAGE_BUFFER,feedbackBuffer);
     glBufferData(GL_SHADER_STORAGE_BUFFER,2*sizeof(GLuint),NULL,
                  GL_DYNAMIC_DRAW);
@@ -868,7 +1107,12 @@ void AsyGLRender::refreshBuffers()
     glBindBuffer(GL_SHADER_STORAGE_BUFFER,feedbackBuffer);
   }
 
-  if(!interlock) {
+  // The opaque count draws exist only for demotion, where every opaque fragment
+  // lands in the PSI lists and has to be counted with them. With capture it never
+  // does, and counting it would reserve region space that is never filled and
+  // inflate every pixel's list extent. Over-counting does not crash; it silently
+  // produces wrong pixels.
+  if(!capture) {
     drawBuffer(lineData,countShader,false,1);
     drawBuffer(materialData,countShader,false,4);
     drawBuffer(colorData,countShader,true,4);
@@ -962,7 +1206,9 @@ void AsyGLRender::refreshBuffers()
 
 void AsyGLRender::setUniformsOpenGL(GLint shader)
 {
-  bool normal=shader != pixelShader;
+  // Both point programs skip the normal matrix and the width uniform, which
+  // only the lit geometry shaders declare.
+  bool normal=shader != pixelShader[0] && shader != pixelShader[1];
 
   if(shader != lastshader) {
     glUseProgram(shader);
@@ -1056,7 +1302,7 @@ void AsyGLRender::drawBuffer(VertexBuffer& data, GLint shader, bool color, unsig
      cerr << "drawBuffer: OpenGL error at start: " << err << endl;
     }
   }
-  bool normal=shader != pixelShader;
+  bool normal=shader != pixelShader[0] && shader != pixelShader[1];
 
   bool copy = (remesh || data.renderCount < 1) && !copied;
 
@@ -1144,7 +1390,10 @@ void AsyGLRender::drawBuffer(VertexBuffer& data, GLint shader, bool color, unsig
 
 void AsyGLRender::drawPoints()
 {
-  drawBuffer(pointData,pixelShader,false,0);  // GL_POINTS
+  // Slot by Opaque, as every geometry draw does: the capture variant writes the
+  // framebuffer attachment in a mixed scene, the plain one the window in an
+  // opaque-only frame.
+  drawBuffer(pointData,pixelShader[Opaque],false,0);  // GL_POINTS
   pointData.renderCount++;
 }
 
@@ -1179,6 +1428,12 @@ void AsyGLRender::aBufferTransparency()
   drawBuffer(transparentData,transparentShader,true);
   glDepthMask(GL_TRUE); // Respect depth
 
+  // The capture texture is attached to captureFBO, and GL forbids sampling an
+  // image that is attached to the framebuffer being drawn, so the blend pass
+  // cannot run there. An opaque-only frame never bound captureFBO, so rebinding
+  // the default framebuffer is a no-op for it.
+  glBindFramebuffer(GL_FRAMEBUFFER,0);
+
   // Blend transparent fragments (small/big variant selected by
   // switchBlendPipeline from the previous frame's max fragment count)
   glDisable(GL_DEPTH_TEST);
@@ -1191,6 +1446,13 @@ void AsyGLRender::aBufferTransparency()
               Background[3]);
   glUniform1i(glGetUniformLocation(program,"srgb"),
               getSetting<bool>("srgb") ? 1 : 0);
+  if(captureFrame) {
+    // Unit 0 is free: the IBL samplers use 4-6 (see initPlaceholderTextures),
+    // and camp::AGLTexture::setUniform leaves unit 0 active.
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D,captureTex);
+    glUniform1i(glGetUniformLocation(program,"capTex"),0);
+  }
   fpu_trap(false); // Work around FE_INVALID
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
   glDrawArrays(GL_TRIANGLES,0,3);
@@ -1219,13 +1481,56 @@ void AsyGLRender::drawBuffers()
 
   Opaque=transparentData.indices.empty();
   bool transparent=!Opaque;
+  // Capture is how the opaque base of a *mixed* scene reaches the blend pass.
+  // An opaque-only scene keeps hardware MSAA by drawing straight into the
+  // (possibly multisampled) default framebuffer, which is why the two cases
+  // cannot share one render target. `capture` already implies SSBO
+  // transparency -- see initShaders().
+  captureFrame=capture && transparent;
+  if(captureFrame) {
+    initCaptureFramebuffer();
+    if(captureFBO) {
+      bindCaptureFramebuffer();
+    } else if(Width > 0 && Height > 0) {
+      // The attachment could not be built at a valid size. The compiled
+      // variants assume it exists, so carrying on would draw the opaque base
+      // straight into the window -- linear color with gl_FragCoord.z in the
+      // alpha channel -- and the blend pass would sample an unbound capTex:
+      // silent corruption rather than a degraded image. Demotion is the only
+      // path left, so abandon capture for the session; drawFrame() sees
+      // captureFailed and rebuilds the shaders without OPAQUECAPTURE, after
+      // which initShaders() keeps capture off because capturePossible is now
+      // clear. Returning here draws nothing this frame, but nothing is lost:
+      // no geometry has been drawn yet and the default framebuffer is still
+      // bound, so there is no partial image to undo.
+      capturePossible=false;
+      capture=false;
+      captureFailed=true;
+      return;
+    } else {
+      // No valid drawing-buffer size yet (a 0x0 window rasterises nothing), so
+      // keep the capture path and retry next frame rather than abandoning it
+      // over a transient condition.
+      captureFrame=false;
+    }
+  }
+
   if(ssbo) {
     if(transparent) {
       refreshBuffers();
-      if(!interlock) {
-        resizeFragmentBuffer();
+      // One call site for every opaque-base strategy, as in
+      // AsyVkRender::preDrawBuffers(). resizeFragmentBuffer() needs only the
+      // count/compute results, and when it grows fragmentBuffer/depthBuffer it
+      // discards their contents, so it has to run before anything writes a
+      // fragment list -- which with capture is not until drawTransparent(),
+      // since its opaque fragments go to an attachment instead.
+      resizeFragmentBuffer();
+      if(!capture)
+        // Demote's count draws above uploaded every geometry buffer, so the
+        // draws below need not repeat them. Capture uploads only the transparent
+        // data there, so its opaque uploads are left to the draws and `copied`
+        // is set after them instead (see below).
         copied=true;
-      }
     }
   }
 
@@ -1237,8 +1542,9 @@ void AsyGLRender::drawBuffers()
 
   if(transparent) {
     if(ssbo)
+      // The transparent buffers were uploaded by the count pass in
+      // refreshBuffers(); from here on drawTransparent() must not repeat it.
       copied=true;
-    if(interlock) resizeFragmentBuffer();
     drawTransparent();
   }
   Opaque=0;
@@ -1252,8 +1558,8 @@ AsyGLRender::~AsyGLRender()
   }
 
   // Cleanup OpenGL resources
-  glDeleteProgram(pixelShader);
   for(int i=0; i<2; ++i) {
+    glDeleteProgram(pixelShader[i]);
     glDeleteProgram(materialShader[i]);
     glDeleteProgram(colorShader[i]);
     glDeleteProgram(generalShader[i]);
@@ -1276,9 +1582,8 @@ AsyGLRender::~AsyGLRender()
   if(globalSumBuffer) glDeleteBuffers(1, &globalSumBuffer);
   if(fragmentBuffer) glDeleteBuffers(1, &fragmentBuffer);
   if(depthBuffer) glDeleteBuffers(1, &depthBuffer);
-  if(opaqueBuffer) glDeleteBuffers(1, &opaqueBuffer);
-  if(opaqueDepthBuffer) glDeleteBuffers(1, &opaqueDepthBuffer);
   if(feedbackBuffer) glDeleteBuffers(1, &feedbackBuffer);
+  deleteCaptureFramebuffer();
 
   // Cleanup persistent vertex/index buffers from VertexBuffer instances
   for (auto& [vb, glBuf] : glBuffers) {
@@ -1568,6 +1873,10 @@ void AsyGLRender::reshape(int width, int height)
   glViewport(0, 0, Width, Height);
   if(ssbo)
     initSSBO = true;
+  // The capture attachment is sized to the drawing buffer, so a resize drops
+  // it; the next mixed frame builds it again at the new size. The probed format
+  // stays valid (it was chosen at 1x1), so only the objects go.
+  deleteCaptureFramebuffer();
 }
 
 } // namespace camp
