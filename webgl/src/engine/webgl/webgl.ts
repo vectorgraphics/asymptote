@@ -306,6 +306,15 @@ export class WebGLEngine implements Renderer {
   }
 
   drawBatch(batch: BatchData, kind: DrawKind, mode: DrawMode): void {
+    // Pixel markers are drawn opaque. Transparency is implemented for materials in
+    // the Vulkan and OpenGL backends and markers are not among them, and the
+    // WebGPU engine builds its marker pipeline without a blend state for the same
+    // reason -- so blending here would make one scene look different depending on
+    // which renderer drew it. `init` enables BLEND once and nothing else changes
+    // it, so re-enabling after the draw restores the state every other batch is
+    // drawn in.
+    const markers = kind === "points";
+    if (markers) this.gl.disable(this.gl.BLEND);
     drawBatch(
       this.gl,
       this.programs,
@@ -317,6 +326,7 @@ export class WebGLEngine implements Renderer {
       this.scene,
       this.ibl
     );
+    if (markers) this.gl.enable(this.gl.BLEND);
   }
 
   present(): void {
