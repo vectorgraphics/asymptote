@@ -11,8 +11,8 @@ const bundlePath = path.resolve(here, '../../../base/webgl/asygl.js');
 
 // The built IIFE (an IIFE with no module exports) assigns the frozen contract
 // to `globalThis.window.*` and `globalThis.document.asy` when it executes.
-// This guard asserts that contract: it must stay green through every refactor
-// phase (Invariant 1). It is intentionally run against the *built* bundle so
+// This guard asserts that contract: its names must not change. It is
+// intentionally run against the *built* bundle so
 // it is immune to source reorganization in webgl/src.
 let W: Record<string, unknown>;
 let asy: Record<string, unknown>;
@@ -34,7 +34,7 @@ beforeAll(() => {
   asy = (globalThis as any).document.asy;
 });
 
-describe('frozen C++<->JS contract (Invariant 1)', () => {
+describe('frozen C++<->JS contract', () => {
   it('exposes the scene-building functions the C++ emitter calls', () => {
     const fns = [
       'webGLStart', 'light', 'material', 'patch', 'curve', 'pixel',

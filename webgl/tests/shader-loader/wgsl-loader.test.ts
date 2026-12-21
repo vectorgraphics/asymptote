@@ -1,4 +1,4 @@
-// AsyGL -- WGSL loader smoke test (phase 0 of the WebGPU port).
+// AsyGL -- WGSL loader smoke test.
 //
 // Two loaders must agree on how a `.wgsl` file reaches TypeScript:
 //

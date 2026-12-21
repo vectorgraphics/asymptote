@@ -57,6 +57,9 @@ export class WebGLEngine implements Renderer {
     supportsIBL: false,
     maxMaterials: 2,
     indexType: "uint16",
+    // Alpha blending is the only compositing here, so core's centroid sort is
+    // what makes transparency readable. Never skipped.
+    exactTransparency: false,
   };
 
   // Realm-safe WebGL2 detection: in embedded mode the context comes from the

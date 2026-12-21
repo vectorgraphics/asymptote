@@ -1,4 +1,4 @@
-// AsyGL -- WebGPU vertex stage (phase 2 of the WebGPU port)
+// AsyGL -- WebGPU vertex stage
 //
 // Port of `engine/webgl/vertex.glsl`. The GLSL builds four programs from one
 // source by preprocessor option set; WGSL has no preprocessor, so the four
@@ -13,14 +13,14 @@
 //                                                                  transparent
 //
 // `COLOR` and `GENERAL` change only the *vertex* stage, so the three lit
-// variants share one fragment entry point (`fragment_lit`, see fragment.wgsl).
+// variants share one fragment shading path (`shadeLit`, see fragment.wgsl).
 //
 // ---------------------------------------------------------------------------
-// Front-facing normals -- decision (a)
+// Front-facing normals
 // ---------------------------------------------------------------------------
 // `fragment.glsl` flips the normal on back faces using `gl_FrontFacing`. WGSL
-// has **no** `@builtin(front_face)`, so this port uses option (a) from
-// plan-2: `cullMode: "none"` on every pipeline plus a flip derived from the
+// has **no** `@builtin(front_face)`, so instead: `cullMode: "none"` on every
+// pipeline plus a flip derived from the
 // sign of `dot(normal, viewDirection)` in the fragment stage. That needs no
 // per-batch "is this double-sided" knowledge, which core does not carry.
 // The flip therefore lives in fragment.wgsl, not here.
@@ -68,8 +68,8 @@ struct Camera {
 }
 
 /// One material slot. Four `vec4<f32>` = 64 bytes, matching
-/// `MATERIAL_STRIDE_BYTES` in webgpu.ts (phase 1's `materialsFromLimits()`
-/// divides by it). `parameters` mirrors `uploadMaterial` in
+/// `MATERIAL_STRIDE_BYTES` in webgpu.ts, which `materialsFromLimits()`
+/// divides by. `parameters` mirrors `uploadMaterial` in
 /// engine/webgl/draw.ts: x=shininess, y=metallic, z=fresnel0, w=lightOn.
 struct Material {
   diffuse: vec4<f32>,
@@ -94,7 +94,7 @@ struct SceneBuffer {
 
 // Bindings are shared by all four pipelines and by fragment.wgsl; the
 // layout lives in shaders.ts (`createBindGroupLayout`). Keeping the numbers
-// here and there in sync is the one thing phase 3 must not break.
+// here and there in sync is the one thing that must not break.
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<storage, read> scene: SceneBuffer;
 
@@ -172,7 +172,7 @@ struct LitOut {
 /// Vertex output for the points variant. Only the material index crosses the
 /// stage boundary: the GLSL WEBGL2 fragment re-reads
 /// `Materials[MaterialIndex].emissive` rather than trusting the interpolated
-/// `emissive` varying, so this port does the same in `fragment_points`.
+/// `emissive` varying, so this port does the same in `shadePoints`.
 struct PointOut {
   @builtin(position) clip: vec4<f32>,
   @location(0) @interpolate(flat) materialIndex: i32,
@@ -185,9 +185,9 @@ struct PointOut {
 /// `pixel` variant: WIDTH only. No normals, no lighting.
 ///
 /// WebGPU has no point sprites, so `gl_PointSize` has no direct equivalent:
-/// this entry point rasterizes each point as a camera-facing quad instead
-/// (plan-3, "points as quads", option (a) -- expand in the vertex shader, no
-/// CPU work). Two pieces make that possible:
+/// this entry point rasterizes each point as a camera-facing quad instead, with
+/// the expansion done in the vertex shader and no CPU work. Two pieces make that
+/// possible:
 ///
 ///   * **Instancing.** The point buffers are bound with `stepMode:
 ///     "instance"` (see `POSITION_WIDTH_INSTANCE_LAYOUT` in shaders.ts), so
@@ -214,18 +214,20 @@ fn vertex_points(
   var out: PointOut;
   var clip = camera.projView * vec4<f32>(position, 1.0);
 
-  // Six invocations per point, two triangles tiling [-1,1]^2:
+  // Six invocations per point, two triangles tiling [-1,1]^2 without overlapping:
   //
   //   corner  0      1      2   |  3      4      5
   //   x      -1      1     -1   |  1      1     -1
   //   y      -1     -1      1   | -1      1      1
   //
-  // Triangles (0,1,2) and (3,4,5) each cover the full square, so the two
-  // together are the quad. Derived with selects rather than an array lookup:
+  // Triangles (0,1,2) and (3,4,5) are the two halves -- area 2 each of the
+  // square's 4 -- and together they are the quad. The table is the contract: a
+  // select that disagrees with it loses part of every pixel, and nothing running
+  // headlessly can see that. Derived with selects rather than an array lookup:
   // a `const` array indexed by a runtime value is not reliably accepted, and
   // this is two instructions either way.
   let cx = select(-1.0, 1.0, corner == 1u || corner == 3u || corner == 4u);
-  let cy = select(-1.0, 1.0, corner == 2u || corner == 4u);
+  let cy = select(-1.0, 1.0, corner == 2u || corner == 4u || corner == 5u);
 
   // Half-extent in NDC. `width` is the full size, so halve it; the 2.0 converts
   // pixels to NDC, which spans 2 units over the viewport. Clamping the viewport

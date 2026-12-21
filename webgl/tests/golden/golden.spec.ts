@@ -1,12 +1,12 @@
 import { test, expect } from '@playwright/test';
 import path from 'node:path';
 
-// Golden render test (Invariant 2). One test per fixture: load the checked-in
+// Golden render test. One test per fixture: load the checked-in
 // HTML (which references the locally-built base/webgl/asygl.js by relative
 // path) over file://, let the renderer draw its single static frame, then assert
 // the <canvas> pixels match the committed baseline *exactly*.
 //
-// Engine pin (phase 5). These baselines are the WebGL pixel net, so the track
+// Engine pin. These baselines are the WebGL pixel net, so the track
 // pins `engine='webgl'` rather than inheriting the new `'auto'` default. Since
 // D1 a page that sets no engine gets WebGPU where one exists, which would
 // silently re-point this net at a second backend and hide WebGL regressions.

@@ -4,8 +4,8 @@
 // Owns the Renderer lifecycle: creates the engine via the factory
 // (createRenderer), wires the input/slider/resize/IBL machinery from dom/*,
 // drives the render loop (beginFrame -> core geometry render -> drawBuffers ->
-// present -> composite), and exposes the frozen window.* contract
-// (Invariant 1: names unchanged).
+// present -> composite), and exposes the frozen window.* contract, whose
+// names must not change.
 
 import { mat4 } from "gl-matrix";
 import { createRenderer, Renderer } from "./engine/renderer";
@@ -102,7 +102,37 @@ let renderer: Renderer;
 // ---------------------------------------------------------------------------
 // Draw orchestration
 // ---------------------------------------------------------------------------
-export function drawScene() {
+/** One image at a time: true while a frame is being drawn. */
+let drawing = false;
+/** Set when a frame was asked for while one was in flight. */
+let redrawQueued = false;
+
+/**
+ * Draw the scene, at most once at a time.
+ *
+ * A frame an engine cannot finish in one submission -- order-independent
+ * transparency counts first and draws once the count is back -- holds the canvas
+ * until it does. Nothing in the scene may move between those two halves, so a frame
+ * asked for in that window waits instead of interleaving; only the last request
+ * waits, because the image after it is the one worth drawing.
+ */
+export async function drawScene() {
+  if (drawing) {
+    redrawQueued = true;
+    return;
+  }
+  drawing = true;
+  try {
+    do {
+      redrawQueued = false;
+      await drawFrame();
+    } while (redrawQueued);
+  } finally {
+    drawing = false;
+  }
+}
+
+async function drawFrame() {
   if (W.embedded) renderer.resize(W.canvasWidth, W.canvasHeight);
   renderer.setViewport();
   renderer.beginFrame();
@@ -128,7 +158,9 @@ export function drawScene() {
 
   drawBuffers();
 
-  renderer.present();
+  // Awaited before compositing: for an engine that draws in two submissions this is
+  // when the image exists, and compositing before it would copy the previous frame.
+  await renderer.present();
 
   compositeEmbedding();
 
@@ -181,7 +213,7 @@ export function webGLStart() {
   window.addEventListener("resize", resize, false);
 
   // Both bootstrap paths are gated on the engine capability, not just `W.ibl`.
-  // Both engines can serve the maps now (WebGPU since phase 6), but a renderer
+  // Both engines can serve the maps now, but a renderer
   // is not obliged to: WebGLEngine reports supportsIBL only once it knows it got
   // a WebGL2 context, and a WebGPUEngine that has not acquired a device yet is
   // handled by queueing -- see WebGPUEngine.setIBLMaps.
@@ -202,7 +234,7 @@ export function webGLStart() {
   // frames that land before the device resolves are no-ops and nothing would
   // ever replace them -- the canvas would never be painted. Redraw when the
   // engine first becomes able to draw, whether that is the device resolving or
-  // the D0 delegate taking over. Registered last so that even a synchronous
+  // the WebGL delegate taking over. Registered last so that even a synchronous
   // fire lands after all of the setup above.
   renderer.onReady?.(() => redrawScene());
 

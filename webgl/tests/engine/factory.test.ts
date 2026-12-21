@@ -1,9 +1,8 @@
-// AsyGL -- engine factory capability selection (Task 1, re-specified in phase 5)
+// AsyGL -- engine factory capability selection
 //
 // Proves the factory contract:
-//   - 'auto' (and an absent document.asy.engine) => WebGPUEngine. This is the
-//     default flip of decision D1: a page that never sets `engine` now gets the
-//     best engine available rather than WebGL specifically.
+//   - 'auto' (and an absent document.asy.engine) => WebGPUEngine. A page that
+//     never sets `engine` gets the best engine available, not WebGL specifically.
 //   - 'webgl'  => WebGLEngine, and never touches navigator.gpu.
 //   - 'webgpu' (alias: `renderer`) => WebGPUEngine, no factory-time warning.
 //

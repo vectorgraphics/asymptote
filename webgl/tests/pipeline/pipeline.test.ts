@@ -249,7 +249,7 @@ describe("pipeline: batch shape and draw order", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. Material overflow / partial-flush (guards the Plan-2 flush coupling)
+// 2. Material overflow / partial-flush (core splits an overflowing batch)
 // ---------------------------------------------------------------------------
 describe("pipeline: material overflow / partial flush", () => {
   it("more materials than maxMaterials split into partial drawBatch calls", () => {
@@ -296,25 +296,33 @@ describe("pipeline: material overflow / partial flush", () => {
 // ---------------------------------------------------------------------------
 // 3. Transparency: ordering after opaque + depth-sorted indices
 // ---------------------------------------------------------------------------
+
+/** One opaque patch, then two transparent triangles at different depths --
+ *  tri0 near (z=-0.1) pushed first, tri1 far (z=-0.6) second. Submission order
+ *  and depth order therefore disagree, which is what makes the sort visible. */
+function transparentSceneAtTwoDepths() {
+  // One opaque material (0) and one transparent material (1, alpha 0.5).
+  material([1, 1, 1, 1], [0, 0, 0, 1], [0.2, 0.2, 0.2, 1], 0.5, 0, 0.05); // 0 opaque
+  material([1, 1, 1, 0.5], [0, 0, 0, 1], [0.2, 0.2, 0.2, 1], 0.5, 0, 0.05); // 1 transparent
+
+  // An opaque patch (material kind) that must be drawn BEFORE the
+  // transparent pass.
+  patch(quad(-0.5), 0, 0);
+
+  // Two transparent triangles at different z: tri0 (near, z=-0.1),
+  // tri1 (far, z=-0.6). Buffers are filled before triangles() captures them.
+  Positions.push([0, 0, -0.1], [0.2, 0, -0.1], [0, 0.2, -0.1]); // tri0 near
+  Positions.push([0, 0, -0.6], [0.2, 0, -0.6], [0, 0.2, -0.6]); // tri1 far
+  Normals.push([0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1]);
+  Indices.push([[0, 1, 2], [0, 1, 2]], [[3, 4, 5], [3, 4, 5]]);
+  triangles(0, 1);
+}
+
 describe("pipeline: transparency", () => {
   it("transparent batches are emitted after opaque ones and depth-sorted", () => {
     resetScene();
 
-    // One opaque material (0) and one transparent material (1, alpha 0.5).
-    material([1, 1, 1, 1], [0, 0, 0, 1], [0.2, 0.2, 0.2, 1], 0.5, 0, 0.05); // 0 opaque
-    material([1, 1, 1, 0.5], [0, 0, 0, 1], [0.2, 0.2, 0.2, 1], 0.5, 0, 0.05); // 1 transparent
-
-    // An opaque patch (material kind) that must be drawn BEFORE the
-    // transparent pass.
-    patch(quad(-0.5), 0, 0);
-
-    // Two transparent triangles at different z: tri0 (near, z=-0.1),
-    // tri1 (far, z=-0.6). Buffers are filled before triangles() captures them.
-    Positions.push([0, 0, -0.1], [0.2, 0, -0.1], [0, 0.2, -0.1]); // tri0 near
-    Positions.push([0, 0, -0.6], [0.2, 0, -0.6], [0, 0.2, -0.6]); // tri1 far
-    Normals.push([0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1]);
-    Indices.push([[0, 1, 2], [0, 1, 2]], [[3, 4, 5], [3, 4, 5]]);
-    triangles(0, 1);
+    transparentSceneAtTwoDepths();
 
     const r = new MockRenderer();
     renderFrame(r);
@@ -345,6 +353,44 @@ describe("pipeline: transparency", () => {
     const t = transparent[0];
     expect(t.nIndices).toBe(6);
     expect(t.indices).toEqual([3, 4, 5, 0, 1, 2]);
+  });
+
+  it("skips the sort only for an engine that composites transparency itself", () => {
+    // The same scene through a renderer whose per-pixel lists make draw order
+    // irrelevant: the projection and reorder are pure cost there. Everything
+    // else about the window -- the batch, its contents, the bracketing toggles
+    // -- has to be identical, or the two engines would draw different geometry.
+    resetScene();
+
+    transparentSceneAtTwoDepths();
+
+    const sorted = new MockRenderer();
+    renderFrame(sorted);
+    resetScene();
+
+    transparentSceneAtTwoDepths();
+
+    const exact = new MockRenderer({ exactTransparency: true });
+    renderFrame(exact);
+
+    const a = sorted.nonEmptyBatches().find((b) => b.kind === "transparent")!;
+    const b = exact.nonEmptyBatches().find((b2) => b2.kind === "transparent")!;
+
+    // Submission order, not z order: the near triangle stays where it was pushed.
+    expect(b.indices).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(a.indices).toEqual([3, 4, 5, 0, 1, 2]);
+
+    // Same batch, same contents, same window.
+    expect(b.nIndices).toBe(a.nIndices);
+    expect(b.kind).toBe(a.kind);
+    expect(b.mode).toBe(a.mode);
+    for (const log of [sorted.log, exact.log]) {
+      const ops = log.map((e) => e.op);
+      expect(ops.indexOf("beginTransparentSort")).toBeLessThan(
+        ops.indexOf("endTransparentSort")
+      );
+      expect(ops).toContain("endTransparentSort");
+    }
   });
 });
 

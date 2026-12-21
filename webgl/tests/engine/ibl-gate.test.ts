@@ -1,4 +1,4 @@
-// AsyGL -- IBL bootstrap gate (phase 4, revised in phase 6)
+// AsyGL -- IBL bootstrap gate
 //
 // The orchestrator has two bootstrap paths for the IBL maps, and both used to
 // be gated only on `W.ibl`. The second one (`Module.EXRLoader`) never checked
@@ -18,9 +18,8 @@
 //     `false` before init and on a WebGL1 context.
 //
 // So the gate is what keeps the loader away from a renderer that cannot use the
-// maps -- not, as it was in phase 4, a toggle that permanently excluded one of
-// the two engines. The two WebGPU assertions below are inverted from phase 4 on
-// purpose; each says why at the point of use.
+// maps -- not a toggle that permanently excluded one of the two engines. Each
+// WebGPU assertion below says why at the point of use.
 
 import { describe, it, expect } from "vitest";
 import { shouldBootstrapIBL } from "../../src/engine/webgl/ibl";

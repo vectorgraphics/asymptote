@@ -1,8 +1,7 @@
-// AsyGL -- unit tests for the WebGPU engine skeleton (phase 1)
+// AsyGL -- unit tests for the WebGPU engine's lifecycle and acquisition
 //
-// The gate here is a *stubbed* `navigator.gpu`, not a real GPU: phase 4 is
-// where real WebGPU rendering is first exercised. These tests pin the three
-// things phase 1 owns:
+// The gate here is a *stubbed* `navigator.gpu`, not a real GPU; `tests/webgpu` is
+// where a real one runs. These tests pin what the engine owns:
 //
 //   1. the async/sync seam (D0) -- `init()` is synchronous, the device is
 //      not, and a failed acquisition must hand the canvas to a WebGLEngine
@@ -20,10 +19,15 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   WebGPUEngine,
   materialsFromLimits,
+  requestDevice,
   MATERIAL_STRIDE_BYTES,
   MIN_MATERIALS,
   MAX_MATERIALS,
 } from "../../src/engine/webgpu/webgpu";
+import {
+  DEFAULT_MAX_BUFFER_SIZE,
+  DEFAULT_STORAGE_BUFFER_BINDING_SIZE,
+} from "../../src/engine/webgpu/oit";
 import { WebGLEngine } from "../../src/engine/webgl/webgl";
 import {
   MAX_LIGHTS,
@@ -433,6 +437,7 @@ describe("WebGPUEngine.init: the async/sync seam (D0)", () => {
     expect(configured[0].alphaMode).toBe("opaque");
 
     engine.beginFrame();
+    engine.present();
     expect(passes).toHaveLength(1);
     expect(passes[0].descriptor.colorAttachments[0].clearValue).toEqual({
       r: background[0],
@@ -460,6 +465,7 @@ describe("WebGPUEngine.init: the async/sync seam (D0)", () => {
 
     engine.setViewport();
     engine.beginFrame();
+    engine.present();
 
     const [x, y, width, height] = passes[0].viewports[0];
     expect(width).toBe(348);
@@ -591,7 +597,7 @@ describe("WebGPUEngine.init: the async/sync seam (D0)", () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
-  // --- phase 4: the two bugs real pixels exposed ---------------------------
+  // --- regressions real hardware exposed ----------------------------------
 
   it("configures with the platform's preferred canvas format, not a hardcoded one", async () => {
     const { device } = fakeDevice();
@@ -677,7 +683,7 @@ describe("WebGPUEngine.init: the async/sync seam (D0)", () => {
   });
 });
 
-describe("WebGPUEngine.onReady: the redraw signal (phase 5)", () => {
+describe("WebGPUEngine.onReady: the redraw signal", () => {
   // Device acquisition is a promise, so `init()` returns before the engine can
   // draw. A static scene draws exactly one frame and then stops its
   // requestAnimationFrame loop, which means those early frames are no-ops and
@@ -917,15 +923,13 @@ async function framedEngine(limits: Record<string, number> = {}) {
   return h;
 }
 
-describe("WebGPUEngine phase 2: programs and buffers at init", () => {
-  it("compiles both stages and builds the nine pipeline variants", async () => {
-    // Phase 3 raised this from four: topology and depth-write state are frozen
-    // per pipeline, so the four programs expand to nine variants (fill and
-    // line-list for material/color/transparent, the points quad pipeline, and
-    // the depth-write-off pair for the transparent pass).
+describe("WebGPUEngine: programs and buffers at init", () => {
+  it("compiles both stages and builds the pipeline variants", async () => {
+    // Topology is frozen per pipeline, so each lit program expands to a fill and a
+    // line-list variant: seven in all, with the points quad pipeline.
     const { shaderModules, pipelines, buffers, bindGroups } = await readyEngine();
     expect(shaderModules).toHaveLength(2);
-    expect(pipelines).toHaveLength(9);
+    expect(pipelines).toHaveLength(7);
     // Nothing else at init. Materials are per-batch, so the scene buffer and
     // its bind group are created lazily by `drawBatch` and cached in
     // `sceneBindGroups`; init allocates the camera buffer alone.
@@ -970,6 +974,8 @@ describe("WebGPUEngine phase 2: programs and buffers at init", () => {
   it("binds all eight layout entries, IBL placeholders included", async () => {
     const { engine, bindGroups } = await framedEngine();
     engine.drawBatch(drawableBatch(), "material", "fill");
+    // The group is built when the draw is issued, not when it is recorded.
+    engine.present();
     expect(bindGroups).toHaveLength(1);
     expect(bindGroups[0].descriptor.entries).toHaveLength(8);
   });
@@ -996,7 +1002,7 @@ describe("WebGPUEngine phase 2: programs and buffers at init", () => {
   });
 });
 
-describe("WebGPUEngine phase 2: setCamera / setScene write the uniforms", () => {
+describe("WebGPUEngine: setCamera / setScene write the uniforms", () => {
   const projView = () => {
     const m = new Float32Array(16);
     m[0] = m[5] = m[10] = m[15] = 1;
@@ -1103,7 +1109,7 @@ function realChain(levels = 9) {
 
 const iblLabels = /^asygl-ibl-(refl|diffuse|brdf)$/;
 
-describe("WebGPUEngine.setIBLMaps (phase 6)", () => {
+describe("WebGPUEngine.setIBLMaps", () => {
   it("uploads the reflection chain as mip levels of one texture_2d", async () => {
     const { engine, textures, textureWrites } = await readyEngine();
 
@@ -1159,6 +1165,7 @@ describe("WebGPUEngine.setIBLMaps (phase 6)", () => {
   it("rebinds the per-batch groups around the uploaded views", async () => {
     const { engine, bindGroups, textures } = await framedEngine();
     engine.drawBatch(drawableBatch(), "material", "fill");
+    engine.present();
     expect(bindGroups.length).toBe(1);
 
     engine.setIBLMaps(smallChain(), texData(4, 2), texData(2, 2));
@@ -1167,7 +1174,9 @@ describe("WebGPUEngine.setIBLMaps (phase 6)", () => {
     // than reused; the next draw rebuilds around the new ones.
     expect(bindGroups.length).toBe(1);
 
+    engine.beginFrame();
     engine.drawBatch(drawableBatch(), "material", "fill");
+    engine.present();
     expect(bindGroups.length).toBe(2);
     const entries = bindGroups[1].descriptor.entries;
     const last = (label: string) =>
@@ -1232,7 +1241,7 @@ describe("WebGPUEngine.setIBLMaps (phase 6)", () => {
   });
 
   it("queues maps that arrive before the device and uploads them when it resolves", async () => {
-    // The phase-6 timing bug. The orchestrator evaluates its gate synchronously
+    // A timing bug. The orchestrator evaluates its gate synchronously
     // after init(), so the EXR fetch does not wait for the adapter -- and with
     // supportsIBL now true this is the common case, not an edge case.
     let resolveDevice: (d: any) => void = () => {};
@@ -1360,5 +1369,86 @@ describe("WebGPUEngine.setIBLMaps (phase 6)", () => {
     await flush();
 
     expect(fakes.textureWrites.length).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Asking the adapter for more storage than the platform grants by default
+// ---------------------------------------------------------------------------
+
+describe("requestDevice: the storage limits we ask for", () => {
+  /** An adapter stand-in that records the descriptors it was asked for. */
+  const fakeAdapter = (limits: Record<string, number> | undefined, reply: any) => {
+    const asked: Array<Record<string, number> | undefined> = [];
+    const adapter = {
+      limits,
+      requestDevice: async (descriptor?: any) => {
+        asked.push(descriptor?.requiredLimits);
+        return reply(descriptor);
+      },
+    };
+    return { adapter: adapter as unknown as GPUAdapter, asked };
+  };
+
+  it("asks for a storage ceiling above the default when the adapter has one", async () => {
+    const { adapter, asked } = fakeAdapter(
+      {
+        maxStorageBufferBindingSize: DEFAULT_STORAGE_BUFFER_BINDING_SIZE * 4,
+        maxBufferSize: DEFAULT_MAX_BUFFER_SIZE,
+      },
+      async () => ({ marker: "device" })
+    );
+
+    await expect(requestDevice(adapter)).resolves.toEqual({ marker: "device" });
+    expect(asked).toEqual([
+      { maxStorageBufferBindingSize: DEFAULT_STORAGE_BUFFER_BINDING_SIZE * 4 },
+    ]);
+  });
+
+  it("asks for nothing when the adapter offers no more than the default", async () => {
+    const { adapter, asked } = fakeAdapter(
+      {
+        maxStorageBufferBindingSize: DEFAULT_STORAGE_BUFFER_BINDING_SIZE,
+        maxBufferSize: DEFAULT_MAX_BUFFER_SIZE,
+      },
+      async () => ({ marker: "device" })
+    );
+
+    await requestDevice(adapter);
+    // No descriptor at all: an empty request could only be read as a demand.
+    expect(asked).toEqual([undefined]);
+  });
+
+  it("never asks for less than the default would have granted", async () => {
+    const { adapter, asked } = fakeAdapter(
+      { maxStorageBufferBindingSize: 1 << 20, maxBufferSize: 1 << 21 },
+      async () => ({ marker: "device" })
+    );
+
+    await requestDevice(adapter);
+    expect(asked).toEqual([undefined]);
+  });
+
+  it("asks for nothing when the adapter reports no limits at all", async () => {
+    const { adapter, asked } = fakeAdapter(undefined, async () => ({ marker: "device" }));
+
+    await requestDevice(adapter);
+    expect(asked).toEqual([undefined]);
+  });
+
+  it("falls back to a plain request when the adapter refuses the ask", async () => {
+    const { adapter, asked } = fakeAdapter(
+      { maxStorageBufferBindingSize: DEFAULT_STORAGE_BUFFER_BINDING_SIZE * 4 },
+      async (descriptor?: any) => {
+        if (descriptor) throw new Error("limit not supported");
+        return { marker: "device" };
+      }
+    );
+
+    // A refusal costs the extra ceiling, not WebGPU: falling back to the delegate
+    // over a limit would be worse than a scene that later reports it does not fit.
+    await expect(requestDevice(adapter)).resolves.toEqual({ marker: "device" });
+    expect(asked).toHaveLength(2);
+    expect(asked[1]).toBeUndefined();
   });
 });

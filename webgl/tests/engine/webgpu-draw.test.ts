@@ -1,9 +1,8 @@
-// AsyGL -- unit tests for the WebGPU draw path (phase 3 of the WebGPU port)
+// AsyGL -- unit tests for the WebGPU draw path
 //
-// Phase 3 gates on structure, not pixels: there is no browser WebGPU on this
-// machine (Playwright's Chromium exposes `navigator.gpu` but `requestAdapter()`
-// always returns null), so real rendering is first verified in phase 4. What
-// this file pins instead is everything `engine/webgpu/draw.ts` decides:
+// These gate on structure, not pixels: a stubbed device says what the engine asked
+// of it, and nothing here claims a picture. What this file pins is everything
+// `engine/webgpu/draw.ts` decides:
 //
 //   1. **pipeline selection** -- for each `DrawKind`, which of the nine
 //      variants a batch resolves to, and that variant's topology;
@@ -44,6 +43,8 @@ import { W } from "../../src/core/types";
 
 /** A render pass that records the draw calls made into it. */
 interface FakePass {
+  /** The descriptor it was opened with: load and clear ops are only visible here. */
+  descriptor: any;
   pipelines: any[];
   bindGroups: Array<{ group: number; bindGroup: any }>;
   vertexBuffers: Array<{ slot: number; buffer: any }>;
@@ -56,6 +57,7 @@ interface FakePass {
 /** A GPUDevice stand-in that records what the engine asked of it. */
 function fakeDevice() {
   const passes: FakePass[] = [];
+  const computePasses: any[] = [];
   const shaderModules: any[] = [];
   const pipelines: any[] = [];
   const buffers: any[] = [];
@@ -69,8 +71,9 @@ function fakeDevice() {
   const device: any = {
     limits: { maxStorageBufferBindingSize: 1 << 20, maxBufferSize: 1 << 28 },
     createCommandEncoder: () => ({
-      beginRenderPass: () => {
+      beginRenderPass: (descriptor: any) => {
         const pass: FakePass = {
+          descriptor,
           pipelines: [],
           bindGroups: [],
           vertexBuffers: [],
@@ -99,6 +102,30 @@ function fakeDevice() {
             pass.drawIndexed.push({ indexCount, instanceCount }),
         };
       },
+      beginComputePass: (descriptor?: any) => {
+        const pass = {
+          label: descriptor?.label,
+          pipelines: [] as any[],
+          // The reductions bind group 0 before dispatching; a fake that omits it makes
+          // the engine throw here rather than encode what it really does.
+          bindGroups: [] as Array<{ group: number; bindGroup: any }>,
+          dispatches: [] as Array<[number, number, number]>,
+          ended: false,
+        };
+        computePasses.push(pass);
+        return {
+          end: () => {
+            pass.ended = true;
+          },
+          setPipeline: (p: any) => pass.pipelines.push(p),
+          setBindGroup: (group: number, bindGroup: any) =>
+            pass.bindGroups.push({ group, bindGroup }),
+          dispatchWorkgroups: (x: number, y: number, z: number) =>
+            pass.dispatches.push([x, y, z]),
+        };
+      },
+      clearBuffer: () => {},
+      copyBufferToBuffer: () => {},
       finish: () => ({ marker: "commandBuffer" }),
     }),
     createTexture: (descriptor: any) => ({
@@ -115,6 +142,11 @@ function fakeDevice() {
     createPipelineLayout: (descriptor: any) => ({ descriptor, marker: "pipelineLayout" }),
     createRenderPipeline: (descriptor: any) => {
       const p = { descriptor, marker: "renderPipeline" };
+      pipelines.push(p);
+      return p;
+    },
+    createComputePipeline: (descriptor: any) => {
+      const p = { descriptor, marker: "computePipeline" };
       pipelines.push(p);
       return p;
     },
@@ -141,7 +173,7 @@ function fakeDevice() {
     },
     destroy: vi.fn(),
   };
-  return { device, passes, shaderModules, pipelines, buffers, writes };
+  return { device, passes, computePasses, shaderModules, pipelines, buffers, writes };
 }
 
 function fakeCanvas(device: any, width = 100, height = 50) {
@@ -162,6 +194,7 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 // Real spec values, so an assertion on a combined usage flag is meaningful.
 const GPU_BUFFER_USAGE = {
+  MAP_READ: 0x0001,
   COPY_SRC: 0x0004,
   COPY_DST: 0x0008,
   INDEX: 0x0010,
@@ -186,6 +219,7 @@ function stubGPU(gpu: any) {
     GPUBufferUsage: GPU_BUFFER_USAGE,
     GPUTextureUsage: GPU_TEXTURE_USAGE,
     GPUShaderStage: GPU_SHADER_STAGE,
+    GPUMapMode: { READ: 0x0001, WRITE: 0x0002 },
   };
   for (const [name, value] of Object.entries(values)) {
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
@@ -264,14 +298,17 @@ const ALL_KINDS: DrawKind[] = [
 
 interface Harness {
   engine: WebGPUEngine;
-  pass: FakePass;
+  /** The pass the frame's draws were issued into. Reading it submits the frame:
+   *  `drawBatch` records, and encoding happens at `present()`. */
+  readonly pass: FakePass;
+  /** Every render pass the frame opened, in order. */
+  readonly passes: FakePass[];
   pipelines: any[];
   buffers: any[];
   writes: any[];
 }
 
-/** Drive an engine to the ready state and open a frame, so `drawBatch` has a
- *  pass to draw into. */
+/** Drive an engine to the ready state and open a frame. */
 async function readyEngine(): Promise<Harness> {
   const fake = fakeDevice();
   const { canvas } = fakeCanvas(fake.device);
@@ -280,8 +317,26 @@ async function readyEngine(): Promise<Harness> {
   engine.init(canvas, false);
   await flush();
   engine.beginFrame();
-  const pass = fake.passes[fake.passes.length - 1];
-  return { engine, pass, pipelines: fake.pipelines, buffers: fake.buffers, writes: fake.writes };
+  let submitted = false;
+  const submit = (): FakePass => {
+    if (!submitted) {
+      submitted = true;
+      engine.present();
+    }
+    return fake.passes[fake.passes.length - 1];
+  };
+  return {
+    engine,
+    get pass() {
+      return submit();
+    },
+    get passes() {
+      return fake.passes;
+    },
+    pipelines: fake.pipelines,
+    buffers: fake.buffers,
+    writes: fake.writes,
+  };
 }
 
 /** Writes that target a *per-batch* buffer, i.e. everything except the camera
@@ -362,16 +417,12 @@ describe("resolvePipelineKey: program and topology selection", () => {
     expect(resolvePipelineKey("points", "fill", "points", true)).toBe("pixel");
   });
 
-  it("selects the depth-write-off variants only inside the transparent window", () => {
-    expect(resolvePipelineKey("transparent", "fill", "triangles", true)).toBe(
-      "transparent-fill-no-depth-write"
-    );
-    expect(resolvePipelineKey("transparent", "wireframe", "triangles", true)).toBe(
-      "transparent-line-no-depth-write"
-    );
-    // And only for the transparent program: the others have no such variant.
-    expect(resolvePipelineKey("material", "fill", "triangles", true)).toBe("material-fill");
-    expect(resolvePipelineKey("colored", "fill", "triangles", true)).toBe("color-fill");
+  it("never depends on the transparency window", () => {
+    // A draw inside the window is counted and stored by pipelines of their own
+    // rather than drawn, so the window changes which pass a batch belongs to and
+    // nothing about the program it uses.
+    expect(resolvePipelineKey("transparent", "fill", "triangles")).toBe("transparent-fill");
+    expect(resolvePipelineKey("material", "fill", "triangles")).toBe("material-fill");
   });
 
   it("resolves every kind to a pipeline that actually exists", () => {
@@ -384,16 +435,12 @@ describe("resolvePipelineKey: program and topology selection", () => {
       "color-fill",
       "color-line",
       "transparent-fill",
-      "transparent-fill-no-depth-write",
       "transparent-line",
-      "transparent-line-no-depth-write",
     ]);
     for (const kind of ALL_KINDS) {
       for (const mode of ["fill", "wireframe"] as DrawMode[]) {
-        for (const transparentSort of [false, true]) {
-          const key = resolvePipelineKey(kind, mode, kind === "lines" ? "lines" : "triangles", transparentSort);
-          expect(built.has(key)).toBe(true);
-        }
+        const key = resolvePipelineKey(kind, mode, kind === "lines" ? "lines" : "triangles");
+        expect(built.has(key)).toBe(true);
       }
     }
   });
@@ -462,16 +509,22 @@ describe("drawBatch: pipeline, topology and buffer sizes per DrawKind", () => {
       transparent: { label: "asygl-transparent-fill", slots: [0, 1, 2] },
     };
 
+    // Recorded first, issued once: the frame is encoded at `present()`, so every
+    // batch has to be drawn before the pass exists to inspect.
+    for (const kind of ALL_KINDS) h.engine.drawBatch(makeBatch(kind), kind, "fill");
+    const pass = h.pass;
+
+    expect(pass.pipelines.map((p) => p.descriptor.label)).toEqual(
+      ALL_KINDS.map((kind) => expected[kind].label)
+    );
+    let at = 0;
     for (const kind of ALL_KINDS) {
-      const pass = h.pass;
-      pass.pipelines.length = 0;
-      pass.vertexBuffers.length = 0;
-      h.engine.drawBatch(makeBatch(kind), kind, "fill");
-      expect(selectedLabel(pass), kind).toBe(expected[kind].label);
+      const slots = expected[kind].slots.length;
       expect(
-        pass.vertexBuffers.map((v) => v.slot),
+        pass.vertexBuffers.slice(at, at + slots).map((v) => v.slot),
         kind
       ).toEqual(expected[kind].slots);
+      at += slots;
     }
   });
 
@@ -790,40 +843,25 @@ describe("drawBatch: wireframe forces nlights = 0", () => {
   });
 });
 
-describe("drawBatch: the transparent pass toggles depth writes", () => {
-  it("selects the depth-write-off pipeline between begin/endTransparentSort", async () => {
+describe("drawBatch: the transparency window", () => {
+  it("records a window draw for the OIT passes instead of encoding it", async () => {
     const h = await readyEngine();
 
-    h.engine.drawBatch(makeBatch("transparent"), "transparent", "fill");
-    expect(selectedLabel(h.pass)).toBe("asygl-transparent-fill");
-
     h.engine.beginTransparentSort();
-    h.pass.pipelines.length = 0;
     h.engine.drawBatch(makeBatch("transparent"), "transparent", "fill");
-    expect(selectedLabel(h.pass)).toBe("asygl-transparent-fill-no-depth-write");
-
     h.engine.endTransparentSort();
-    h.pass.pipelines.length = 0;
-    h.engine.drawBatch(makeBatch("transparent"), "transparent", "fill");
-    expect(selectedLabel(h.pass)).toBe("asygl-transparent-fill");
+
+    // The window's own work is encoded -- the count pass and the reductions -- but
+    // no pixel is: which pipeline a window draw resolves to is
+    // `resolvePipelineKey`'s business and is covered above; what changed here is
+    // that it never reaches the surface.
+    expect(h.passes.map((p) => p.descriptor.label)).toEqual(["asygl-oit-count"]);
   });
 
-  it("selects the wireframe depth-write-off variant in wireframe mode", async () => {
+  it("draws outside the window into the surface pass", async () => {
     const h = await readyEngine();
-    h.engine.beginTransparentSort();
-    h.engine.drawBatch(makeBatch("transparent"), "transparent", "wireframe");
-    expect(selectedLabel(h.pass)).toBe("asygl-transparent-line-no-depth-write");
-    expect(
-      topologyOf(h.pipelines, "asygl-transparent-line-no-depth-write")
-    ).toBe("line-list");
-  });
-
-  it("does not affect the opaque programs", async () => {
-    // Only the transparent program has depth-write-off variants; core is the
-    // only thing that draws inside the window anyway (core/batch.ts).
-    const h = await readyEngine();
-    h.engine.beginTransparentSort();
     h.engine.drawBatch(makeBatch("material"), "material", "fill");
+
     expect(selectedLabel(h.pass)).toBe("asygl-material-fill");
   });
 });

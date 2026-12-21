@@ -1,6 +1,6 @@
 import { defineConfig } from '@playwright/test';
 
-// Golden render harness (Invariant 2). It loads the checked-in HTML fixtures
+// Golden render harness. It loads the checked-in HTML fixtures
 // (which reference the locally-built base/webgl/asygl.js by relative path) in
 // a headless Chromium and asserts the <canvas> pixels match committed baselines
 // *exactly*.

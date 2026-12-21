@@ -1,5 +1,5 @@
 
-// AsyGL -- boundary test (Invariant 4, enforced)
+// AsyGL -- boundary test
 //
 // Walks webgl/src/{core,dom} and asserts the engine-agnostic layers contain no
 // WebGL/WebGL2 or GLSL: they must not import a concrete engine (engine/webgl)
@@ -85,7 +85,7 @@ function violations(code: string): string[] {
   return v;
 }
 
-describe("Invariant 4: core/ and dom/ are engine-agnostic (no WebGL/GLSL)", () => {
+describe("core/ and dom/ are engine-agnostic (no WebGL/GLSL)", () => {
   for (const layer of ["core", "dom"]) {
     const dir = path.join(srcRoot, layer);
     const files = collectFiles(dir);

@@ -28,6 +28,20 @@ export interface EngineCapabilities {
   /** Index buffer element type (WebGL1 needs OES_element_index_uint for
    *  uint32; without it indices are uint16). */
   indexType: "uint16" | "uint32";
+  /** Does the engine composite transparent fragments order-independently, so that
+   *  core's centroid sort is redundant and can be skipped?
+   *
+   *  WebGL: never. Alpha blending is the only compositing there is, and its result
+   *  depends on draw order.
+   *
+   *  WebGPU: yes from the first frame that stands up its per-pixel lists. Nothing it
+   *  draws depends on submission order after that -- the count decides where each
+   *  fragment goes and the composite sorts what it finds there -- and a frame whose
+   *  lists cannot be built is not drawn at all rather than drawn in order.
+   *
+   *  Read it every frame rather than caching it: an engine's answer can change as its
+   *  capabilities resolve. */
+  exactTransparency: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -105,7 +119,7 @@ export interface Renderer {
    *  Optional, and absent on synchronous engines: a WebGL engine is ready the
    *  instant `init()` returns and never calls it. An *asynchronous* engine
    *  (WebGPU, where device acquisition is a promise) calls it once its device
-   *  resolves, or once the D0 delegate has taken over -- whichever comes first.
+   *  resolves, or once the WebGL delegate has taken over -- whichever comes first.
    *  Registering after that point fires the callback immediately.
    *
    *  The orchestrator needs this because a static scene draws exactly one frame
@@ -142,9 +156,15 @@ export interface Renderer {
   /** Draw one core batch with the engine's program for `kind`. */
   drawBatch(batch: BatchData, kind: DrawKind, mode: DrawMode): void;
 
-  /** End the frame (no-op for WebGL; engines with explicit submission call
-   *  their submission here). */
-  present(): void;
+  /** End the frame and submit it.
+   *
+   *  Returns a promise when the frame cannot be drawn in one submission: an engine
+   *  with order-independent transparency counts first, and a count only comes back
+   *  after the submission carrying it, so the image is drawn in a later task. Until
+   *  that resolves nothing has reached the canvas, so the orchestrator must neither
+   *  composite nor start another frame -- the two halves are one image, and nothing
+   *  in the scene may move between them. Synchronous engines return nothing. */
+  present(): void | Promise<void>;
 
   /** Release engine resources (programs, buffers, textures). */
   dispose(): void;
@@ -155,7 +175,7 @@ export interface Renderer {
 // ---------------------------------------------------------------------------
 /** The renderer choice the page may opt into via `document.asy.engine`
  *  (alias `document.asy.renderer`). Absent/unknown values resolve to `auto`,
- *  which prefers WebGPU and falls back to WebGL2 then WebGL (Invariant 1). */
+ *  which prefers WebGPU and falls back to WebGL2 then WebGL. */
 export type EngineChoice = "webgl" | "webgpu" | "auto";
 
 /** Read the engine choice. `document.asy` is the C++/JS config object; the
@@ -180,28 +200,25 @@ function readEngineChoice(): EngineChoice {
  *
  * Both WebGPU cases hand back a `WebGPUEngine` unconditionally. It acquires
  * its device in `init()` and, if no adapter/device is available, delegates
- * every call to an internally-built `WebGLEngine` (decision D0). That is why
+ * every call to an internally-built `WebGLEngine`. That is why
  * `'auto'` need not *probe* for WebGPU here: `requestAdapter()` is async and
  * this function is sync, so the fallback necessarily happens at `init()` time
  * rather than at construction time.
  *
- * The one thing this used to special-case -- IBL -- no longer needs to. Phase 6
- * gave `WebGPUEngine` a real `setIBLMaps` (the decoded EXR pixels converted to
- * `rgba16float` and uploaded as a `texture_2d` mip chain) and flipped
- * `supportsIBL` to `true`, so an `ibl` scene is served by whichever engine the
- * choice resolves to. The redirect that used to send every IBL scene to
- * `WebGLEngine` is gone; if WebGPU cannot acquire a device the D0 delegate
- * inside `WebGPUEngine` takes over and serves IBL through WebGL2, and if WebGL2
- * is unavailable as well the orchestrator's gate simply leaves `ibl` off rather
- * than crashing (the "skip rather than crash" rule of decision D2).
+ * IBL needs no special-casing either: `WebGPUEngine` has a real `setIBLMaps`
+ * (the decoded EXR pixels converted to `rgba16float` and uploaded as a
+ * `texture_2d` mip chain) and reports `supportsIBL`, so an `ibl` scene is served
+ * by whichever engine the choice resolves to. If WebGPU cannot acquire a device
+ * its delegate takes over and serves IBL through WebGL2, and if WebGL2 is
+ * unavailable as well the orchestrator's gate simply leaves `ibl` off rather than
+ * crashing.
  *
- * This makes WebGPU the shipped default, which is decision D1 and amends
- * Invariant 1: a page that never sets `engine` now gets the best engine
- * available, not necessarily the engine it got before. The `window.*` and
- * `document.asy.*` surface is unchanged.
+ * This makes WebGPU the shipped default: a page that never sets `engine` now
+ * gets the best engine available, not necessarily the one it got before. The
+ * `window.*` and `document.asy.*` surface is unchanged.
  *
  * This file is allowed to know the concrete engines; `core/` and `dom/` are
- * not (Invariant 4).
+ * not -- see tests/arch/boundary.test.ts.
  */
 export function createRenderer(): Renderer {
   const choice = readEngineChoice();

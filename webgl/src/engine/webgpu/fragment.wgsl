@@ -1,15 +1,13 @@
-// AsyGL -- WebGPU fragment stage (phase 2 of the WebGPU port)
+// AsyGL -- WebGPU fragment stage
 //
-// Port of `engine/webgl/fragment.glsl`. Two entry points, not four: the GLSL
-// `COLOR` and `GENERAL` preprocessor options appear only in the *vertex*
-// source, so the fragment stage is byte-identical for the material, color and
-// transparent variants.
+// Port of `engine/webgl/fragment.glsl`. The GLSL `COLOR` and `GENERAL`
+// preprocessor options appear only in the *vertex* source, so one shading path
+// serves the material, color and transparent variants alike.
 //
-//   entry point       used by pipeline(s)        GLSL options
-//   ----------------  -------------------------  -------------------------
-//   fragment_points   pixel                      (neither NORMAL nor COLOR)
-//   fragment_lit      material, color,           NORMAL (+ COLOR, + GENERAL)
-//                     transparent
+// This file holds the shading -- `shadePoints` and `shadeLit` -- and no entry
+// points of its own: `capture.wgsl` composes on to add the opaque ones and
+// `oit-fragment.wgsl` the store pass's. A WGSL module cannot call an entry point,
+// which is why the shading is split out from them rather than copied into each.
 //
 // Both stages declare the same `Camera` / `Material` / `Light` / `SceneBuffer`
 // structs and the same `@group(0)` binding numbers as vertex.wgsl: a
@@ -17,12 +15,12 @@
 // two files. `shaders.ts` builds one bind group layout that matches.
 //
 // ---------------------------------------------------------------------------
-// Front-facing normals -- decision (a), from plan-2
+// Front-facing normals
 // ---------------------------------------------------------------------------
 // `fragment.glsl` does `normal = gl_FrontFacing ? normal : -normal`. WGSL has
 // **no** `@builtin(front_face)`, so this port uses option (a): every pipeline
 // sets `cullMode: "none"` and the flip is derived from the sign of
-// `dot(normal, viewDirection)` in `fragment_lit` below.
+// `dot(normal, viewDirection)` in `shadeLit` below.
 //
 // That is exact whenever the surface is not edge-on: a front-facing normal
 // points toward the eye, so the dot product is positive and the normal is
@@ -40,7 +38,7 @@
 // as *mip levels 0..8 of one texture_2D* and samples with
 // `textureLod(reflImgSampler, coord, roughness*ROUGHNESS_STEP_COUNT)`.
 //
-// Phase 6 measured those assets instead of assuming, and they really are a
+// Those assets were measured rather than assumed, and they really are a
 // mipmap pyramid: level `j` is `1024/2^j x 512/2^j`, so level 8 is 4x2 (the
 // `w` files are the WebGL-variant set; the plain `reflN.exr` set is for the
 // Vulkan/OpenGL path and is uniformly 1024x512). That makes them valid mip
@@ -160,8 +158,8 @@ fn materialAt(index: i32) -> Material {
 }
 
 // ---------------------------------------------------------------------------
-// IBL (real pixels since phase 6; the maps are 1x1 placeholders until
-// setIBLMaps() replaces them, which is why this path is gated on `camera.ibl`)
+// IBL (the maps are 1x1 placeholders until setIBLMaps() replaces them, which
+// is why this path is gated on `camera.ibl`)
 // ---------------------------------------------------------------------------
 
 /// (x,y,z) -> (r, theta, phi).
@@ -271,22 +269,28 @@ fn brdf(s: Surface, viewDirection: vec3<f32>, lightDirection: vec3<f32>) -> vec3
 }
 
 // ---------------------------------------------------------------------------
-// Entry points
+// Shading, split from the entry points that output it
 // ---------------------------------------------------------------------------
+//
+// `shadePoints`/`shadeLit` compute a fragment's colour; the entry points below
+// only decide what to do with it. The split exists because two other sources are
+// composed onto this one by `shaders.ts` -- `capture.wgsl`, whose entry points
+// write the shaded colour *and* the window depth into the opaque-capture
+// attachment, and `oit-fragment.wgsl`, whose entry point stores the colour in a
+// PSI list -- and a WGSL module cannot call an entry point. Copying the BRDF
+// into either of them is what this rules out.
 
 /// Unlit points: the material's emissive, straight from the storage buffer.
 ///
 /// The GLSL WEBGL2 fragment re-read `Materials[MaterialIndex].emissive` rather
 /// than using the interpolated `emissive` varying, so this does too -- which
 /// is why `PointIn` carries only the (flat) material index.
-@fragment
-fn fragment_points(in: PointIn) -> @location(0) vec4<f32> {
+fn shadePoints(in: PointIn) -> vec4<f32> {
   return materialAt(in.materialIndex).emissive;
 }
 
 /// The lit path shared by the material, color and transparent pipelines.
-@fragment
-fn fragment_lit(in: LitIn) -> @location(0) vec4<f32> {
+fn shadeLit(in: LitIn) -> vec4<f32> {
   // `nlights` is a runtime uniform, so switching to unlit rendering (e.g.
   // outline mode) needs no shader recompilation -- same as the GLSL.
   if (camera.nlights == 0u) {
@@ -294,7 +298,7 @@ fn fragment_lit(in: LitIn) -> @location(0) vec4<f32> {
   }
 
   var normal = normalize(in.normal);
-  // Decision (a): see the header. `gl_FrontFacing` has no WGSL builtin.
+  // See the header: `gl_FrontFacing` has no WGSL builtin.
   let viewDir = -normalize(in.viewPosition);
   normal = select(-normal, normal, dot(normal, viewDir) >= 0.0);
 

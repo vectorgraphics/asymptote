@@ -20,7 +20,7 @@ export const roughnessStepCount = 8;
  *
  * `initIBLOnceEXRLoaderReady` fetches and decodes the EXR maps and hands them to
  * the renderer's `setIBLMaps`. Both engines can now serve that -- WebGPU since
- * phase 6, WebGL2 since the beginning -- but a renderer is still not obliged to:
+ * served by either engine today -- but a renderer is still not obliged to:
  * `WebGLEngine` decides `supportsIBL = isWebGL2` at init(), so it reads `false`
  * before init and on a WebGL1 context, and an uninitialised `WebGPUEngine` has
  * not committed to a device path yet. Consulting the capability rather than

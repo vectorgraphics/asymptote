@@ -68,6 +68,7 @@ export interface MockCapabilities {
   supportsIBL?: boolean;
   maxMaterials?: number;
   indexType?: "uint16" | "uint32";
+  exactTransparency?: boolean;
 }
 
 export class MockRenderer implements Renderer {
@@ -85,6 +86,8 @@ export class MockRenderer implements Renderer {
       supportsIBL: caps.supportsIBL ?? false,
       maxMaterials: caps.maxMaterials ?? 2,
       indexType: caps.indexType ?? "uint32",
+      // Defaults to the conservative answer: core sorts, as it always has.
+      exactTransparency: caps.exactTransparency ?? false,
     };
   }
 

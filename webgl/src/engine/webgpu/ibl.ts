@@ -1,6 +1,6 @@
 // AsyGL -- WebGPU engine: IBL pixel conversion (TexData -> rgba16float)
 //
-// Phase 6. `dom/ibl-fetch.ts` hands the engine raw decoded EXR pixels; two gaps
+// `dom/ibl-fetch.ts` hands the engine raw decoded EXR pixels; two gaps
 // stand between that and a `queue.writeTexture` call, and this module closes
 // both, because the queue copies the buffer verbatim in the format's own bit
 // layout and offers no conversion of any kind.
@@ -112,8 +112,8 @@ export function mipSize(w0: number, h0: number, level: number): [number, number]
  * `decodeEXR` produces today.
  *
  * Alpha is a constant 1.0. Nothing reads it -- the IBL maps are sampled for
- * colour only, and `fragment_lit` takes alpha from the material's diffuse -- but
- * the format has the channel, so it is filled rather than left undefined.
+ * colour only, and `shadeLit` takes alpha from the material's diffuse -- but the
+ * format has the channel, so it is filled rather than left undefined.
  */
 export function texDataToRGBA16F(tex: TexData): Uint16Array {
   const pixels = tex.width * tex.height;

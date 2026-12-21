@@ -1,4 +1,4 @@
-// AsyGL -- unit tests for the WebGPU IBL pixel conversion (phase 6)
+// AsyGL -- unit tests for the WebGPU IBL pixel conversion
 //
 // `WebGPUEngine.setIBLMaps` cannot hand `TexData` straight to
 // `queue.writeTexture`: the decoder produces three float32 channels per texel

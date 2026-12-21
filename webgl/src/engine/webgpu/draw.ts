@@ -1,4 +1,4 @@
-// AsyGL -- WebGPU engine: per-batch GPU buffers and the draw path (phase 3)
+// AsyGL -- WebGPU engine: per-batch GPU buffers and the draw path
 //
 // The WebGPU counterpart of `engine/webgl/draw.ts`. It is deliberately shaped
 // like that file -- same sections, same dirty-flag semantics, same program
@@ -21,7 +21,7 @@
 //     uniforms to set.
 //
 // ---------------------------------------------------------------------------
-// Vertex buffer layout (decided in phase 2, recorded here per plan-3)
+// Vertex buffer layout
 // ---------------------------------------------------------------------------
 //
 // One buffer per attribute group, mirroring core's own arrays and the WebGL
@@ -98,16 +98,7 @@ export interface DrawSceneState {
  *  and a named bundle keeps both the signature and the call site readable. */
 export interface DrawTarget {
   device: GPUDevice;
-  pass: GPURenderPassEncoder;
   pipelines: WebGPUPipelines;
-  /**
-   * Build the bind group whose scene binding is `scene`.
-   *
-   * A bind group binds a specific buffer object, so each batch's scene buffer
-   * needs its own group. The engine caches them; this is called once per batch
-   * per frame at most, and only actually constructs on first use.
-   */
-  makeSceneBindGroup: (scene: GPUBuffer) => GPUBindGroup;
   cameraBuffer: GPUBuffer;
   /** The scene lights, packed into every batch's scene buffer. Lights do not
    *  vary per batch; materials do, which is why the buffer is per-batch. */
@@ -116,10 +107,39 @@ export interface DrawTarget {
   maxMaterials: number;
   /** Per-batch GPU buffers, owned by the engine and reused across frames. */
   buffers: BatchBufferMap;
-  /** The `beginTransparentSort()` flag: selects the depth-write-off
-   *  transparent pipelines. */
-  transparentSort: boolean;
   scene: DrawSceneState;
+}
+
+/** One draw, remembered as GPU handles so it can be issued again after core has
+ *  cleared the CPU arrays that produced it.
+ *
+ *  Deliberately not a `BatchData`: core empties each batch right after
+ *  `drawBatch` (core/batch.ts), and both the pass that stores fragments and -- on
+ *  a two-phase frame -- the opaque base run after that. */
+export interface RecordedDraw {
+  /** The program `kind`/`mode`/`type` resolved to, as a key for validation and
+   *  diagnostics and as the object the surface pass draws it with. The OIT passes
+   *  substitute their own. */
+  key: DrawPipelineKey;
+  pipeline: GPURenderPipeline;
+  /** This batch's scene buffer, so group 0 can be rebuilt; groups are cached per
+   *  buffer, so the replay path is a map lookup. */
+  scene: GPUBuffer;
+  vertices: GPUBuffer | null;
+  materials: GPUBuffer | null;
+  colors: GPUBuffer | null;
+  /** Null for points, which rasterize non-indexed. */
+  indices: GPUBuffer | null;
+  /** Instances for points, index count otherwise -- exactly what `drawBatch`
+   *  hands to `draw` or `drawIndexed`. */
+  count: number;
+  points: boolean;
+}
+
+/** One extra bind group, and which slot it goes in. */
+export interface ExtraBindGroup {
+  group: number;
+  bindGroup: GPUBindGroup;
 }
 
 // ---------------------------------------------------------------------------
@@ -140,15 +160,14 @@ export interface DrawTarget {
  * exception: they always rasterize as quads, so they never take a line
  * variant.
  *
- * The depth-write-off variants are reachable only for the transparent
- * program, which is the only kind core draws inside the
- * `beginTransparentSort()` / `endTransparentSort()` window (core/batch.ts).
+ * Nothing here depends on the transparency window: a draw inside it is counted
+ * and stored by pipelines of their own rather than drawn, so the window changes
+ * which pass a batch belongs to, not which program it uses.
  */
 export function resolvePipelineKey(
   kind: DrawKind,
   mode: DrawMode,
-  batchType: BatchData["type"],
-  transparentSort: boolean
+  batchType: BatchData["type"]
 ): DrawPipelineKey {
   if (kind === "points") return "pixel";
   const wire = mode === "wireframe" || batchType === "lines";
@@ -160,9 +179,6 @@ export function resolvePipelineKey(
       return wire ? "color-line" : "color-fill";
     default:
       // triangles / transparent
-      if (transparentSort) {
-        return wire ? "transparent-line-no-depth-write" : "transparent-fill-no-depth-write";
-      }
       return wire ? "transparent-line" : "transparent-fill";
   }
 }
@@ -217,7 +233,7 @@ function writeSceneFlags(target: DrawTarget, mode: DrawMode): void {
  * existing one only when the CPU data may have changed. `COPY_DST` is added to
  * the usage on creation because `queue.writeBuffer` is the only way to fill a
  * buffer synchronously; a mapped buffer would need `mapAsync`, and
- * `Renderer.drawBatch` cannot await (decision D0).
+ * `Renderer.drawBatch` cannot await.
  */
 function uploadBuffer(
   device: GPUDevice,
@@ -264,29 +280,36 @@ export function buildIndexArray(indices: number[]): Uint32Array {
 // ---------------------------------------------------------------------------
 
 /**
- * Draw one core batch, mirroring engine/webgl/draw.ts step for step: early
- * return on an empty batch, program selection, the per-batch uniform
- * override, dirty-driven upload, then the draw call.
+ * Upload one core batch and describe the draw it would issue: early return on an
+ * empty batch, program selection, the per-batch uniform override, dirty-driven
+ * upload -- everything in engine/webgl/draw.ts up to the draw call.
+ *
+ * It draws nothing. The returned {@link RecordedDraw} is issued later by
+ * {@link replayDraw}, into whichever pass this frame's geometry belongs to: the
+ * surface for an opaque frame, the count and store passes for a transparent one.
+ * Deferring the draw is what lets a transparent frame be counted in one
+ * submission and drawn in another, and core empties each batch right after this
+ * returns, so nothing here may hold on to its CPU arrays.
  *
  * The index typed array is uint32 and the primitive comes from `kind`/`mode`
  * exactly as the WebGL one does; the two places they genuinely diverge are the
  * material index width and the points path, both documented at the top of this
  * file.
  */
-export function drawBatch(
+export function uploadBatch(
   target: DrawTarget,
   batch: BatchData,
   kind: DrawKind,
   mode: DrawMode
-): void {
+): RecordedDraw | null {
   // Nothing to draw. Same guard, same position, as the WebGL drawBatch.
-  if (batch.indices.length == 0) return;
+  if (batch.indices.length == 0) return null;
 
-  const key = resolvePipelineKey(kind, mode, batch.type, target.transparentSort);
+  const key = resolvePipelineKey(kind, mode, batch.type);
   const pipeline = target.pipelines.variants.get(key);
-  // All nine variants are built by createShaders, so this can only mean the
-  // two files disagree about a key. Fail loudly: silently dropping geometry is
-  // the "stale geometry, not an error" failure mode plan-3 warns about.
+  // Every variant is built by createShaders, so this can only mean the two files
+  // disagree about a key. Fail loudly: silently dropping geometry is
+  // the "stale geometry, not an error" failure mode this warns about.
   if (!pipeline) throw new Error(`AsyGL: no pipeline for draw key '${key}'`);
 
   const points = kind === "points";
@@ -359,26 +382,8 @@ export function drawBatch(
     true
   );
 
-  target.pass.setPipeline(pipeline);
-  target.pass.setBindGroup(0, target.makeSceneBindGroup(b.scene));
-  // Bound unconditionally, like WebGL's vertexAttribPointer calls. A null slot
-  // is legal WebGPU (it unbinds); for these batches it cannot happen, since
-  // `batch.vertices` is empty only when `indices` is, and that returned above.
-  target.pass.setVertexBuffer(0, b.vertices);
-  target.pass.setVertexBuffer(1, b.materials);
-  if (colored) target.pass.setVertexBuffer(2, b.colors);
-
-  if (points) {
-    // Non-indexed and instanced. Six vertices per point are the quad corners
-    // (`@builtin(vertex_index)`), and each of the `nPoints` instances fetches
-    // its own attributes because the point buffers are instance-step.
-    //
-    // Core emits exactly one index per point (`Pixel.process` pushes
-    // `vertex0(...)` and its index together), so `indices.length` *is* the
-    // point count -- the same number WebGL hands to
-    // `drawElements(gl.POINTS, ...)`. No index buffer is created on this path.
-    target.pass.draw(6, batch.indices.length);
-  } else {
+  const count = batch.indices.length;
+  if (!points) {
     b.indices = uploadBuffer(
       target.device,
       "asygl-batch-indices",
@@ -387,12 +392,66 @@ export function drawBatch(
       buildIndexArray(batch.indices),
       copy
     );
-    target.pass.setIndexBuffer(b.indices, "uint32");
-    target.pass.drawIndexed(batch.indices.length, 1);
   }
+  // Points are the exception: core emits exactly one index per point
+  // (`Pixel.process` pushes `vertex0(...)` and its index together), so
+  // `count` *is* the point count -- the same number WebGL hands to
+  // `drawElements(gl.POINTS, ...)` -- and no index buffer is created for them.
 
   // Only after a successful upload, exactly as in WebGL.
   batch.rendered = true;
+
+  return {
+    key,
+    pipeline,
+    scene: b.scene as GPUBuffer,
+    vertices: b.vertices,
+    materials: b.materials,
+    colors: colored ? b.colors : null,
+    indices: points ? null : b.indices,
+    count,
+    points,
+  };
+}
+
+/**
+ * Issue a recorded draw into `pass`, with the pipeline and bind groups the caller
+ * wants rather than the ones it was uploaded for.
+ *
+ * The surface pass replays with each record's own pipeline and the batch's scene
+ * group; the OIT passes substitute their own -- the count pass binds one group of
+ * its own (camera, counters, params) instead of the scene's, and the store pass
+ * keeps group 0 and adds group 1 for the PSI lists. Everything else, the buffers,
+ * the vertex state and the draw call, is the record's, which is why a replay never
+ * has to be re-derived from a core batch that core has since cleared.
+ */
+export function replayDraw(
+  pass: GPURenderPassEncoder,
+  draw: RecordedDraw,
+  pipeline: GPURenderPipeline,
+  group0: GPUBindGroup,
+  extraBindGroups?: readonly ExtraBindGroup[]
+): void {
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, group0);
+  // Passes with a wider layout set their remaining groups here.
+  for (const extra of extraBindGroups ?? []) {
+    pass.setBindGroup(extra.group, extra.bindGroup);
+  }
+  // Bound unconditionally, like WebGL's vertexAttribPointer calls: slots 0 and 1
+  // always, slot 2 for the programs that read a vertex color. A null buffer is
+  // legal WebGPU and unbinds the slot.
+  pass.setVertexBuffer(0, draw.vertices);
+  pass.setVertexBuffer(1, draw.materials);
+  if (readsColor(draw.key)) pass.setVertexBuffer(2, draw.colors);
+  if (draw.points) {
+    pass.draw(6, draw.count);
+    return;
+  }
+  // Non-points always carry an index buffer: `uploadBuffer` only returns null
+  // for empty data, and the empty case returned before anything was recorded.
+  pass.setIndexBuffer(draw.indices as GPUBuffer, "uint32");
+  pass.drawIndexed(draw.count, 1);
 }
 
 /**

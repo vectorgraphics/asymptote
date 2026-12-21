@@ -1,6 +1,6 @@
 import { defineConfig } from '@playwright/test';
 
-// Structural WebGPU gate (phase 4).
+// Structural WebGPU gate.
 //
 // This is NOT a pixel gate. Headless Chromium + SwiftShader does not composite
 // WebGPU output into a screenshot -- verified three ways: Playwright's

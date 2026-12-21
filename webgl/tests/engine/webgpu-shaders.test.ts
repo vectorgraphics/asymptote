@@ -1,5 +1,5 @@
 // AsyGL -- unit tests for the WebGPU WGSL programs, pipelines, and uniform
-// packing (phase 2 of the the WebGPU port)
+// packing
 //
 // Two things gate this phase, and this file covers both:
 //
@@ -7,13 +7,12 @@
 //      a given `maxMaterials` and `ROUGHNESS_STEP_COUNT` (the WGSL analog of
 //      the GLSL `#define` block);
 //   2. that text actually **validates**. This is the real wgpu `naga`
-//      validator compiled to WebAssembly -- not a stub. Phase 1's gate could
-//      only assert that a shader module was constructed; this proves the WGSL
-//      is well-formed, which the phase-2 plan calls the single biggest risk
-//      to phase 3.
+//      validator compiled to WebAssembly -- not a stub. Asserting that a shader
+//      module was constructed says nothing about its contents; this proves the WGSL
+//      is well-formed, which is the part a stub cannot reach.
 //
-// Validation method, recorded per the plan's definition of done: **naga 31.x
-// via the `naga-wasm` devDependency.** Offline, on the CPU, no GPU required.
+// Validation method: **naga 31.x via the `naga-wasm` devDependency.** Offline, on
+// the CPU, no GPU required.
 //
 // Why not a real device: measured on this machine, Playwright's Chromium does
 // expose `navigator.gpu` on a secure origin but `requestAdapter()` always
@@ -36,6 +35,7 @@ import {
   shaderPrelude,
   createShaders,
   createBindGroupLayout,
+  createOITBlendBindGroupLayout,
   packCamera,
   packScene,
   MATERIAL_STRIDE_BYTES,
@@ -128,14 +128,13 @@ const opts = (nmaterials = 8, nlights = MAX_LIGHTS) => ({
 
 /** Look up one built pipeline by its `asygl-<key>` label.
  *
- *  Phase 2 asserted on these by creation index (`pipelines[0..3]`), which was
- *  unambiguous when there were exactly four. Phase 3 builds nine, so the
- *  creation order became an implementation detail; keying on the label keeps
- *  each assertion about the variant it names. */
+ *  Asserting on these by creation index (`pipelines[0..3]`) is only unambiguous
+ *  when there are exactly as many pipelines as there are programs; keying on the
+ *  label keeps each assertion about the variant it names. */
 const byLabel = (pipelines: any[], key: string) =>
   pipelines.find((p) => p.descriptor.label === `asygl-${key}`);
 
-/** The nine pipeline variants phase 3 builds, in `DrawPipelineKey` order. */
+/** Every pipeline variant `createShaders` builds, in `DrawPipelineKey` order. */
 const PIPELINE_KEYS = [
   "pixel",
   "material-fill",
@@ -143,9 +142,7 @@ const PIPELINE_KEYS = [
   "color-fill",
   "color-line",
   "transparent-fill",
-  "transparent-fill-no-depth-write",
   "transparent-line",
-  "transparent-line-no-depth-write",
 ] as const;
 
 /** Parse + validate a generated module with the real naga validator. */
@@ -218,7 +215,7 @@ describe("generated module text", () => {
     expect(f).toContain("const NMATERIALS: u32 = 16u;");
   });
 
-  it("declares four vertex entry points and two fragment entry points", () => {
+  it("declares four vertex entry points and the fragment shading they share", () => {
     const v = buildVertexModuleText({ nmaterials: 8, nlights: 4 });
     const f = buildFragmentModuleText({ nmaterials: 8, nlights: 4 });
     for (const name of [
@@ -230,8 +227,18 @@ describe("generated module text", () => {
       expect(v).toContain(`fn ${name}(`);
     }
     expect(v).not.toContain("fn fragment_");
-    for (const name of ["fragment_points", "fragment_lit"]) {
-      expect(f).toContain(`fn ${name}(`);
+    for (const name of [
+      // The opaque-capture entry points, composed in from capture.wgsl. They are the
+      // only entry points this module has: a transparent fragment must not write the
+      // opaque base, so the store pass gets a module of its own.
+      "fragment_points_capture",
+      "fragment_lit_capture",
+      // The shading itself, split out so those entry points can share it: a WGSL
+      // module cannot call an entry point.
+      "fn shadePoints(",
+      "fn shadeLit(",
+    ]) {
+      expect(f).toContain(name);
     }
     expect(f).not.toContain("fn vertex_");
   });
@@ -289,7 +296,7 @@ describe("WGSL validation (real naga, offline)", () => {
   });
 
   it("catches the two mistakes this port actually made", () => {
-    // Regression guards for errors naga found while writing phase 2. Each is
+    // Regression guards for errors naga found in this WGSL. Each is
     // plausible-looking WGSL that a stubbed device would have accepted.
     const prelude = shaderPrelude({ nmaterials: 8, nlights: 4 });
 
@@ -311,7 +318,7 @@ describe("WGSL validation (real naga, offline)", () => {
 
 // --- 3. pipelines ----------------------------------------------------------
 
-describe("createShaders: modules, layout, and the nine pipeline variants", () => {
+describe("createShaders: modules, layout, and the pipeline variants", () => {
   it("creates two shader modules carrying the generated text", () => {
     const { device, shaderModules } = fakeDevice();
     createShaders(device, opts(8));
@@ -322,45 +329,60 @@ describe("createShaders: modules, layout, and the nine pipeline variants", () =>
     expect(shaderModules[1].descriptor.code).toContain("const NMATERIALS: u32 = 8u;");
   });
 
-  it("creates the nine pipeline variants with the right entry points", () => {
+  it("creates one variant per program and topology, with the right entry points", () => {
     const { device, pipelines } = fakeDevice();
     const shaders = createShaders(device, opts(8));
-    // Phase 3: a GPURenderPipeline freezes both its topology and its
-    // depth-write state, and neither can be varied per draw. The four phase-2
-    // programs therefore expand to nine variants -- fill and line-list for
-    // material/color/transparent, the quad pipeline for points, and the
-    // depth-write-off pair for the transparent pass.
-    expect(pipelines).toHaveLength(9);
-    expect(shaders.variants.size).toBe(9);
+    // A GPURenderPipeline freezes its topology, so each lit program needs a fill
+    // and a line-list variant: seven in all, with the quad pipeline for points.
+    expect(pipelines).toHaveLength(7);
+    expect(shaders.variants.size).toBe(7);
     for (const key of PIPELINE_KEYS) expect(byLabel(pipelines, key)).toBeDefined();
 
     const entryPoints = (p: any) => [
       p.descriptor.vertex.entryPoint,
       p.descriptor.fragment.entryPoint,
     ];
-    // COLOR and GENERAL are vertex-only options, so every lit variant shares
-    // `fragment_lit`; only the points variants get `fragment_points`.
-    expect(entryPoints(shaders.pixel)).toEqual(["vertex_points", "fragment_points"]);
-    expect(entryPoints(shaders.material)).toEqual(["vertex_material", "fragment_lit"]);
-    expect(entryPoints(shaders.color)).toEqual(["vertex_color", "fragment_lit"]);
-    expect(entryPoints(shaders.transparent)).toEqual(["vertex_transparent", "fragment_lit"]);
+    // COLOR and GENERAL are vertex-only options, so every lit variant shares one
+    // fragment entry point; only the points variant gets its own. Each names a
+    // `*_capture` entry point, which is what also outputs the opaque base.
+    expect(entryPoints(shaders.pixel)).toEqual([
+      "vertex_points",
+      "fragment_points_capture",
+    ]);
+    expect(entryPoints(shaders.material)).toEqual(["vertex_material", "fragment_lit_capture"]);
+    expect(entryPoints(shaders.color)).toEqual(["vertex_color", "fragment_lit_capture"]);
+    expect(entryPoints(shaders.transparent)).toEqual([
+      "vertex_transparent",
+      "fragment_lit_capture",
+    ]);
     // The line variants reuse their program's entry points verbatim: only the
     // topology differs.
     expect(entryPoints(byLabel(pipelines, "material-line"))).toEqual([
       "vertex_material",
-      "fragment_lit",
+      "fragment_lit_capture",
     ]);
     expect(entryPoints(byLabel(pipelines, "color-line"))).toEqual([
       "vertex_color",
-      "fragment_lit",
+      "fragment_lit_capture",
     ]);
     for (const base of ["transparent-fill", "transparent-line"] as const) {
-      for (const suffix of ["", "-no-depth-write"]) {
-        expect(entryPoints(byLabel(pipelines, base + suffix))).toEqual([
-          "vertex_transparent",
-          "fragment_lit",
-        ]);
-      }
+      expect(entryPoints(byLabel(pipelines, base))).toEqual([
+        "vertex_transparent",
+        "fragment_lit_capture",
+      ]);
+    }
+  });
+
+  it("writes the opaque capture from every variant", () => {
+    // Every variant belongs to the frame's opaque pass, whose second attachment is
+    // the capture. A variant that named a `*_capture` entry point against a masked
+    // target would write nothing, and one naming a surface-only fragment stage
+    // against an unmasked target would be invalid: its shader has no @location(1).
+    const { device, pipelines } = fakeDevice();
+    createShaders(device, opts(8));
+    for (const key of PIPELINE_KEYS) {
+      const target = byLabel(pipelines, key).descriptor.fragment.targets[1];
+      expect(target.writeMask, key).toBeUndefined();
     }
   });
 
@@ -369,8 +391,6 @@ describe("createShaders: modules, layout, and the nine pipeline variants", () =>
     createShaders(device, opts(8));
     const topology = (key: string) => byLabel(pipelines, key).descriptor.primitive.topology;
     for (const key of PIPELINE_KEYS) {
-      // `includes`, not `endsWith`: the transparent line variant is named
-      // "transparent-line-no-depth-write", so "-line" is not its suffix.
       const expected = key.includes("-line") ? "line-list" : "triangle-list";
       expect(topology(key)).toBe(expected);
     }
@@ -379,15 +399,14 @@ describe("createShaders: modules, layout, and the nine pipeline variants", () =>
     expect(topology("pixel")).toBe("triangle-list");
   });
 
-  it("turns depth writes off only for the transparent no-depth-write pair", () => {
-    // `beginTransparentSort()` toggles depth *writes*; WebGPU has no depthMask,
-    // so the toggle is pipeline state. Every other variant keeps writes on.
+  it("turns depth writes on for every variant", () => {
+    // Nothing suppresses depth writes any more: a draw inside the transparency
+    // window is counted and stored by pipelines of their own rather than drawn, so
+    // no variant needs its writes turned off.
     const { device, pipelines } = fakeDevice();
     createShaders(device, opts(8));
-    const writes = (key: string) =>
-      byLabel(pipelines, key).descriptor.depthStencil.depthWriteEnabled;
     for (const key of PIPELINE_KEYS) {
-      expect(writes(key)).toBe(!key.endsWith("-no-depth-write"));
+      expect(byLabel(pipelines, key).descriptor.depthStencil.depthWriteEnabled, key).toBe(true);
     }
   });
 
@@ -406,7 +425,20 @@ describe("createShaders: modules, layout, and the nine pipeline variants", () =>
     }
   });
 
-  it("blends with SRC_ALPHA / ONE_MINUS_SRC_ALPHA, the WebGL analog", () => {
+  it("does not blend pixel markers, which GL and Vulkan draw opaque", () => {
+    const { device, pipelines } = fakeDevice();
+    createShaders(device, opts(8));
+    // Transparency is implemented for materials in the other backends and markers
+    // are not among them, so blending here would make one scene look different
+    // depending on which engine drew it.
+    expect(byLabel(pipelines, "pixel").descriptor.fragment.targets[0].blend).toBeUndefined();
+    for (const key of PIPELINE_KEYS) {
+      if (key === "pixel") continue;
+      expect(byLabel(pipelines, key).descriptor.fragment.targets[0].blend, key).toBeDefined();
+    }
+  });
+
+  it("blends the lit programs with SRC_ALPHA / ONE_MINUS_SRC_ALPHA", () => {
     const { device } = fakeDevice();
     const shaders = createShaders(device, opts(8));
     const blend = (shaders.material as any).descriptor.fragment.targets[0].blend;
@@ -430,8 +462,8 @@ describe("createShaders: modules, layout, and the nine pipeline variants", () =>
   });
 
   it("culls nothing, so the fragment stage's own facing test decides", () => {
-    // Decision (a): WGSL has no @builtin(front_face), so culling is off and
-    // fragment_lit flips the normal from dot(normal, viewDirection).
+    // WGSL has no @builtin(front_face), so culling is off and the capture entry
+    // point flips the normal from dot(normal, viewDirection).
     const { device } = fakeDevice();
     const shaders = createShaders(device, opts(8));
     for (const key of ["pixel", "material", "color", "transparent"] as const) {
@@ -448,7 +480,7 @@ describe("createShaders: modules, layout, and the nine pipeline variants", () =>
   });
 
   it("every vertex buffer arrayStride is a multiple of 4", () => {
-    // WebGPU rejects any other stride. The phase-2 handoff carried forward
+    // WebGPU rejects any other stride. What the layouts carry forward
     // "{arrayStride: 2} for int16 material indices", mirroring WebGL's
     // Int16Array -- which is not legal here. Material indices are sint32.
     const { device, pipelines } = fakeDevice();
@@ -480,9 +512,7 @@ describe("createShaders: modules, layout, and the nine pipeline variants", () =>
       "color-fill",
       "color-line",
       "transparent-fill",
-      "transparent-fill-no-depth-write",
       "transparent-line",
-      "transparent-line-no-depth-write",
     ] as const) {
       expect(strides(key)).toEqual([24, 4, 16]);
     }
@@ -674,5 +704,33 @@ describe("packScene", () => {
     // Nothing beyond the fourth material slot was written.
     const f32 = new Float32Array(buf);
     expect(f32.slice(4 * 16).every((v) => v === 0)).toBe(true);
+  });
+});
+
+// --- the composite's capture binding ---------------------------------------
+
+describe("the composite's capture binding", () => {
+  it("is declared unfilterable, because rgba32float is not filterable by default", () => {
+    // `sampleType: "float"` is a demand that the texture be *filterable*, and the opaque
+    // capture is `rgba32float` -- UnfilterableFloat unless the device happens to have
+    // `float32-filterable`. Declaring it that way made Dawn reject the whole bind group
+    // ("None of the supported sample types (UnfilterableFloat) ... match the expected
+    // sample types (Float)"), which invalidated the composite and every frame with it.
+    //
+    // Measured on Intel UHD 770, and reproduced here on SwiftShader by binding an
+    // `rgba32float` view to a `"float"` entry. No gate in this port could see it:
+    // SwiftShader advertises the feature on some machines and hides it on others, naga
+    // never looks at a bind group layout, and validation errors do not reach the console
+    // or `uncapturederror` on the backend these gates run. So the declaration is pinned.
+    const { device } = fakeDevice();
+    const layout = createOITBlendBindGroupLayout(device);
+
+    expect(layout.descriptor.label).toBe("asygl-oit-blend-bind-group-layout");
+    const capture = layout.descriptor.entries[0];
+    expect(capture.binding).toBe(0);
+    // No sampler beside it either: blend reads the capture with `textureLoad` only, so
+    // there is nothing here that needs filtering (5).
+    expect(capture.texture.sampleType).toBe("unfilterable-float");
+    expect(capture.sampler).toBeUndefined();
   });
 });

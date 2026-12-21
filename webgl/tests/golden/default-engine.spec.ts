@@ -1,4 +1,4 @@
-// AsyGL -- the shipped default, left to its own devices (phase 5).
+// AsyGL -- the shipped default, left to its own devices.
 //
 // `golden.spec.ts` pins `engine='webgl'` so the WebGL pixel net stays a WebGL
 // net. That is necessary but not sufficient: since D1 a page that sets no

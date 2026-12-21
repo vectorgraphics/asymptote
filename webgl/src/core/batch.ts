@@ -122,8 +122,15 @@ export function drawTransparent() {
   }
   if (indices.length > 0) {
     renderer.beginTransparentSort();
-    transformVertices(transparentData.vertices);
-    transparentData.indices = sortTransparentIndices(indices);
+    // The sort exists because hardware alpha blending is order-dependent. An
+    // engine that composites per-pixel lists is order-independent by
+    // construction, so the projection and reorder are pure cost there -- but
+    // only on a frame where it actually composites them, which is why this is
+    // read per frame rather than once.
+    if (!renderer.capabilities.exactTransparency) {
+      transformVertices(transparentData.vertices);
+      transparentData.indices = sortTransparentIndices(indices);
+    }
     renderer.drawBatch(transparentData, "transparent", "fill");
     transparentData.rendered = false;
     renderer.endTransparentSort();
@@ -156,5 +163,4 @@ export function drawBuffers() {
   drawColor();
   drawTriangle();
   drawTransparent();
-  requestAnimationFrame(drawBuffers);
 }
