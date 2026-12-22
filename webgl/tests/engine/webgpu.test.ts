@@ -793,7 +793,12 @@ describe("one device per page", () => {
     expect(second.device.destroy).not.toHaveBeenCalled();
   });
 
-  it("lets the next frame try again after one was refused", async () => {
+  it("answers a refusal to the whole page, however many frames arrive after it", async () => {
+    // Frames do not all initialise in one tick, and a page of dozens of embedded images
+    // is where that matters: each frame arriving after a refusal would ask for its own
+    // device, which is the pressure sharing exists to remove. The platform has refused
+    // once, so the page's answer is no, and the frames after it are told that without
+    // asking.
     const scope = sharedPage();
     let asked = 0;
     const later = fakeDevice();
@@ -807,25 +812,30 @@ describe("one device per page", () => {
     });
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const refused = vi.spyOn(console, "error").mockImplementation(() => {});
     const a = new WebGPUEngine();
     a.init(fakeCanvas(null).canvas, false);
     await flush();
 
-    // The refusal is this frame's to bear: it falls back, and the page is left free to
-    // try again rather than carrying one failure to every image after it.
     expect(WebGLEngine.prototype.init).toHaveBeenCalled();
-    expect(scope[PAGE_DEVICE]).toBeUndefined();
-    expect(warn.mock.calls.filter((call) => /unavailable/.test(String(call[0])))).toHaveLength(1);
+    // The refusal stays the page's answer rather than being taken back.
+    expect(scope[PAGE_DEVICE]).toBeDefined();
+    expect(asked).toBe(1);
 
-    const b = fakeCanvas(later.device);
-    const retry = new WebGPUEngine();
-    retry.init(b.canvas, false);
-    await flush();
-    await flush();
+    // Three frames arriving later, one at a time -- the shape of a gallery loading.
+    for (let i = 0; i < 3; i++) {
+      const canvas = fakeCanvas(later.device);
+      const next = new WebGPUEngine();
+      next.init(canvas.canvas, false);
+      await flush();
+      expect(asked).toBe(1);
+      // Refused without asking: no canvas is configured, and each falls back to WebGL.
+      expect(canvas.configured).toHaveLength(0);
+    }
 
-    expect(asked).toBe(2);
-    expect(b.configured).toHaveLength(1);
-    expect(b.configured[0].device).toBe(later.device);
+    const warnings = warn.mock.calls.filter((call) => /unavailable/.test(String(call[0])));
+    expect(warnings).toHaveLength(4);
+    expect(refused).not.toHaveBeenCalled();
   });
 
   it("forgets a device the platform loses, so the next frame asks afresh", async () => {

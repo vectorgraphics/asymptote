@@ -216,18 +216,23 @@ function dropPageDevice(scope: Record<string, unknown>, pending: Promise<GPUDevi
   }
 }
 
-/** Keep the page's cached device honest by forgetting one no frame can use: a refusal, so
- *  the next frame may try again rather than inherit the answer; and a device the platform
- *  later loses, which memory pressure brings to a gallery of images and which would
- *  otherwise be handed to every image after it. Both outcomes are handled here because a
- *  rejection left unhandled on the success chain surfaces as one of its own -- a `lost`
- *  that fails to report included, since a device the platform will not describe is no
- *  better than one it has dropped. */
+/** Forget a device the platform later loses, so a frame arriving after that may ask
+ *  afresh. Memory pressure brings losses to a page of images, and a device handed on
+ *  would be one no frame can draw with.
+ *
+ *  A refusal is deliberately left in place -- see `acquireSharedDevice()`. It is handled
+ *  here only so that nothing is left unhandled on the success chain, where a rejection
+ *  would surface as one of its own; a `lost` that fails to report is forgotten like any
+ *  other loss, since a device the platform will not describe is no better than one it has
+ *  dropped. */
 function keepPageCacheHonest(scope: Record<string, unknown>, pending: Promise<GPUDevice>): void {
   const forget = () => dropPageDevice(scope, pending);
   pending.then(
     (device) => device.lost?.then(forget, forget),
-    forget
+    () => {
+      // The refusal stands as the page's answer. Nothing to do but keep it handled: the
+      // frame that asked awaits it either way.
+    }
   );
 }
 
@@ -1782,7 +1787,14 @@ export class WebGPUEngine implements Renderer {
    *  The page's device is the one its first frame asked for, so the adapter behind it and
    *  the limits raised from it (`requestDevice`) belong to that frame. Frames of a page
    *  share a GPU process, and so an adapter; a frame that cannot see a document to share
-   *  through asks for a device of its own rather than take one sized elsewhere. */
+   *  through asks for a device of its own rather than take one sized elsewhere.
+   *
+   *  A refusal is the page's answer too, not just that frame's. Frames do not all
+   *  initialise in the same tick, so forgetting one would let every frame that arrived
+   *  after it ask again -- a gallery of dozens of embedded pages asking one after another
+   *  for a device the platform has already refused is the pressure this sharing exists to
+   *  remove. What the page cannot be told is a device it was given and then lost, which
+   *  is why `keepPageCacheHonest()` forgets that one and only that one. */
   private async acquireSharedDevice(gpu: GPU): Promise<GPUDevice> {
     const scope = pageScope();
     if (!scope) return platformDevice(gpu);
