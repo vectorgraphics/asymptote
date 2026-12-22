@@ -31,6 +31,7 @@
     "eslint": "^9.0.0",
     "jsdom": "^31.0.1",
     "naga-wasm": "^31.1.0",
+    "terser": "^5.51.4",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.74.0",
     "vitest": "^5.1.2"
