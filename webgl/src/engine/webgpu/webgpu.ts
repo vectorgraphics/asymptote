@@ -181,6 +181,56 @@ export async function requestDevice(adapter: GPUAdapter): Promise<GPUDevice> {
   }
 }
 
+/** The document a page shares state through, or `null` when this frame cannot see one:
+ *  a cross-origin embedder throws on `window.top.document`, and node has no window at
+ *  all. Nothing can then be shared, and a frame keeps a device of its own -- which is
+ *  what every page did before there was one to share. */
+function pageScope(): Record<string, unknown> | null {
+  try {
+    return typeof window !== "undefined" && window.top
+      ? (window.top.document as unknown as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Ask the platform for a device, with no page to share one through. */
+async function platformDevice(gpu: GPU): Promise<GPUDevice> {
+  const adapter = await gpu.requestAdapter();
+  if (!adapter) throw new Error("no WebGPU adapter");
+  return requestDevice(adapter);
+}
+
+/** Where a page keeps the device its frames share, on that page's own document -- beside
+ *  the `asygl` and `offscreen` slots `WebGLEngine.initGL()` caches its context in. */
+export const PAGE_DEVICE = "asyglDevice";
+
+/** Take a device off the page, but only while it is still the one there: by now another
+ *  frame may have replaced it. A document that refuses writes is a no-op throughout. */
+function dropPageDevice(scope: Record<string, unknown>, pending: Promise<GPUDevice>): void {
+  try {
+    if (scope[PAGE_DEVICE] === pending) delete scope[PAGE_DEVICE];
+  } catch {
+    /* nothing to take back from a document that will not take a write */
+  }
+}
+
+/** Keep the page's cached device honest by forgetting one no frame can use: a refusal, so
+ *  the next frame may try again rather than inherit the answer; and a device the platform
+ *  later loses, which memory pressure brings to a gallery of images and which would
+ *  otherwise be handed to every image after it. Both outcomes are handled here because a
+ *  rejection left unhandled on the success chain surfaces as one of its own -- a `lost`
+ *  that fails to report included, since a device the platform will not describe is no
+ *  better than one it has dropped. */
+function keepPageCacheHonest(scope: Record<string, unknown>, pending: Promise<GPUDevice>): void {
+  const forget = () => dropPageDevice(scope, pending);
+  pending.then(
+    (device) => device.lost?.then(forget, forget),
+    forget
+  );
+}
+
 /** The canvas would not hand out a WebGPU context -- as opposed to handing one out
  *  and then refusing to be configured with it.
  *
@@ -1700,21 +1750,67 @@ export class WebGPUEngine implements Renderer {
     this.context?.unconfigure();
     this.context = null;
     this.ready = false;
-    this.device.destroy();
+    this.releaseDevice(this.device);
     this.device = null;
   }
 
   // -------------------------------------------------------------------
   // Device acquisition
   // -------------------------------------------------------------------
+
+  /** Is this engine's device one the page shares with its other frames? Such a device
+   *  outlives this engine, so nothing here destroys it. */
+  private deviceIsShared = false;
+
+  /** Give up a device. One the page shares outlives this engine: destroying it would
+   *  take every image on the page down with the frame that failed or went away, so only
+   *  a device held outright is destroyed. What this engine allocated from it -- its own
+   *  attachments, programs and buffers -- is always released. */
+  private releaseDevice(device: GPUDevice | null): void {
+    if (device && !this.deviceIsShared) device.destroy();
+  }
+
+  /** This frame's device: the page's where there is a page to share one through, its own
+   *  otherwise.
+   *
+   *  A gallery page gives each image an iframe and same-origin iframes share a renderer
+   *  process, so one device per frame is N devices on a single GPU client -- which is
+   *  where creating them starts being refused, and takes the browser's GPU process with
+   *  it. One per page is what the WebGL half of this engine already does for its context;
+   *  see `WebGLEngine.initGL()`, which caches on the same document.
+   *
+   *  The page's device is the one its first frame asked for, so the adapter behind it and
+   *  the limits raised from it (`requestDevice`) belong to that frame. Frames of a page
+   *  share a GPU process, and so an adapter; a frame that cannot see a document to share
+   *  through asks for a device of its own rather than take one sized elsewhere. */
+  private async acquireSharedDevice(gpu: GPU): Promise<GPUDevice> {
+    const scope = pageScope();
+    if (!scope) return platformDevice(gpu);
+    let pending = scope[PAGE_DEVICE] as Promise<GPUDevice> | undefined;
+    if (!pending) {
+      // The promise is what gets cached, not the device: frames that start together
+      // would otherwise each ask, and acquisition is asynchronous.
+      pending = platformDevice(gpu);
+      keepPageCacheHonest(scope, pending);
+      try {
+        scope[PAGE_DEVICE] = pending;
+      } catch {
+        // A document that will not take the write cannot share one through: this frame
+        // keeps a device of its own rather than lose WebGPU over a failed cache. Being
+        // uncached and unreachable by another frame, it is one to destroy.
+        return pending;
+      }
+    }
+    this.deviceIsShared = true;
+    return pending;
+  }
+
   private async acquireDevice(): Promise<void> {
     let device: GPUDevice;
     const gpu = typeof navigator !== "undefined" ? navigator.gpu : undefined;
     try {
       if (!gpu) throw new Error("navigator.gpu is unavailable");
-      const adapter = await gpu.requestAdapter();
-      if (!adapter) throw new Error("no WebGPU adapter");
-      device = await requestDevice(adapter);
+      device = await this.acquireSharedDevice(gpu);
     } catch (error) {
       this.fallbackToWebGL(error);
       return;
@@ -1736,12 +1832,11 @@ export class WebGPUEngine implements Renderer {
       // touched, so the D0 fallback below is still available to it.
       this.initializeShaders(device);
     } catch (error) {
-      // The programs are unusable, so the device is too: release what we hold
-      // before handing the canvas to WebGL rather than leaking it. The canvas
-      // has NOT been claimed yet, so `getContext("webgl")` still works and the
-      // delegate can really draw.
+      // The programs are unusable: release what we hold before handing the canvas
+      // to WebGL rather than leaking it. The canvas has NOT been claimed yet, so
+      // `getContext("webgl")` still works and the delegate can really draw.
       this.releaseGpuResources();
-      device.destroy();
+      this.releaseDevice(device);
       this.device = null;
       this.fallbackToWebGL(error);
       return;
@@ -1754,10 +1849,10 @@ export class WebGPUEngine implements Renderer {
     } catch (error) {
       if (error instanceof NoSurfaceContext) {
         // Nothing was claimed, so this is the recoverable kind of failure after
-        // all: release the device and let WebGL have the canvas. A page that
+        // all: release what we hold and let WebGL have the canvas. A page that
         // cannot get WebGPU should still draw.
         this.releaseGpuResources();
-        device.destroy();
+        this.releaseDevice(device);
         this.device = null;
         this.fallbackToWebGL(error);
         return;
@@ -1766,7 +1861,7 @@ export class WebGPUEngine implements Renderer {
       // cannot rescue it. Say so loudly rather than rendering a blank frame
       // behind a warning that promises a fallback which never happened.
       this.releaseGpuResources();
-      device.destroy();
+      this.releaseDevice(device);
       this.device = null;
       console.error(
         `AsyGL: WebGPU surface configuration failed and cannot fall back to ` +

@@ -18,6 +18,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   WebGPUEngine,
+  PAGE_DEVICE,
   materialsFromLimits,
   requestDevice,
   MATERIAL_STRIDE_BYTES,
@@ -680,6 +681,237 @@ describe("WebGPUEngine.init: the async/sync seam (D0)", () => {
     // The misleading promise must not be made.
     expect(warn).not.toHaveBeenCalled();
     expect(engine.isDelegated).toBe(false);
+  });
+});
+
+describe("one device per page", () => {
+  // A gallery page gives each image an iframe, and same-origin iframes share a renderer
+  // process: a device per frame is a device per image on one GPU client. The WebGL half
+  // of this engine has always shared its context across those frames (`initGL` caches it
+  // on the top document); WebGPU now does the same for its device.
+
+  let savedWindow: PropertyDescriptor | undefined;
+
+  /** Install the document that the frames of one page share state through. */
+  function sharedPage(scope: Record<string, unknown> = {}): Record<string, unknown> {
+    savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    Object.defineProperty(globalThis, "window", {
+      value: { top: { document: scope } },
+      configurable: true,
+      writable: true,
+    });
+    return scope;
+  }
+
+  /** Remove the page: node has no window, and a cross-origin embedder's throws. */
+  function noPage() {
+    savedWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    Reflect.deleteProperty(globalThis, "window");
+  }
+
+  afterEach(() => {
+    if (savedWindow) Object.defineProperty(globalThis, "window", savedWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+    savedWindow = undefined;
+  });
+
+  /** A platform that hands out one device per request, and counts the requests. */
+  function countingPlatform(devices: GPUDevice[]) {
+    let asked = 0;
+    return {
+      gpu: { requestAdapter: async () => ({ requestDevice: async () => devices[asked++] }) },
+      asked: () => asked,
+    };
+  }
+
+  it("gives every frame on a page the device the first one asked for", async () => {
+    sharedPage();
+    const first = fakeDevice();
+    const second = fakeDevice();
+    const platform = countingPlatform([first.device, second.device]);
+    stubGPU(platform.gpu);
+    const one = fakeCanvas(first.device);
+    const two = fakeCanvas(second.device);
+
+    // Started together, on purpose: acquisition is asynchronous, so a cache of the
+    // device rather than of the promise would ask twice.
+    const a = new WebGPUEngine();
+    a.init(one.canvas, false);
+    const b = new WebGPUEngine();
+    b.init(two.canvas, false);
+    await flush();
+    await flush();
+
+    expect(platform.asked()).toBe(1);
+    // One device behind two canvases -- each still with a context of its own, since a
+    // canvas keeps one context for life and presents to the surface it was given.
+    expect(one.configured).toHaveLength(1);
+    expect(two.configured).toHaveLength(1);
+    expect(one.configured[0].device).toBe(first.device);
+    expect(two.configured[0].device).toBe(first.device);
+  });
+
+  it("leaves the page's device to the frames that remain, and releases its own", async () => {
+    sharedPage();
+    const fake = fakeDevice();
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => fake.device }) });
+    const { canvas } = fakeCanvas(fake.device);
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+    const capture = fake.textures.find((t) => t.descriptor.label === "asygl-opaque-capture");
+    expect(capture).toBeDefined();
+
+    engine.dispose();
+
+    // What this engine allocated from the device is always released; the device itself
+    // belongs to the page, and destroying it would take every other image down with it.
+    expect(capture.destroy).toHaveBeenCalled();
+    expect(fake.device.destroy).not.toHaveBeenCalled();
+  });
+
+  it("asks again where there is no page to share one through", async () => {
+    noPage();
+    const first = fakeDevice();
+    const second = fakeDevice();
+    const platform = countingPlatform([first.device, second.device]);
+    stubGPU(platform.gpu);
+
+    const a = new WebGPUEngine();
+    a.init(fakeCanvas(first.device).canvas, false);
+    const b = new WebGPUEngine();
+    b.init(fakeCanvas(second.device).canvas, false);
+    await flush();
+    await flush();
+
+    expect(platform.asked()).toBe(2);
+
+    // A device held outright is still destroyed when its engine goes away.
+    a.dispose();
+    expect(first.device.destroy).toHaveBeenCalled();
+    expect(second.device.destroy).not.toHaveBeenCalled();
+  });
+
+  it("lets the next frame try again after one was refused", async () => {
+    const scope = sharedPage();
+    let asked = 0;
+    const later = fakeDevice();
+    stubGPU({
+      requestAdapter: async () => ({
+        requestDevice: async () => {
+          if (++asked === 1) throw new Error("vkCreateDevice failed");
+          return later.device;
+        },
+      }),
+    });
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const a = new WebGPUEngine();
+    a.init(fakeCanvas(null).canvas, false);
+    await flush();
+
+    // The refusal is this frame's to bear: it falls back, and the page is left free to
+    // try again rather than carrying one failure to every image after it.
+    expect(WebGLEngine.prototype.init).toHaveBeenCalled();
+    expect(scope[PAGE_DEVICE]).toBeUndefined();
+    expect(warn.mock.calls.filter((call) => /unavailable/.test(String(call[0])))).toHaveLength(1);
+
+    const b = fakeCanvas(later.device);
+    const retry = new WebGPUEngine();
+    retry.init(b.canvas, false);
+    await flush();
+    await flush();
+
+    expect(asked).toBe(2);
+    expect(b.configured).toHaveLength(1);
+    expect(b.configured[0].device).toBe(later.device);
+  });
+
+  it("forgets a device the platform loses, so the next frame asks afresh", async () => {
+    const scope = sharedPage();
+    let asked = 0;
+    let lose!: (info: unknown) => void;
+    const lost = new Promise<unknown>((resolve) => (lose = resolve));
+    const first = fakeDevice();
+    const second = fakeDevice();
+    first.device.lost = lost;
+    stubGPU({
+      requestAdapter: async () => ({
+        requestDevice: async () => (++asked === 1 ? first.device : second.device),
+      }),
+    });
+
+    const a = new WebGPUEngine();
+    a.init(fakeCanvas(first.device).canvas, false);
+    await flush();
+    expect(scope[PAGE_DEVICE]).toBeDefined();
+
+    // Loss is what memory pressure brings to a page of images. Left cached it would be
+    // handed to every image after it, so the page forgets it and the next frame asks.
+    lose({});
+    await flush();
+    expect(scope[PAGE_DEVICE]).toBeUndefined();
+
+    const b = fakeCanvas(second.device);
+    const retry = new WebGPUEngine();
+    retry.init(b.canvas, false);
+    await flush();
+    await flush();
+
+    expect(asked).toBe(2);
+    expect(b.configured).toHaveLength(1);
+    expect(b.configured[0].device).toBe(second.device);
+  });
+
+  it("forgets a device whose loss cannot be reported", async () => {
+    const scope = sharedPage();
+    let asked = 0;
+    const first = fakeDevice();
+    const second = fakeDevice();
+    // Not a loss the spec describes -- `lost` resolves. What matters is that a page which
+    // cannot be told about a device does not go on handing it to the frames after it.
+    first.device.lost = Promise.reject(new Error("loss unreportable"));
+    stubGPU({
+      requestAdapter: async () => ({
+        requestDevice: async () => (++asked === 1 ? first.device : second.device),
+      }),
+    });
+
+    const a = new WebGPUEngine();
+    a.init(fakeCanvas(first.device).canvas, false);
+    // Cached before the first await: that is what lets frames started together share one.
+    expect(scope[PAGE_DEVICE]).toBeDefined();
+
+    await flush();
+    expect(scope[PAGE_DEVICE]).toBeUndefined();
+
+    const b = fakeCanvas(second.device);
+    const retry = new WebGPUEngine();
+    retry.init(b.canvas, false);
+    await flush();
+    await flush();
+
+    expect(asked).toBe(2);
+    expect(b.configured[0].device).toBe(second.device);
+  });
+
+  it("keeps WebGPU where the page's document will not take the device", async () => {
+    // Sealed, so the page cannot hold the promise: that is a failed cache, not a failed
+    // platform, and the frame draws with a device of its own rather than fall back.
+    const scope = Object.freeze({}) as Record<string, unknown>;
+    sharedPage(scope);
+    const fake = fakeDevice();
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => fake.device }) });
+    const { canvas } = fakeCanvas(fake.device);
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+    await flush();
+
+    expect(scope[PAGE_DEVICE]).toBeUndefined();
+    expect(WebGLEngine.prototype.init).not.toHaveBeenCalled();
   });
 });
 
