@@ -82,7 +82,7 @@ import {
   setDrawScene as setInputDrawScene,
 } from "./dom/input";
 import {
-  setContext,
+  setEngineReady,
   compositeEmbedding,
   setRenderer as setCanvasRenderer,
 } from "./dom/canvas";
@@ -178,7 +178,14 @@ export function webGLStart() {
   renderer = createRenderer();
   renderer.init(W.canvas, alpha);
 
-  if (W.embedded) setContext(W.canvas.getContext("2d"));
+  // An embedded page composites onto this canvas with 2D -- but only the WebGL
+  // engine needs that, because it draws offscreen into a context shared across a
+  // page's frames. WebGPU presents to the canvas it was given, and a canvas keeps
+  // one context type for life, so claiming this element for 2D up front is what
+  // leaves WebGPU with nothing: acquisition is asynchronous, 2D would win, and
+  // `getContext("webgpu")` would return null forever after. dom/canvas.ts takes the
+  // context lazily instead, once there is something to composite -- by which time a
+  // canvas that belongs to WebGPU simply will not give one.
 
   // Inject the engine + this frame function into the core/dom layers.
   setBatchRenderer(renderer);
@@ -236,7 +243,10 @@ export function webGLStart() {
   // engine first becomes able to draw, whether that is the device resolving or
   // the WebGL delegate taking over. Registered last so that even a synchronous
   // fire lands after all of the setup above.
-  renderer.onReady?.(() => redrawScene());
+  renderer.onReady?.(() => {
+    setEngineReady();
+    redrawScene();
+  });
 
   home();
   requestAnimationFrame(animate);

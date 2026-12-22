@@ -32,20 +32,39 @@ export function setCanvas() {
   setArcballFactor(1 + (8 * Math.hypot(W.viewportMargin[0], W.viewportMargin[1])) / size2);
 }
 
-// 2D context for copying the embedded engine surface (set by the
-// orchestrator from W.canvas.getContext("2d"), as before).
-let context: CanvasRenderingContext2D;
-export function setContext(ctx: CanvasRenderingContext2D) {
-  context = ctx;
+// True once the engine has said it can draw: before that a frame is a no-op and
+// there is nothing to composite, which matters because asking the visible canvas
+// for a 2D context too early would settle who owns it for good.
+let engineReady = false;
+export function setEngineReady() {
+  engineReady = true;
 }
+
+/** The visible canvas's 2D context, taken the first time something needs to be
+ *  drawn onto it -- or `null`, when the canvas belongs to an engine that presents to
+ *  it directly. A canvas hands out exactly one context type for its whole life, so
+ *  this is asked once and remembered either way. */
+let context: CanvasRenderingContext2D | null = null;
+let contextAsked = false;
 export function getContext() {
+  if (!contextAsked) {
+    contextAsked = true;
+    context = W.canvas.getContext("2d");
+  }
   return context;
 }
 
-// Composite the engine's canvas surface onto the visible 2D canvas
+/** Copy the engine's surface onto the visible canvas.
+ *
+ *  Only an engine that draws offscreen needs this: the WebGL one shares a context
+ *  across a page's frames and renders into a canvas of its own. An engine that
+ *  presents to `W.canvas` has already put the picture there, and asking that element
+ *  for a 2D context to copy onto would take it away -- which is why this looks the
+ *  context up rather than being handed one. */
 export function compositeEmbedding() {
-  if (W.embedded) {
-    context.clearRect(0, 0, W.canvasWidth, W.canvasHeight);
-    context.drawImage(renderer.canvas, 0, 0);
-  }
+  if (!W.embedded || !engineReady) return;
+  const target = getContext();
+  if (!target) return;
+  target.clearRect(0, 0, W.canvasWidth, W.canvasHeight);
+  target.drawImage(renderer.canvas, 0, 0);
 }
