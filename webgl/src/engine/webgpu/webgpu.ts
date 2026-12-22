@@ -181,6 +181,18 @@ export async function requestDevice(adapter: GPUAdapter): Promise<GPUDevice> {
   }
 }
 
+/** The canvas would not hand out a WebGPU context -- as opposed to handing one out
+ *  and then refusing to be configured with it.
+ *
+ *  Worth distinguishing, because the two are opposite in every way that matters:
+ *  nothing has been taken from the canvas in the first case, so another engine can
+ *  still have it, while the second leaves it committed to WebGPU for life. */
+class NoSurfaceContext extends Error {
+  constructor() {
+    super("this canvas will not give a WebGPU context");
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Surface configuration
 // ---------------------------------------------------------------------------
@@ -1728,6 +1740,16 @@ export class WebGPUEngine implements Renderer {
     try {
       this.configureSurface(device);
     } catch (error) {
+      if (error instanceof NoSurfaceContext) {
+        // Nothing was claimed, so this is the recoverable kind of failure after
+        // all: release the device and let WebGL have the canvas. A page that
+        // cannot get WebGPU should still draw.
+        this.releaseGpuResources();
+        device.destroy();
+        this.device = null;
+        this.fallbackToWebGL(error);
+        return;
+      }
       // Unrecoverable: the canvas is claimed but unusable, and the D0 fallback
       // cannot rescue it. Say so loudly rather than rendering a blank frame
       // behind a warning that promises a fallback which never happened.
@@ -2008,12 +2030,15 @@ export class WebGPUEngine implements Renderer {
   }
 
   private configureSurface(device: GPUDevice): void {
-    // Claims the canvas for life: mark it before the call, because even a
-    // failure here (or inside configure) leaves the canvas unusable for the
-    // WebGL delegate. See `canvasClaimed`.
-    this.canvasClaimed = true;
+    // Ask first, claim second. A canvas that hands back no context was never taken
+    // from anyone -- the commonest reason is a page reusing one element across
+    // engines, so it already carries the *other* kind -- and the delegate can then
+    // still draw on it, which is exactly what it should do. Only once a context
+    // exists is the claim real: after that, `configure()` failing still leaves this
+    // canvas committed to WebGPU for life.
     const context = this.canvas.getContext("webgpu");
-    if (!context) throw new Error("canvas has no WebGPU context");
+    if (!context) throw new NoSurfaceContext();
+    this.canvasClaimed = true;
     context.configure({
       device,
       format: this.surfaceFormat,
@@ -2085,7 +2110,20 @@ export class WebGPUEngine implements Renderer {
     const detail = reason instanceof Error ? reason.message : String(reason);
     console.warn(`AsyGL: WebGPU unavailable (${detail}); falling back to 'webgl'.`);
     const delegate = new WebGLEngine();
-    delegate.init(this.canvas, this.alpha);
+    try {
+      delegate.init(this.canvas, this.alpha);
+    } catch (error) {
+      // Neither engine can have the canvas, which means it already belongs to
+      // something else -- a 2D context, most likely. Nothing can draw on it, and
+      // the throw would otherwise vanish into the caller's empty catch, so say
+      // what happened instead of leaving a blank page and no explanation.
+      console.error(
+        `AsyGL: this canvas will not give either a WebGPU or a WebGL context, so ` +
+          `nothing can draw on it; it already has one of another kind ` +
+          `(${error instanceof Error ? error.message : String(error)}).`
+      );
+      return;
+    }
     this.delegate = delegate;
     // IBL maps that were queued while acquisition was in flight belong to the
     // delegate now. Flushed before notifyReady for the same reason as on the

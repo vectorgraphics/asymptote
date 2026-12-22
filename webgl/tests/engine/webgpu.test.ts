@@ -980,6 +980,53 @@ describe("WebGPUEngine: programs and buffers at init", () => {
     expect(bindGroups[0].descriptor.entries).toHaveLength(8);
   });
 
+  it("hands the canvas to WebGL when it will not give a WebGPU context", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { device } = fakeDevice();
+    // A canvas that already belongs to another engine -- a page reusing one element
+    // across them -- hands back no WebGPU context and gives up nothing in return,
+    // so the delegate can still have it. Refusing to draw here is what used to turn
+    // that into a blank page.
+    const canvas: any = { width: 100, height: 50, getContext: () => null };
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    expect(WebGLEngine.prototype.init).toHaveBeenCalledWith(canvas, false);
+    expect(engine.isDelegated).toBe(true);
+    // The half-built WebGPU device is released rather than leaked.
+    expect(device.destroy).toHaveBeenCalled();
+    expect(warn.mock.calls.some((call) => /falling back to 'webgl'/.test(String(call[0])))).toBe(
+      true
+    );
+  });
+
+  it("says so when the delegate cannot have the canvas either", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(WebGLEngine.prototype.init).mockImplementationOnce(() => {
+      throw new Error("no context of that kind");
+    });
+    const { device } = fakeDevice();
+    const canvas: any = { width: 100, height: 50, getContext: () => null };
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    // Neither engine can draw on it, which means the element already carries a
+    // context of some other kind. That has to be said out loud: the throw would
+    // otherwise land in a catch that does nothing with it.
+    expect(engine.isDelegated).toBe(false);
+    expect(error.mock.calls.some((call) => /will not give either/.test(String(call[0])))).toBe(
+      true
+    );
+    expect(warn).toHaveBeenCalled();
+  });
+
   it("falls back to WebGL when program creation fails", async () => {
     // A device that cannot compile these modules cannot render through them
     // either, so the D0 fallback is the right answer here too.
