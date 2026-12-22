@@ -817,7 +817,6 @@ describe("WebGPUEngine before the device resolves", () => {
     engine.init(canvas, false);
 
     expect(() => {
-      engine.resize(10, 10);
       engine.setViewport();
       engine.beginFrame();
       engine.setCamera(null, null, null);

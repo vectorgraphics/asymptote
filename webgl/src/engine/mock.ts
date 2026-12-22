@@ -49,7 +49,6 @@ export interface DrawBatchRecord {
 export interface LogEntry {
   op:
     | "init"
-    | "resize"
     | "setViewport"
     | "beginFrame"
     | "setCamera"
@@ -112,10 +111,6 @@ export class MockRenderer implements Renderer {
   // -- Renderer ------------------------------------------------------------
   init(_canvas: HTMLCanvasElement, _alpha: boolean): void {
     this.log.push({ op: "init" });
-  }
-
-  resize(width: number, height: number): void {
-    this.log.push({ op: "resize", width, height });
   }
 
   setViewport(): void {

@@ -246,11 +246,6 @@ export class WebGLEngine implements Renderer {
   // -------------------------------------------------------------------
   // Renderer
   // -------------------------------------------------------------------
-  resize(width: number, height: number): void {
-    this.canvas.width = width;
-    this.canvas.height = height;
-  }
-
   setViewport(): void {
     this.gl.viewportWidth = W.canvasWidth;
     this.gl.viewportHeight = W.canvasHeight;

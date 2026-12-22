@@ -571,16 +571,17 @@ describe("the capture attachment", () => {
     expect(h.fake.passes[0].descriptor.colorAttachments[1].storeOp).toBe("store");
   });
 
-  it("is rebuilt at the new size on resize, and the old one released", async () => {
+  it("is rebuilt when the canvas moves, and the old one released", async () => {
     const h = await acquiredEngine(100, 50);
     h.engine.beginFrame();
     const first = captureTextures(h)[0];
     expect(Array.from(first.descriptor.size)).toEqual([100, 50]);
 
-    h.engine.present();
+    // Core sizes the element itself and reports nothing, so this is what a window
+    // resize looks like from here: the element moves, and the next frame notices.
     h.canvas.width = 240;
     h.canvas.height = 120;
-    h.engine.resize(240, 120);
+    h.engine.beginFrame();
 
     const all = captureTextures(h);
     expect(all).toHaveLength(2);
@@ -589,18 +590,17 @@ describe("the capture attachment", () => {
     expect(first.destroy).toHaveBeenCalled();
   });
 
-  it("allocates nothing when told a size the attachments are already at", async () => {
-    // Every frame of an interaction reports the pane's size, which has not moved. A
-    // rebuild paid for each of them is paid for again: the capture above, the depth
-    // attachment beside it, and the OIT pass target for a transparent scene -- each
-    // allocated and destroyed once more for nothing.
+  it("allocates nothing across frames while the canvas stands still", async () => {
+    // Every frame of an interaction opens on a canvas that has not moved. A rebuild
+    // paid for each of them is paid for again: the capture, the depth attachment beside
+    // it, and the OIT pass target for a transparent scene -- each allocated and
+    // destroyed once more for nothing.
     const h = await acquiredEngine(100, 50);
     h.engine.beginFrame();
     h.engine.present();
     const before = h.fake.textures.length;
 
     for (let i = 0; i < 3; i++) {
-      h.engine.resize(100, 50);
       h.engine.beginFrame();
       h.engine.present();
     }

@@ -538,35 +538,10 @@ export class WebGPUEngine implements Renderer {
     for (const callback of callbacks) callback();
   }
 
-  /** Resize the surface, and with it every attachment sized from it.
-   *
-   *  Repeating a size has to cost nothing. Assigning a canvas's width or height resets
-   *  its drawing buffer, and the rebuild that follows destroys and recreates every
-   *  attachment whose size comes from it -- the opaque capture alone is sixteen bytes a
-   *  pixel.
-   *
-   *  Staleness is therefore measured against the attachments rather than against the
-   *  last call: core resizes the element itself and says nothing, so a canvas that moved
-   *  still has to rebuild even where the numbers this was handed did not. */
-  resize(width: number, height: number): void {
-    if (this.delegate) {
-      this.delegate.resize(width, height);
-      return;
-    }
-    if (!this.ready) return;
-    const moved = this.surface.width !== width || this.surface.height !== height;
-    if (!moved && !this.canvasResized()) return;
-    if (moved) {
-      this.surface.width = width;
-      this.surface.height = height;
-    }
-    this.rebuildCanvasAttachments();
-  }
-
-  /** Has the backing store moved since the attachments were built for it? Core
-   *  resizes the canvas element itself -- on a window resize, and from `setCanvas()` on
-   *  an embedded page -- and tells no engine about it, so this is checked rather than
-   *  assumed. */
+  /** Has the backing store moved since the attachments were built for it? Core sizes
+   *  the canvas element itself -- on a window resize, and from `setCanvas()` on an
+   *  embedded page -- and tells no engine about it, so this is checked at the head of
+   *  every frame rather than assumed. */
   private canvasResized(): boolean {
     return (
       this.surface.width !== this.attachmentWidth ||
@@ -583,9 +558,10 @@ export class WebGPUEngine implements Renderer {
    *  this pixel" sentinel. Transparency would then composite with no depth test at all
    *  across that region of the screen.
    *
-   *  Called from `resize()`, and from `beginFrame()` when the canvas changed underneath
-   *  us -- see there for why that happens without being reported. */
-  private rebuildCanvasAttachments(): void{
+   *  Called from `beginFrame()` when the canvas changed underneath us -- which is how
+   *  a window resize reaches an engine at all, since core sizes the element itself and
+   *  reports nothing. */
+  private rebuildCanvasAttachments(): void {
     if (!this.ready || !this.device) return;
     this.attachmentWidth = Math.max(1, this.surface.width);
     this.attachmentHeight = Math.max(1, this.surface.height);

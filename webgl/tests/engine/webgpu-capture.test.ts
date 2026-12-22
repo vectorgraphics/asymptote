@@ -627,15 +627,20 @@ describe("WebGPUEngine: the capture probe during acquisition", () => {
   });
 
   it("refuses to rebuild the attachment once the device has rejected the format", async () => {
-    // 12 assigned this check to the phase that gives the capture a writer, and the
-    // probe resolves after the first configuration -- so what it can gate is every
-    // rebuild. A resize must not hand a later pass an attachment the device told us
-    // it cannot render into; 1 wants that said loudly, not allocated around.
+    // The probe resolves after the first configuration, so what it can gate is every
+    // rebuild: a canvas that moved must not hand a later pass an attachment the device
+    // told us it cannot render into. That has to be said loudly, not allocated around.
     const fake = engineFakeDevice({ queuedError: { message: "not color renderable" } });
-    const engine = await acquiredEngine(fake.device);
+    stubGlobals({ requestAdapter: async () => ({ requestDevice: async () => fake.device }) });
+    const canvas: any = fakeCanvas();
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    for (let i = 0; i < 10 && engine.captureProbe === null; ++i) await flush();
     expect(engine.captureProbe?.supported).toBe(false);
 
-    expect(() => engine.resize(200, 100)).toThrow(/rgba32float/);
+    canvas.width = 200;
+    canvas.height = 100;
+    expect(() => engine.beginFrame()).toThrow(/rgba32float/);
   });
 
   it("a rejected probe does not stop the engine, nor fall back to WebGL", async () => {
