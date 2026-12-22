@@ -298,8 +298,10 @@ export class WebGPUEngine implements Renderer {
     exactTransparency: false,
   };
 
-  /** The surface we render to; assigned by `init()`. */
-  canvas: HTMLCanvasElement;
+  /** The element this engine was handed -- its surface, and the one whose size
+   *  every attachment is built from. What an embedding page should composite is not
+   *  always this: see {@link WebGPUEngine.canvas}. */
+  private surface: HTMLCanvasElement;
 
   private alpha = false;
   /** True once a device is owned and the surface is configured. */
@@ -483,8 +485,20 @@ export class WebGPUEngine implements Renderer {
   // -------------------------------------------------------------------
   // Renderer lifecycle
   // -------------------------------------------------------------------
+  /** The canvas holding this frame's picture -- the surface, unless acquisition
+   *  failed and a WebGL delegate took over.
+   *
+   *  The delegate renders into an offscreen canvas of its own, shared across the
+   *  frames of an embedded page, because a WebGL context is a scarce resource worth
+   *  sharing. An embedding page composites `canvas` onto its visible element, so it
+   *  has to be told about that switch: reporting the surface instead would copy an
+   *  element nothing ever drew on, and the picture would never appear. */
+  get canvas(): HTMLCanvasElement {
+    return this.delegate ? this.delegate.canvas : this.surface;
+  }
+
   init(canvas: HTMLCanvasElement, alpha: boolean): void {
-    this.canvas = canvas;
+    this.surface = canvas;
     this.alpha = alpha;
     // Fire and forget: see D0 above. The trailing catch is the last line of
     // defense -- `acquireDevice` routes every failure it can identify to the
@@ -530,8 +544,8 @@ export class WebGPUEngine implements Renderer {
       return;
     }
     if (!this.ready) return;
-    this.canvas.width = width;
-    this.canvas.height = height;
+    this.surface.width = width;
+    this.surface.height = height;
     this.rebuildCanvasAttachments();
   }
 
@@ -540,8 +554,8 @@ export class WebGPUEngine implements Renderer {
    *  path calls `resize()`, so this is checked rather than assumed. */
   private canvasResized(): boolean {
     return (
-      this.canvas.width !== this.attachmentWidth ||
-      this.canvas.height !== this.attachmentHeight
+      this.surface.width !== this.attachmentWidth ||
+      this.surface.height !== this.attachmentHeight
     );
   }
 
@@ -558,8 +572,8 @@ export class WebGPUEngine implements Renderer {
    *  us -- see there for why that happens without being reported. */
   private rebuildCanvasAttachments(): void{
     if (!this.ready || !this.device) return;
-    this.attachmentWidth = Math.max(1, this.canvas.width);
-    this.attachmentHeight = Math.max(1, this.canvas.height);
+    this.attachmentWidth = Math.max(1, this.surface.width);
+    this.attachmentHeight = Math.max(1, this.surface.height);
     this.createDepthView();
     this.createCaptureView();
     // The OIT buffers are sized from the canvas too, and rebuilding them means
@@ -587,8 +601,8 @@ export class WebGPUEngine implements Renderer {
     const width = Math.max(1, Math.round(W.canvasWidth));
     const height = Math.max(1, Math.round(W.canvasHeight));
     this.viewportRect = {
-      x: Math.round(0.5 * (this.canvas.width - width)),
-      y: Math.round(0.5 * (this.canvas.height - height)),
+      x: Math.round(0.5 * (this.surface.width - width)),
+      y: Math.round(0.5 * (this.surface.height - height)),
       width,
       height,
     };
@@ -789,7 +803,7 @@ export class WebGPUEngine implements Renderer {
   private applyPassState(): void {
     const rect = this.viewportRect;
     this.pass.setViewport(rect.x, rect.y, rect.width, rect.height, 0, 1);
-    this.pass.setScissorRect(0, 0, this.canvas.width, this.canvas.height);
+    this.pass.setScissorRect(0, 0, this.surface.width, this.surface.height);
   }
 
   /** Close the pass that is open, if any.
@@ -1350,8 +1364,8 @@ export class WebGPUEngine implements Renderer {
     if (!this.oit) {
       this.oit = new OITBuffers(
         device,
-        Math.max(1, this.canvas.width),
-        Math.max(1, this.canvas.height)
+        Math.max(1, this.surface.width),
+        Math.max(1, this.surface.height)
       );
     }
     // The store pipeline needs the frame's own vertex module and scene layout: it
@@ -1397,7 +1411,7 @@ export class WebGPUEngine implements Renderer {
     this.oitPassTarget?.destroy();
     this.oitPassTarget = device.createTexture({
       label: "asygl-oit-pass-target",
-      size: [Math.max(1, this.canvas.width), Math.max(1, this.canvas.height)],
+      size: [Math.max(1, this.surface.width), Math.max(1, this.surface.height)],
       format: OIT_PASS_TARGET_FORMAT,
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
     });
@@ -2036,7 +2050,7 @@ export class WebGPUEngine implements Renderer {
     // still draw on it, which is exactly what it should do. Only once a context
     // exists is the claim real: after that, `configure()` failing still leaves this
     // canvas committed to WebGPU for life.
-    const context = this.canvas.getContext("webgpu");
+    const context = this.surface.getContext("webgpu");
     if (!context) throw new NoSurfaceContext();
     this.canvasClaimed = true;
     context.configure({
@@ -2049,16 +2063,16 @@ export class WebGPUEngine implements Renderer {
     // `rebuildCanvasAttachments()` cannot be called here, and without this the first
     // frame would see a size it does not recognise and rebuild what acquisition just
     // built.
-    this.attachmentWidth = Math.max(1, this.canvas.width);
-    this.attachmentHeight = Math.max(1, this.canvas.height);
+    this.attachmentWidth = Math.max(1, this.surface.width);
+    this.attachmentHeight = Math.max(1, this.surface.height);
     this.createDepthView();
     this.createCaptureView();
   }
 
   /** (Re)create the depth-stencil attachment at the canvas's current size. */
   private createDepthView(): void {
-    const width = Math.max(1, this.canvas.width);
-    const height = Math.max(1, this.canvas.height);
+    const width = Math.max(1, this.surface.width);
+    const height = Math.max(1, this.surface.height);
     this.depthTexture?.destroy();
     this.depthTexture = this.device.createTexture({
       size: [width, height],
@@ -2092,8 +2106,8 @@ export class WebGPUEngine implements Renderer {
           `precision and there is no cheaper format to fall back to.`
       );
     }
-    const width = Math.max(1, this.canvas.width);
-    const height = Math.max(1, this.canvas.height);
+    const width = Math.max(1, this.surface.width);
+    const height = Math.max(1, this.surface.height);
     this.captureTexture?.destroy();
     this.captureTexture = this.device.createTexture({
       label: "asygl-opaque-capture",
@@ -2111,7 +2125,7 @@ export class WebGPUEngine implements Renderer {
     console.warn(`AsyGL: WebGPU unavailable (${detail}); falling back to 'webgl'.`);
     const delegate = new WebGLEngine();
     try {
-      delegate.init(this.canvas, this.alpha);
+      delegate.init(this.surface, this.alpha);
     } catch (error) {
       // Neither engine can have the canvas, which means it already belongs to
       // something else -- a 2D context, most likely. Nothing can draw on it, and

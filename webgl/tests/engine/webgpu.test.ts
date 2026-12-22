@@ -1003,6 +1003,29 @@ describe("WebGPUEngine: programs and buffers at init", () => {
     );
   });
 
+  it("reports the delegate's canvas once one has taken over", async () => {
+    // An embedded page composites whatever `renderer.canvas` names onto its visible
+    // element. The delegate draws into an offscreen canvas of its own, so reporting
+    // the surface instead would copy an element nothing ever drew on -- a blank
+    // picture, with no error anywhere to say why.
+    const offscreen = { marker: "offscreen" } as unknown as HTMLCanvasElement;
+    vi.mocked(WebGLEngine.prototype.init).mockImplementation(function (this: any) {
+      this.canvas = offscreen;
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { device } = fakeDevice();
+    const canvas: any = { width: 100, height: 50, getContext: () => null };
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    const engine = new WebGPUEngine();
+    engine.init(canvas, false);
+    await flush();
+
+    expect(engine.isDelegated).toBe(true);
+    expect(engine.canvas).toBe(offscreen);
+    expect(engine.canvas).not.toBe(canvas);
+  });
+
   it("says so when the delegate cannot have the canvas either", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
