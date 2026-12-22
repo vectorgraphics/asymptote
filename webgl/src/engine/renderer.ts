@@ -128,6 +128,13 @@ export interface Renderer {
    *  ever replaces them, so the canvas is never painted at all. */
   onReady?(callback: () => void): void;
 
+  /** Report a new surface size.
+   *
+   *  An engine may also find out on its own: the canvas element is resized directly by
+   *  core, and an engine that owns attachments sized from it can compare against those
+   *  when its next frame opens. So this is a way to say something the engine could
+   *  otherwise miss, not the only route by which it hears about a size -- and repeating
+   *  a size an engine is already at has to cost it nothing. */
   resize(width: number, height: number): void;
   /** Position the viewport/scissor (engine-internal; called at the same
    *  points the legacy code set the viewport). */

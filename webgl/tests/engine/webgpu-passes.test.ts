@@ -386,6 +386,10 @@ async function acquiredEngine(width = 100, height = 50): Promise<Harness> {
 const captureTextures = (h: Harness) =>
   h.fake.textures.filter((t) => t.descriptor.label === "asygl-opaque-capture");
 
+/** The count/store passes' attachment, canvas-sized like the capture. */
+const passTargets = (h: Harness) =>
+  h.fake.textures.filter((t) => t.descriptor.label === "asygl-oit-pass-target");
+
 /** The pipeline label `drawBatch` selected. */
 const selectedLabel = (pass: FakePass) => pass.pipelines[0]?.descriptor?.label;
 
@@ -585,6 +589,26 @@ describe("the capture attachment", () => {
     expect(first.destroy).toHaveBeenCalled();
   });
 
+  it("allocates nothing when told a size the attachments are already at", async () => {
+    // Every frame of an interaction reports the pane's size, which has not moved. A
+    // rebuild paid for each of them is paid for again: the capture above, the depth
+    // attachment beside it, and the OIT pass target for a transparent scene -- each
+    // allocated and destroyed once more for nothing.
+    const h = await acquiredEngine(100, 50);
+    h.engine.beginFrame();
+    h.engine.present();
+    const before = h.fake.textures.length;
+
+    for (let i = 0; i < 3; i++) {
+      h.engine.resize(100, 50);
+      h.engine.beginFrame();
+      h.engine.present();
+    }
+
+    expect(h.fake.textures).toHaveLength(before);
+    expect(captureTextures(h)).toHaveLength(1);
+  });
+
   it("is destroyed on dispose()", async () => {
     const h = await acquiredEngine();
     h.engine.beginFrame();
@@ -605,10 +629,9 @@ describe("the capture attachment", () => {
   });
 
   it("is rebuilt when the canvas changes size without being reported", async () => {
-    // Core resizes the canvas element directly on a window resize (core/camera.ts) and
-    // `renderer.resize()` -- the only notification there is -- is called from the
-    // embedded path alone. On any other page the engine hears nothing, and since the
-    // surface follows the canvas by itself, every attachment it owns would be left at
+    // Core resizes the canvas element directly (core/camera.ts) and tells no engine
+    // about it, so the engine learns of a change here rather than being notified. Since
+    // the surface follows the canvas by itself, every attachment it owns would be left at
     // the old size: blend samples the capture at integer screen coordinates, an
     // out-of-range `textureLoad` reads as zero alpha, and zero is this engine's "nothing
     // opaque here" -- so transparency would composite over opaque geometry with no depth
@@ -1213,6 +1236,24 @@ describe("the two submissions of a transparent frame", () => {
 
     expect(stagingCopies(h)).toHaveLength(1);
   });
+
+  it("stands the transparency passes up once, not once per frame", async () => {
+    // Every frame that enters the window asks for them, and the stand-up ends by
+    // recreating a canvas-sized texture and rebuilding the bind groups around it.
+    // Repeated per frame that is an allocation and a free per frame for a scene whose
+    // canvas has not moved -- which is every frame of an interaction.
+    const h = await acquiredEngine();
+    setFeedback(h, 0, 100);
+    await transparentFrame(h);
+
+    const targets = passTargets(h);
+    expect(targets).toHaveLength(1);
+
+    await transparentFrame(h);
+
+    expect(passTargets(h)).toHaveLength(1);
+    expect(targets[0].destroy).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1289,8 +1330,8 @@ describe("a frame that cannot be composited", () => {
     h.fake.maps.held = true;
 
     const frame = openTransparentFrame(h);
-    // Core resizes the element directly on a window resize, and only the embedded
-    // path calls `resize()`, so the engine learns of it here rather than being told.
+    // Core resizes the element itself on a window resize, so the engine learns of the
+    // change here rather than being told.
     h.canvas.width = 200;
     h.canvas.height = 100;
     h.fake.maps.release();

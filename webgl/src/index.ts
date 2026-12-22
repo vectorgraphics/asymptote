@@ -133,7 +133,9 @@ export async function drawScene() {
 }
 
 async function drawFrame() {
-  if (W.embedded) renderer.resize(W.canvasWidth, W.canvasHeight);
+  // No size report here: core sizes the canvas element itself (core/camera.ts, via
+  // `setCanvas()`), and an engine that owns attachments sized from it notices a canvas
+  // that moved at the head of its own frame.
   renderer.setViewport();
   renderer.beginFrame();
 

@@ -538,20 +538,35 @@ export class WebGPUEngine implements Renderer {
     for (const callback of callbacks) callback();
   }
 
+  /** Resize the surface, and with it every attachment sized from it.
+   *
+   *  Repeating a size has to cost nothing. Assigning a canvas's width or height resets
+   *  its drawing buffer, and the rebuild that follows destroys and recreates every
+   *  attachment whose size comes from it -- the opaque capture alone is sixteen bytes a
+   *  pixel.
+   *
+   *  Staleness is therefore measured against the attachments rather than against the
+   *  last call: core resizes the element itself and says nothing, so a canvas that moved
+   *  still has to rebuild even where the numbers this was handed did not. */
   resize(width: number, height: number): void {
     if (this.delegate) {
       this.delegate.resize(width, height);
       return;
     }
     if (!this.ready) return;
-    this.surface.width = width;
-    this.surface.height = height;
+    const moved = this.surface.width !== width || this.surface.height !== height;
+    if (!moved && !this.canvasResized()) return;
+    if (moved) {
+      this.surface.width = width;
+      this.surface.height = height;
+    }
     this.rebuildCanvasAttachments();
   }
 
   /** Has the backing store moved since the attachments were built for it? Core
-   *  resizes the canvas element directly on a window resize, and only the embedded
-   *  path calls `resize()`, so this is checked rather than assumed. */
+   *  resizes the canvas element itself -- on a window resize, and from `setCanvas()` on
+   *  an embedded page -- and tells no engine about it, so this is checked rather than
+   *  assumed. */
   private canvasResized(): boolean {
     return (
       this.surface.width !== this.attachmentWidth ||
@@ -1352,10 +1367,17 @@ export class WebGPUEngine implements Renderer {
    * scene should pay nothing for a feature it never enters, which is the same
    * reasoning that keeps `fragmentBuffer`/`depthBuffer` unallocated until a scene
    * asks for one.
-   */
+   *
+   * Standing up happens once. What follows the guards recreates a canvas-sized texture
+   * and the bind groups around it, and this is called on every frame that enters the
+   * window; once the set exists, `rebuildCanvasAttachments()` is what keeps it in step
+   * with the canvas instead. */
   private ensureOIT(): void {
     const device = this.device;
     if (!device || !this.cameraBuffer) return;
+    // The pass target is created last below, so its presence says the buffers, the
+    // pipelines and the bind groups came with it.
+    if (this.oit && this.oitPassTarget && !this.canvasResized()) return;
     if (!this.oitPipelines) {
       // One geometry, derived from the device, baked into both modules and used
       // for every dispatch -- see createOITShaders.
