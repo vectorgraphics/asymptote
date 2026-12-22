@@ -20,8 +20,8 @@
 // ---------------------------------------------------------------------------
 // `fragment.glsl` flips the normal on back faces using `gl_FrontFacing`. WGSL
 // has **no** `@builtin(front_face)`, so instead: `cullMode: "none"` on every
-// pipeline plus a flip derived from the
-// sign of `dot(normal, viewDirection)` in the fragment stage. That needs no
+// pipeline plus a flip derived from the sign of `dot(normal, viewDirection)` in
+// the fragment stage. That needs no
 // per-batch "is this double-sided" knowledge, which core does not carry.
 // The flip therefore lives in fragment.wgsl, not here.
 //

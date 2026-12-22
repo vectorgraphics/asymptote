@@ -411,7 +411,7 @@ describe("createShaders: modules, layout, and the pipeline variants", () => {
   });
 
   it("makes the points buffers instance-step and every lit buffer vertex-step", () => {
-    // Option (a) for points-as-quads: attributes must advance once per *point*
+    // Points rasterize as quads: attributes must advance once per *point*
     // while `@builtin(vertex_index)` runs 0..5 to pick the quad corner, so the
     // points pipeline is the only one with `stepMode: "instance"`.
     const { device, pipelines } = fakeDevice();

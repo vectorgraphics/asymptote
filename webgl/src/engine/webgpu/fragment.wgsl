@@ -18,8 +18,8 @@
 // Front-facing normals
 // ---------------------------------------------------------------------------
 // `fragment.glsl` does `normal = gl_FrontFacing ? normal : -normal`. WGSL has
-// **no** `@builtin(front_face)`, so this port uses option (a): every pipeline
-// sets `cullMode: "none"` and the flip is derived from the sign of
+// **no** `@builtin(front_face)`, so instead: every pipeline sets
+// `cullMode: "none"` and the flip is derived from the sign of
 // `dot(normal, viewDirection)` in `shadeLit` below.
 //
 // That is exact whenever the surface is not edge-on: a front-facing normal
