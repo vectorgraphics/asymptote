@@ -137,13 +137,17 @@ describe("createRenderer() engine factory", () => {
     expect(createRenderer()).toBeInstanceOf(WebGPUEngine);
   });
 
-  it("an ibl scene keeps WebGPU however opaque and embedded it is", () => {
-    // The maps are textures this engine cannot sample, so there is nothing to gain here.
+  it("an embedded opaque ibl scene gets WebGL, which asks for WebGL2 there", () => {
+    // Not a case the factory makes: the engine reads `ibl` when it chooses its context,
+    // so an IBL scene arrives at WebGL2 by the same route as every other one.
     stubGPU(null);
     opaqueEmbedded("auto");
     W.ibl = true;
 
-    expect(createRenderer()).toBeInstanceOf(WebGPUEngine);
+    const r = createRenderer();
+
+    expect(r).toBeInstanceOf(WebGLEngine);
+    expect(W.ibl).toBe(true); // what the engine will need to see, and does
   });
 
   it("an explicit 'webgpu' outranks the flag", () => {

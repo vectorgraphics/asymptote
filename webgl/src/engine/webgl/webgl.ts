@@ -74,8 +74,11 @@ export class WebGLEngine implements Renderer {
   }
 
   init(canvas: HTMLCanvasElement, alpha: boolean): void {
-    // The legacy initGL: IBL implies WebGL2.
-    if (W.ibl) W.webgl2 = true;
+    // What a scene gets is decided here rather than by the page: `document.asy.webgl2`
+    // selects nothing, and IBL is the one thing that needs WebGL2, because its maps are
+    // textures. The fallback below clears this again when the platform has no such
+    // context, which is also where `ibl` goes with it.
+    W.webgl2 = W.ibl;
 
     this.alpha = alpha;
     this.canvas = canvas;

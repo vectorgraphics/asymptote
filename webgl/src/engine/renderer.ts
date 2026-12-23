@@ -232,11 +232,11 @@ export function createRenderer(): Renderer {
   const choice = readEngineChoice();
   // An embedded picture that needs no per-pixel compositing gets WebGL outright: a page
   // of them would otherwise ask for one device each, and exact transparency is worth
-  // nothing to a scene that has none. IBL is the exception -- the maps are textures this
-  // engine cannot sample, so such a scene keeps WebGPU whatever else is true of it. A
+  // nothing to a scene that has none. IBL is no exception -- it arrives here too, and the
+  // engine asks for WebGL2 there, because its maps are textures WebGL1 cannot sample. A
   // page that asks for `webgpu` by name still gets it: this changes a default, not an
   // answer.
-  if (choice === "auto" && isOpaqueEmbeddedScene() && !W.ibl) return new WebGLEngine();
+  if (choice === "auto" && isOpaqueEmbeddedScene()) return new WebGLEngine();
   switch (choice) {
     case "webgl":
       return new WebGLEngine();

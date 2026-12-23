@@ -28,6 +28,9 @@ export interface AsyRenderingCanvas {
   vibrateTime: number;
 
   ibl: boolean;
+  /** Ignored. The engine asks for WebGL2 when a scene needs it -- IBL, whose maps are
+   *  textures -- and WebGL1 otherwise, so a page naming a version cannot get one it did
+   *  not earn. Kept because the frozen `document.asy` names it. */
   webgl2: boolean;
   /** Nothing in the scene has to be composited per pixel, as emitted by Asymptote.
    *  Absent on a page written before the flag existed, which is the same as false. */

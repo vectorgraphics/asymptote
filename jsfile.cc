@@ -137,7 +137,6 @@ void jsfile::open(string name)
   if(getSetting<bool>("ibl") && badName)
     cerr << "IBL image name '" << image << "' is not allowed; IBL disabled." << newl;
   bool ibl=getSetting<bool>("ibl") && !image.empty() && !badName;
-  bool webgl2=ibl || getSetting<bool>("webgl2");
   if(ibl)
     out << "<script src=\"" << getSetting<string>("imageURL")
         << "/tinyexr.js\">" << newl << "</script>" << newl;
@@ -154,8 +153,8 @@ void jsfile::open(string name)
   out << newl
       << s << "canvasWidth=" << gl->fullWidth << ";" << newl
       << s << "canvasHeight=" << gl->fullHeight << ";" << newl << newl
-      << s << "webgl2=" << std::boolalpha << webgl2 << ";"
-      << newl
+      // No `webgl2`: the engine asks for what it can use, and a page that named a
+      // version would be promising something this scene never promised.
       << s << "ibl=" << std::boolalpha << ibl << ";"
       << newl
       << s << "absolute=" << std::boolalpha << getSetting<bool>("absolute") << ";"
