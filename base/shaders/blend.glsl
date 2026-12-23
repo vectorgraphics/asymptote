@@ -20,15 +20,14 @@ layout(binding = 6, std430) buffer DepthBuffer
   float depth[];
 };
 
-layout(binding = 7, std430) buffer OpaqueBuffer
-{
-  vec4 opaqueColor[];
-};
-
-layout(binding = 8, std430) buffer OpaqueDepthBuffer
-{
-  float opaqueDepth[];
-};
+// The captured opaque base reaches this pass as a framebuffer input
+// attachment.  rgb is the linear color of the nearest opaque fragment at the
+// pixel and alpha carries its gl_FragCoord.z; alpha==0 is the "no opaque
+// geometry here" sentinel, because the attachment is cleared to zero by its
+// loadOp at the start of every frame.  Opaque fragments always have
+// linearColor.a == 1 (anything with alpha < 1 is in the transparent list), so
+// the base color is rebuilt with a = 1 and nothing is lost.
+layout(input_attachment_index = 0, binding = 14) uniform subpassInput opaqueCapture;
 
 #ifdef GPUCOMPRESS
 layout(binding=9, std430) buffer indexBuffer
@@ -60,28 +59,25 @@ vec4 blend(vec4 outColor, vec4 color)
 const float gamma=2.2;
 const float invGamma=1.0/gamma;
 
-/**
- * @brief Converts linear color (measuring photon count) to srgb (what our brain thinks
- * is the brightness
- * example linearToPerceptual(vec3(0.5)) is approximately vec3(0.729)
- */
 vec3 linearToPerceptual(vec3 inColor)
 {
-  // an actual 0.5 brightness (half amount of photons) would
-  // look brighter than what our eyes think is "half" light
   return pow(inColor, vec3(invGamma));
 }
 
 void main()
 {
   uint pixel=uint(gl_FragCoord.y)*push.constants[1]+uint(gl_FragCoord.x);
-  float OpaqueDepth=opaqueDepth[pixel];
+  // subpassLoad has to run in uniform control flow, so the capture is read
+  // once here at the very top of main and reused everywhere below.
+  // Everything after this point branches on per-pixel values, which would be
+  // illegal there.
+  vec4 cap=subpassLoad(opaqueCapture);
+  float OpaqueDepth=cap.a;
+  vec4 opaqueBase=vec4(cap.rgb,1.0);
   uint element=INDEX(pixel);
 
 #ifdef GPUCOMPRESS
   if(element == 0u) {
-   if(OpaqueDepth != 0.0)
-      opaqueDepth[pixel]=0.0;
     discard;
   }
 #endif
@@ -91,13 +87,11 @@ void main()
 
 #ifndef GPUCOMPRESS
   if(size == 0u) {
-    if(OpaqueDepth != 0.0)
-      opaqueDepth[pixel]=0.0;
     discard;
   }
 #endif
 
-  outColor=OpaqueDepth != 0.0 ? opaqueColor[pixel] : push.background;
+  outColor=OpaqueDepth != 0.0 ? opaqueBase : push.background;
 
   uint k=0u;
   if(OpaqueDepth != 0.0)
@@ -141,9 +135,6 @@ void main()
       for(uint j=0u; j < i; ++j)
         outColor=blend(outColor,fragment[listIndex+E[j].index]);
     }
-
-    if(OpaqueDepth != 0.0)
-      opaqueDepth[pixel]=0.0;
   } else {
     for(uint i=k+1u; i < size; i++) {
       vec4 temp=fragment[listIndex+i];
@@ -167,7 +158,6 @@ void main()
         if(depth[i] < OpaqueDepth)
           outColor=blend(outColor,fragment[i]);
       }
-      opaqueDepth[pixel]=0.0;
     }
   }
 

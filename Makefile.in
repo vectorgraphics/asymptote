@@ -97,7 +97,7 @@ DIST = camp.tab.h camp.tab.cc lex.yy.cc runtime.cc keywords.h \
 
 NAME = asy
 XNAME = x$(NAME)
-CLEAN = camp.output base/version.asy doc/version.texi \
+CLEAN = camp.output base/version.asy doc/version.texi revision.cc \
 	GUI/xasyVersion.py $(XNAME) doc/asy-latex.pdf $(SYMBOLSH) \
 		version.txt
 EXTRA = asy-mode.el asy-init.el asy.vim asy_filetype.vim asy-kate.sh \
@@ -299,9 +299,10 @@ version.txt: FORCE
 GUI/xasyversion: version.txt GUI/buildtool.py
 	-$(SILENT_MAKE)cd GUI && $(PYTHON) buildtool.py buildversionmodule --version-override="$(shell cat $<)"
 
-revision.cc: version.txt
-	echo $(REVISION)\"$(shell cat $<)\"\; > $@
-	echo const char *AsyGLVersion=\"$(ASYGLVERSION)\"\; >> $@;
+revision.cc: version.txt Makefile
+	$(SILENT_MAKE)echo $(REVISION)\"$(shell cat $<)\"\; > $@.tmp; \
+	echo const char *AsyGLVersion=\"$(ASYGLVERSION)\"\; >> $@.tmp; \
+	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
 base/version.asy: version.txt
 	echo string VERSION=\"$(shell cat $<)\"\; > $@
@@ -320,7 +321,10 @@ $(LSP_ROOT)/build/liblspcpp.a: $(GCLIB)
 	@LSP_CMAKE_OPTIONS@
 	$(MAKE) -C $(LSP_ROOT)/build
 
-all:	asy sty man faq asy-keywords.el
+# A build that is never installed ships doc/licenses/, and a build-tree asy
+# reads its license files there.  Not part of asy, the default goal, which
+# stays just the build.
+all:	asy copy-licenses sty man faq asy-keywords.el
 
 # Rewritten only when the settings actually change, so that gc is left alone
 # on an ordinary rebuild.
@@ -448,7 +452,7 @@ define install-license-files
 	${INSTALL} -p -m 644 LspCpp/LICENSE $(1)/LspCpp-LICENSE.txt
 	${INSTALL} -p -m 644 libatomic_ops/LICENSE $(1)/libatomic_ops-LICENSE.txt
 	${INSTALL} -p -m 644 libatomic_ops/COPYING $(1)/libatomic_ops-COPYING.txt
-	${INSTALL} -p -m 644 tinyexr/LICENSE.txt $(1)/tinyexr-LICENSE.txt
+	${INSTALL} -p -m 644 tinyexr/LICENSE $(1)/tinyexr-LICENSE.txt
 	${INSTALL} -p -m 644 gc/README.md $(1)/gc-LICENSE.txt
 	${INSTALL} -p -m 644 webgl/gl-matrix-license $(1)/gl-matrix-LICENSE.md
 endef
@@ -523,7 +527,7 @@ install-man: man
 install-info:
 	cd doc && $(MAKE) install-info
 
-install-prebuilt: install-asy
+install-prebuilt: install-asy install-licenses
 	cd doc && $(MAKE) install-prebuilt
 
 uninstall: uninstall-all
@@ -634,7 +638,7 @@ cleanest: FORCE
 distclean: FORCE cleaner
 maintainer-clean: FORCE cleanest
 
-test: asy FORCE
+test: asy copy-licenses FORCE
 	./wce
 	$(MAKE) -C tests
 

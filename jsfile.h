@@ -15,6 +15,11 @@ class jsfile : public abs3Doutfile {
   bool finished;
   string fileName;
   bool transformInitialized;
+  // Told by the caller as elements are written, and emitted at the end of the script --
+  // where it is used, just before `webGLStart()` runs. Starts out not opaque: a writer
+  // that forgets to say would otherwise claim a transparent scene needs no compositing,
+  // which draws it in the wrong order rather than merely slowly.
+  bool sceneOpaque = false;
 
 public:
   jsfile();
@@ -22,6 +27,8 @@ public:
   ~jsfile();
 
   void close() override;
+
+  void setSceneOpaque(bool opaque) override {sceneOpaque=opaque;}
 
   void addKey() {
     if(settings::keys)

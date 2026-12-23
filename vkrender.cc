@@ -391,7 +391,6 @@ void AsyVkRender::render(RenderFunctionArgs const& args)
     checkpow2(blockSize,"GPUblockSize");
     groupSize=localSize*blockSize;
 
-    interlock=settings::getSetting<bool>("GPUinterlock");
     fxaa=settings::getSetting<bool>("fxaa");
     srgb=settings::getSetting<bool>("srgb");
   }
@@ -478,9 +477,6 @@ void AsyVkRender::initVulkan()
   if (View) createSurface();
   pickPhysicalDevice();
 
-  if(isNVIDIA30xx(physicalDevice.getProperties().deviceName))
-    interlock = false;
-
   fpu_trap(false); // Work around FE_INVALID.
 
   createLogicalDevice();
@@ -521,6 +517,7 @@ void AsyVkRender::initVulkan()
   writeMaterialAndLightDescriptors();
 
   createCountRenderPass();
+  createOpaqueGraphicsRenderPass();
   createGraphicsRenderPass();
   createGraphicsPipelineLayout();
   createGraphicsPipelines();
@@ -530,6 +527,9 @@ void AsyVkRender::initVulkan()
   fpu_trap(settings::trap());
 
   createAttachments();
+  // Must run after createAttachments(), which creates the captureImageView
+  // this descriptor points at.
+  writeCaptureDescriptor();
   createFramebuffers();
   createExportResources();
 }
@@ -582,7 +582,11 @@ void AsyVkRender::recreateSwapChain()
     writeMaterialAndLightDescriptors();
 
     createAttachments();
+    // createAttachments() just destroyed and recreated the capture image, so
+    // re-point binding 14 at the new view before anything draws.
+    writeCaptureDescriptor();
     createCountRenderPass();
+    createOpaqueGraphicsRenderPass();
     createGraphicsRenderPass();
     createGraphicsPipelines();
     createComputePipelines();
@@ -668,7 +672,6 @@ void AsyVkRender::zeroTransparencyBuffers()
 {
   auto const clearCmdBuffer=beginSingleCommands();
   zeroBuffer(clearCmdBuffer,globalSumBf.getBuffer());
-  zeroBuffer(clearCmdBuffer,opaqueDepthBf.getBuffer());
   if(GPUcompress)
     zeroBuffer(clearCmdBuffer,indexBf.getBuffer());
   zeroBuffer(clearCmdBuffer,countBf.getBuffer());
@@ -1172,14 +1175,6 @@ void AsyVkRender::createLogicalDevice()
     usePortability = true;
   }
   extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-  if (interlock) {
-    if (supportedDeviceExtensions.find(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == supportedDeviceExtensions.end()) {
-      interlock=false;
-    }
-    else {
-      extensions.emplace_back(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
-    }
-  }
 
   if (supportedDeviceExtensions.find(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) != supportedDeviceExtensions.end()) {
     extensions.push_back(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
@@ -1235,11 +1230,6 @@ void AsyVkRender::createLogicalDevice()
     false,
     true
   );
-  auto interlockFeatures = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT(
-    true,
-    true,
-    false
-  );
   auto resolveExtension = vk::PhysicalDeviceDepthStencilResolveProperties(
     vk::ResolveModeFlagBits::eMin,
     vk::ResolveModeFlagBits::eMin
@@ -1269,11 +1259,6 @@ void AsyVkRender::createLogicalDevice()
   if (usePortability) {
     portabilityFeatures.pNext = extensionChain;
     extensionChain = &portabilityFeatures;
-  }
-
-  if (interlock) {
-    interlockFeatures.pNext = extensionChain;
-    extensionChain = &interlockFeatures;
   }
 
   auto deviceCI = vk::DeviceCreateInfo(
@@ -1576,7 +1561,16 @@ void AsyVkRender::createFramebuffers()
             fxaa ? *immRenderTargetViews[i]
                  : *backbufferImageViews[i];
 
-    std::array<vk::ImageView, 3> attachments= {*colorImageView, *depthImageView, finalRenderTarget};
+    // opaqueGraphicsRenderPass numbers its attachments [color, depth, resolve
+    // target]: the multisampled color and depth images plus the e1 final
+    // target.  countRenderPass declares no attachments at all.
+    std::array<vk::ImageView, 3> opaqueAttachments= {*colorImageView, *depthImageView, finalRenderTarget};
+
+    // graphicsRenderPass is single-sample end to end, so it binds its own
+    // views: the e1 depth image (an ImageView carries exactly one sample
+    // count, which is why the two paths cannot share one), the same e1 final
+    // target, and the capture.
+    std::array<vk::ImageView, 3> graphicsAttachments= {*graphicsDepthImageView, finalRenderTarget, *captureImageView};
 
     auto depthFramebufferCI = vk::FramebufferCreateInfo(
       {},
@@ -1587,7 +1581,7 @@ void AsyVkRender::createFramebuffers()
     auto opaqueGraphicsFramebufferCI = vk::FramebufferCreateInfo(
       vk::FramebufferCreateFlags(),
       *opaqueGraphicsRenderPass,
-      STD_ARR_VIEW(attachments),
+      3u, opaqueAttachments.data(),
       backbufferExtent.width,
       backbufferExtent.height,
       1
@@ -1595,7 +1589,7 @@ void AsyVkRender::createFramebuffers()
     auto graphicsFramebufferCI = vk::FramebufferCreateInfo(
       vk::FramebufferCreateFlags(),
       *graphicsRenderPass,
-      STD_ARR_VIEW(attachments),
+      3u, graphicsAttachments.data(),
       backbufferExtent.width,
       backbufferExtent.height,
       1
@@ -2126,18 +2120,8 @@ void AsyVkRender::createDescriptorSetLayout()
     1,
     vk::ShaderStageFlagBits::eFragment
   );
-  auto opaqueBufferBinding = vk::DescriptorSetLayoutBinding(
-    7,
-    vk::DescriptorType::eStorageBuffer,
-    1,
-    vk::ShaderStageFlagBits::eFragment
-  );
-  auto opaqueDepthBufferBinding = vk::DescriptorSetLayoutBinding(
-    8,
-    vk::DescriptorType::eStorageBuffer,
-    1,
-    vk::ShaderStageFlagBits::eFragment
-  );
+  // Bindings 7 and 8 are deliberately left unused, so the numbering below
+  // resumes at 9 rather than closing the gap.
   auto indexBufferBinding = vk::DescriptorSetLayoutBinding(
     9,
     vk::DescriptorType::eStorageBuffer,
@@ -2177,8 +2161,6 @@ void AsyVkRender::createDescriptorSetLayout()
     offsetBufferBinding,
     fragmentBufferBinding,
     depthBufferBinding,
-    opaqueBufferBinding,
-    opaqueDepthBufferBinding,
     indexBufferBinding,
     elementBufferBinding
   };
@@ -2189,6 +2171,16 @@ void AsyVkRender::createDescriptorSetLayout()
   layoutBindings.emplace_back(irradianceSamplerBinding);
   layoutBindings.emplace_back(brdfSamplerBinding);
   layoutBindings.emplace_back(reflectionSamplerBinding);
+
+  // The capture attachment, read by blend.glsl's opaqueCapture subpassInput.
+  layoutBindings.emplace_back(
+    vk::DescriptorSetLayoutBinding(
+      14,
+      vk::DescriptorType::eInputAttachment,
+      1,
+      vk::ShaderStageFlagBits::eFragment
+    )
+  );
 
   auto layoutCI = vk::DescriptorSetLayoutCreateInfo(
     vk::DescriptorSetLayoutCreateFlags(),
@@ -2231,39 +2223,25 @@ void AsyVkRender::createDescriptorPool()
 {
   std::vector<vk::DescriptorPoolSize> poolSizes;
 
-  poolSizes.resize(11);
-  poolSizes[0].type = vk::DescriptorType::eUniformBuffer;
-  poolSizes[0].descriptorCount = maxFramesInFlight;
+  // One UniformBuffer entry for binding 0, then one StorageBuffer entry for
+  // each of the eight storage-buffer bindings in use (1-6 and 9-10; see
+  // createDescriptorSetLayout for why 7 and 8 are skipped).  Keep the loop
+  // count below in sync with that list.
+  poolSizes.emplace_back(
+    vk::DescriptorPoolSize(
+      vk::DescriptorType::eUniformBuffer,
+      maxFramesInFlight
+    )
+  );
 
-  poolSizes[1].type = vk::DescriptorType::eStorageBuffer;
-  poolSizes[1].descriptorCount = maxFramesInFlight;
-
-  poolSizes[2].type = vk::DescriptorType::eStorageBuffer;
-  poolSizes[2].descriptorCount = maxFramesInFlight;
-
-  poolSizes[3].type = vk::DescriptorType::eStorageBuffer;
-  poolSizes[3].descriptorCount = maxFramesInFlight;
-
-  poolSizes[4].type = vk::DescriptorType::eStorageBuffer;
-  poolSizes[4].descriptorCount = maxFramesInFlight;
-
-  poolSizes[5].type = vk::DescriptorType::eStorageBuffer;
-  poolSizes[5].descriptorCount = maxFramesInFlight;
-
-  poolSizes[6].type = vk::DescriptorType::eStorageBuffer;
-  poolSizes[6].descriptorCount = maxFramesInFlight;
-
-  poolSizes[7].type = vk::DescriptorType::eStorageBuffer;
-  poolSizes[7].descriptorCount = maxFramesInFlight;
-
-  poolSizes[8].type = vk::DescriptorType::eStorageBuffer;
-  poolSizes[8].descriptorCount = maxFramesInFlight;
-
-  poolSizes[9].type = vk::DescriptorType::eStorageBuffer;
-  poolSizes[9].descriptorCount = maxFramesInFlight;
-
-  poolSizes[10].type = vk::DescriptorType::eStorageBuffer;
-  poolSizes[10].descriptorCount = maxFramesInFlight;
+  for (auto i = 0; i < 8; i++) {
+    poolSizes.emplace_back(
+      vk::DescriptorPoolSize(
+        vk::DescriptorType::eStorageBuffer,
+        maxFramesInFlight
+      )
+    );
+  }
 
   // Three CombinedImageSampler entries per set for the IBL samplers
   // (bindings 11-13), which are always declared (see createDescriptorSetLayout).
@@ -2275,6 +2253,14 @@ void AsyVkRender::createDescriptorPool()
       )
     );
   }
+
+  // One InputAttachment per set for the opaque capture (binding 14).
+  poolSizes.emplace_back(
+    vk::DescriptorPoolSize(
+      vk::DescriptorType::eInputAttachment,
+      maxFramesInFlight
+    )
+  );
 
   auto poolCI = vk::DescriptorPoolCreateInfo(
     vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
@@ -2367,7 +2353,15 @@ void AsyVkRender::writeDescriptorSets()
     uboInfo.offset = 0;
     uboInfo.range = sizeof(UniformBufferObject);
 
-    std::array<vk::WriteDescriptorSet, 7> writes;
+    // Declared here rather than inside the if() below: `writes` stores
+    // pointers to these and updateDescriptorSets() runs after that block has
+    // closed, so declaring them there would leave those pointers dangling.
+    auto countBufferInfo = vk::DescriptorBufferInfo();
+    auto offsetBufferInfo = vk::DescriptorBufferInfo();
+    auto indexBufferInfo = vk::DescriptorBufferInfo();
+    auto elementBufferInfo = vk::DescriptorBufferInfo();
+
+    std::array<vk::WriteDescriptorSet, 5> writes;
 
     writes[0].dstSet = *frameObjects[i].descriptorSet;
     writes[0].dstBinding = 0;
@@ -2377,37 +2371,17 @@ void AsyVkRender::writeDescriptorSets()
     writes[0].pBufferInfo = &uboInfo;
 
     if(!Opaque) {
-      auto countBufferInfo = vk::DescriptorBufferInfo();
-
       countBufferInfo.buffer = countBf.getBuffer();
       countBufferInfo.offset = 0;
       countBufferInfo.range = countBufferSize;
-
-      auto offsetBufferInfo = vk::DescriptorBufferInfo();
 
       offsetBufferInfo.buffer = offsetBf.getBuffer();
       offsetBufferInfo.offset = 0;
       offsetBufferInfo.range = offsetBufferSize;
 
-      auto opaqueBufferInfo = vk::DescriptorBufferInfo();
-
-      opaqueBufferInfo.buffer = opaqueBf.getBuffer();
-      opaqueBufferInfo.offset = 0;
-      opaqueBufferInfo.range = opaqueBufferSize;
-
-      auto opaqueDepthBufferInfo = vk::DescriptorBufferInfo();
-
-      opaqueDepthBufferInfo.buffer = opaqueDepthBf.getBuffer();
-      opaqueDepthBufferInfo.offset = 0;
-      opaqueDepthBufferInfo.range = opaqueDepthBufferSize;
-
-      auto indexBufferInfo = vk::DescriptorBufferInfo();
-
       indexBufferInfo.buffer = indexBf.getBuffer();
       indexBufferInfo.offset = 0;
       indexBufferInfo.range = indexBufferSize;
-
-      auto elementBufferInfo = vk::DescriptorBufferInfo();
 
       elementBufferInfo.buffer = elementBf.getBuffer();
       elementBufferInfo.offset = 0;
@@ -2427,38 +2401,24 @@ void AsyVkRender::writeDescriptorSets()
       writes[2].descriptorCount = 1;
       writes[2].pBufferInfo = &offsetBufferInfo;
 
-      writes[3].dstSet = *frameObjects[i].descriptorSet;
-      writes[3].dstBinding = 7;
-      writes[3].dstArrayElement = 0;
-      writes[3].descriptorType = vk::DescriptorType::eStorageBuffer;
-      writes[3].descriptorCount = 1;
-      writes[3].pBufferInfo = &opaqueBufferInfo;
-
-      writes[4].dstSet = *frameObjects[i].descriptorSet;
-      writes[4].dstBinding = 8;
-      writes[4].dstArrayElement = 0;
-      writes[4].descriptorType = vk::DescriptorType::eStorageBuffer;
-      writes[4].descriptorCount = 1;
-      writes[4].pBufferInfo = &opaqueDepthBufferInfo;
-
       if(GPUcompress) {
-        writes[5].dstSet = *frameObjects[i].descriptorSet;
-        writes[5].dstBinding = 9;
-        writes[5].dstArrayElement = 0;
-        writes[5].descriptorType = vk::DescriptorType::eStorageBuffer;
-        writes[5].descriptorCount = 1;
-        writes[5].pBufferInfo = &indexBufferInfo;
+        writes[3].dstSet = *frameObjects[i].descriptorSet;
+        writes[3].dstBinding = 9;
+        writes[3].dstArrayElement = 0;
+        writes[3].descriptorType = vk::DescriptorType::eStorageBuffer;
+        writes[3].descriptorCount = 1;
+        writes[3].pBufferInfo = &indexBufferInfo;
 
-        writes[6].dstSet = *frameObjects[i].descriptorSet;
-        writes[6].dstBinding = 10;
-        writes[6].dstArrayElement = 0;
-        writes[6].descriptorType = vk::DescriptorType::eStorageBuffer;
-        writes[6].descriptorCount = 1;
-        writes[6].pBufferInfo = &elementBufferInfo;
+        writes[4].dstSet = *frameObjects[i].descriptorSet;
+        writes[4].dstBinding = 10;
+        writes[4].dstArrayElement = 0;
+        writes[4].descriptorType = vk::DescriptorType::eStorageBuffer;
+        writes[4].descriptorCount = 1;
+        writes[4].pBufferInfo = &elementBufferInfo;
       }
     }
 
-    device->updateDescriptorSets(Opaque ? 1 : (GPUcompress ? 7 : 5),
+    device->updateDescriptorSets(Opaque ? 1 : (GPUcompress ? 5 : 3),
                                  writes.data(), 0, nullptr);
   }
 
@@ -2575,6 +2535,42 @@ void AsyVkRender::writeIBLDescriptors() {
     samplerWrites[2].pImageInfo = &reflSampInfo;
 
     device->updateDescriptorSets(samplerWrites.size(), samplerWrites.data(), 0, nullptr);
+  }
+}
+
+// Binding 14: the opaque capture attachment, read by blend.glsl as a
+// subpassInput.  Must run *after* createAttachments(), which creates
+// captureImageView -- and both initVulkan() and recreateSwapChain() call
+// writeDescriptorSets() before createAttachments().  Descriptor sets survive a
+// resize, so re-writing just this binding is enough and avoids re-ordering
+// either function; the view is recreated on every resize, which is exactly
+// when the new value has to be written.
+void AsyVkRender::writeCaptureDescriptor()
+{
+  // createAttachments() creates the view unconditionally, so a null here means
+  // attachment creation failed.  Returning silently would leave binding 14
+  // unwritten and surface much later as an obscure draw-time validation error.
+  if (!captureImageView)
+    runtimeError("opaque capture image view was not created");
+
+  for (auto i = 0; i < maxFramesInFlight; i++) {
+    auto captureInfo=vk::DescriptorImageInfo();
+
+    // GENERAL in both subpasses, so there is no layout transition for the
+    // descriptor to describe.
+    captureInfo.imageLayout=vk::ImageLayout::eGeneral;
+    captureInfo.imageView=*captureImageView;
+
+    vk::WriteDescriptorSet write;
+
+    write.dstSet=*frameObjects[i].descriptorSet;
+    write.dstBinding=14;
+    write.dstArrayElement=0;
+    write.descriptorType=vk::DescriptorType::eInputAttachment;
+    write.descriptorCount=1;
+    write.pImageInfo=&captureInfo;
+
+    device->updateDescriptorSets(1, &write, 0, nullptr);
   }
 }
 
@@ -2872,8 +2868,6 @@ void AsyVkRender::createDependentBuffers()
 
   countBufferSize=(Pixels+1)*sizeof(std::uint32_t);
   offsetBufferSize=(Pixels+2)*sizeof(std::uint32_t);
-  opaqueBufferSize=pixels*sizeof(vec4);
-  opaqueDepthBufferSize=sizeof(std::uint32_t)+pixels*sizeof(float);
   indexBufferSize=pixels*sizeof(std::uint32_t);
 
   VkMemoryPropertyFlags countBufferFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -2908,22 +2902,6 @@ void AsyVkRender::createDependentBuffers()
           vmaFlags,
           VMA_MEMORY_USAGE_AUTO,
           VARIABLE_NAME(offsetBf));
-
-  opaqueBf = createBufferUnique(
-                     vk::BufferUsageFlagBits::eStorageBuffer,
-                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                     opaqueBufferSize,
-                     vmaFlags,
-                     VMA_MEMORY_USAGE_AUTO,
-                     VARIABLE_NAME(opaqueBf));
-
-  opaqueDepthBf = createBufferUnique(
-    usageflags,
-                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                     opaqueBufferSize,
-                     vmaFlags,
-                     VMA_MEMORY_USAGE_AUTO,
-                     VARIABLE_NAME(opaqueDepthBf));
 
   if(GPUcompress) {
     indexBf = createBufferUnique(
@@ -3171,7 +3149,15 @@ void AsyVkRender::createCountRenderPass()
     runtimeError("failed to create the count render pass");
 }
 
-void AsyVkRender::createGraphicsRenderPass()
+// The Opaque == true case: plain depth-tested rendering into a multisampled
+// color+depth pair resolved down to the backbuffer, so an opaque-only scene
+// keeps hardware MSAA regardless of what the transparency path needs.  See
+// vkrender.h for why the two cases cannot share one render pass.
+//
+// One subpass and no capture attachment: PIPELINE_OPAQUE never receives the
+// OPAQUECAPTURE define, so its fragment shader declares no second output and
+// the hardware depth test alone settles every pixel.
+void AsyVkRender::createOpaqueGraphicsRenderPass()
 {
   auto colorAttachment = vk::AttachmentDescription2(
     vk::AttachmentDescriptionFlags(),
@@ -3195,7 +3181,6 @@ void AsyVkRender::createGraphicsRenderPass()
     vk::ImageLayout::eGeneral :
     (View ? vk::ImageLayout::ePresentSrcKHR :
      vk::ImageLayout::eColorAttachmentOptimal);
-
 
   auto colorResolveAttachment = vk::AttachmentDescription2(
     vk::AttachmentDescriptionFlags(),
@@ -3224,7 +3209,7 @@ void AsyVkRender::createGraphicsRenderPass()
   auto depthAttachmentRef = vk::AttachmentReference2(1, vk::ImageLayout::eDepthStencilAttachmentOptimal);
   auto colorResolveAttachmentRef= vk::AttachmentReference2(2, vk::ImageLayout::eColorAttachmentOptimal);
 
-  std::vector subpasses{
+  std::array<vk::SubpassDescription2, 1> subpasses{
           vk::SubpassDescription2(
                   {},
                   vk::PipelineBindPoint::eGraphics,
@@ -3235,29 +3220,115 @@ void AsyVkRender::createGraphicsRenderPass()
                   &colorAttachmentRef,
                   &colorResolveAttachmentRef,
                   &depthAttachmentRef
-          ),
-          vk::SubpassDescription2({}, vk::PipelineBindPoint::eGraphics, 0, 0, nullptr, 0, nullptr, nullptr, nullptr),
-          // Subpass 2: Final blend. Writes color, no depth test.
-          vk::SubpassDescription2({}, vk::PipelineBindPoint::eGraphics, 0, 0, nullptr, 1, &colorResolveAttachmentRef)
+          )
   };
+
   if (msaaSamples == vk::SampleCountFlagBits::e1)
   {
+    // One sample means there is nothing to resolve: write the final target
+    // directly rather than through the multisampled attachment.
     colorAttachment.loadOp= vk::AttachmentLoadOp::eDontCare;
     colorResolveAttachment.loadOp = vk::AttachmentLoadOp::eClear;
 
     subpasses[0].pColorAttachments = &colorResolveAttachmentRef;
     subpasses[0].pResolveAttachments = nullptr;
-    subpasses[2].pResolveAttachments = nullptr;
   }
 
-  std::vector const attachments
+  std::array<vk::AttachmentDescription2, 3> attachments
   {
     colorAttachment,
     depthAttachment,
     colorResolveAttachment
   };
 
-  std::vector const dependencies{
+  std::array<vk::SubpassDependency2, 1> dependencies{
+          vk::SubpassDependency2(
+                  VK_SUBPASS_EXTERNAL,
+                  0,
+                  vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                  vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                  vk::AccessFlagBits::eNone,
+                  vk::AccessFlagBits::eNone
+          )
+  };
+
+  auto const renderPassCI=
+          vk::RenderPassCreateInfo2({}, VEC_VIEW(attachments), VEC_VIEW(subpasses), VEC_VIEW(dependencies));
+  opaqueGraphicsRenderPass= device->createRenderPass2Unique(renderPassCI);
+  setDebugObjectName(*opaqueGraphicsRenderPass, "opaqueGraphicsRenderPass");
+
+  if (!opaqueGraphicsRenderPass)
+    runtimeError("failed to create the opaque render pass");
+}
+
+// The Opaque == false case: the transparency path.  Three subpasses -- opaque
+// (+capture), transparent, blend -- single-sample end to end.  That is forced,
+// not chosen:
+//
+// - blend.glsl's subpassInput compiles to an OpTypeImage with MS operand 0, so
+//   it requires a single-sample image (VUID-RuntimeSpirv-samples-08725).
+// - e1 pipelines cannot draw into multisampled attachments unless the renderer
+//   requests multisampledRenderToSingleSampled, which it never does
+//   (VUID-VkGraphicsPipelineCreateInfo-multisampledRenderToSingleSampled-06853).
+//
+// Every attachment here is therefore e1 -- capture included -- and
+// createFramebuffers binds single-sample views to this pass's framebuffer.
+void AsyVkRender::createGraphicsRenderPass()
+{
+  // Attachment numbering differs from opaqueGraphicsRenderPass's: there is no
+  // multisampled color attachment to resolve into, so subpass 0 writes the
+  // final target directly.  [0]=depth, [1]=color, [2]=capture.
+  auto depthAttachment = vk::AttachmentDescription2(
+    vk::AttachmentDescriptionFlags(),
+    vk::Format::eD32Sfloat,
+    vk::SampleCountFlagBits::e1,
+    vk::AttachmentLoadOp::eClear,
+    vk::AttachmentStoreOp::eDontCare,
+    vk::AttachmentLoadOp::eDontCare,
+    vk::AttachmentStoreOp::eDontCare,
+    vk::ImageLayout::eUndefined,
+    vk::ImageLayout::eDepthStencilAttachmentOptimal
+  );
+
+  auto colorAttachment = vk::AttachmentDescription2(
+    vk::AttachmentDescriptionFlags(),
+    postProcFormat,
+    vk::SampleCountFlagBits::e1,
+    vk::AttachmentLoadOp::eClear,
+    vk::AttachmentStoreOp::eStore,
+    vk::AttachmentLoadOp::eDontCare,
+    vk::AttachmentStoreOp::eDontCare,
+    vk::ImageLayout::eUndefined,
+    // Same fxaa/presentSrc reasoning as the opaque pass above.
+    fxaa ? vk::ImageLayout::eGeneral :
+    (View ? vk::ImageLayout::ePresentSrcKHR :
+     vk::ImageLayout::eColorAttachmentOptimal)
+  );
+
+  auto depthAttachmentRef = vk::AttachmentReference2(0, vk::ImageLayout::eDepthStencilAttachmentOptimal);
+  auto colorAttachmentRef = vk::AttachmentReference2(1, vk::ImageLayout::eColorAttachmentOptimal);
+
+  std::array<vk::SubpassDescription2, 3> subpasses{
+          // Subpass 0: opaque geometry, depth write on.
+          vk::SubpassDescription2({}, vk::PipelineBindPoint::eGraphics, 0, 0, nullptr,
+                                  1, &colorAttachmentRef, nullptr, &depthAttachmentRef),
+          // Subpass 1: transparent geometry.  Declares zero attachments, which
+          // is what exempts those pipelines from the color-attachment-count
+          // rule (VUID-VkGraphicsPipelineCreateInfo-renderPass-07609) -- the
+          // same hatch the count/compress pipelines rely on.
+          vk::SubpassDescription2({}, vk::PipelineBindPoint::eGraphics, 0, 0, nullptr, 0, nullptr, nullptr, nullptr),
+          // Subpass 2: Final blend. Writes color, no depth test.
+          vk::SubpassDescription2({}, vk::PipelineBindPoint::eGraphics, 0, 0, nullptr, 1, &colorAttachmentRef)
+  };
+
+  std::vector attachments{depthAttachment, colorAttachment};
+
+  // Backing storage for the extra reference arrays the capture needs below.
+  // Both outlive the createRenderPass2Unique call, which copies what it uses.
+  std::array<vk::AttachmentReference2, 2> colorAttachmentRefs{colorAttachmentRef, {}};
+  std::array<vk::AttachmentReference2, 1> inputAttachmentRefs;
+
+  std::vector dependencies{
           vk::SubpassDependency2(
                   VK_SUBPASS_EXTERNAL,
                   0,
@@ -3285,14 +3356,67 @@ void AsyVkRender::createGraphicsRenderPass()
           )
   };
 
-  // only use the first subpass and first dependency
-  auto const opaqueRenderPassCI=
-          vk::RenderPassCreateInfo2({}, VEC_VIEW(attachments), 1, subpasses.data(), 1, dependencies.data());
-  opaqueGraphicsRenderPass= device->createRenderPass2Unique(opaqueRenderPassCI);
-  setDebugObjectName(*opaqueGraphicsRenderPass, "opaqueGraphicsRenderPass");
+  // The captured opaque base travels as a second color attachment of subpass
+  // 0 and reaches the blend pass as an input attachment.  Framebuffer writes
+  // are gated by the depth test on every implementation, so the hardware depth
+  // test picks the winning fragment for free: a losing fragment writes neither
+  // depth nor either color attachment.
+  auto captureAttachment = vk::AttachmentDescription2(
+    vk::AttachmentDescriptionFlags(),
+    vk::Format::eR32G32B32A32Sfloat,
+    // Single-sample: this attachment is read back through a subpassInput.
+    vk::SampleCountFlagBits::e1,
+    // Cleared to alpha=0 every frame; that zero is the "no opaque geometry
+    // here" sentinel the blend pass tests.  rgb is meaningless where alpha is
+    // 0.
+    vk::AttachmentLoadOp::eClear,
+    // Read only inside this render pass instance, so never stored to memory.
+    vk::AttachmentStoreOp::eDontCare,
+    vk::AttachmentLoadOp::eDontCare,
+    vk::AttachmentStoreOp::eDontCare,
+    vk::ImageLayout::eUndefined,
+    vk::ImageLayout::eGeneral
+  );
 
-  if (!opaqueGraphicsRenderPass)
-    runtimeError("failed to create the opaque render pass");
+  auto captureAttachmentRef=vk::AttachmentReference2(
+    2, vk::ImageLayout::eGeneral, vk::ImageAspectFlagBits::eColor
+  );
+  attachments.emplace_back(captureAttachment);
+
+  // Subpass 0 writes the capture beside the visible color, so it lands at
+  // fragment output location 1 (fragment.glsl's OPAQUECAPTURE block).
+  colorAttachmentRefs[1]=captureAttachmentRef;
+  subpasses[0].pColorAttachments=colorAttachmentRefs.data();
+  subpasses[0].colorAttachmentCount=2;
+
+  // Subpass 2 reads the capture as input attachment index 0.  The index a
+  // fragment shader declares (blend.glsl's opaqueCapture) selects the element
+  // of pInputAttachments, not the render-pass attachment number, so this
+  // single-element array is what makes index 0 mean "the capture".  It must
+  // not also appear in pPreserveAttachments: an attachment may not be listed
+  // in two members of one subpass, and input-attachment use already counts as
+  // "used" for the poison rule (VUID-VkSubpassDescription-pPreserveAttachments-00854).
+  //
+  // GENERAL layout here is forced rather than preferred: an input reference
+  // may not use COLOR_ATTACHMENT_OPTIMAL, and one attachment used by several
+  // VkAttachmentReference members must use the same layout in each
+  // (VUID-VkSubpassDescription-layout-02519).  The cost is some tile-memory
+  // optimization on tiled GPUs; revisit if fps demands it.
+  inputAttachmentRefs[0]=captureAttachmentRef;
+  subpasses[2].pInputAttachments=inputAttachmentRefs.data();
+  subpasses[2].inputAttachmentCount=1;
+
+  // Order the subpass 0 capture writes before the subpass 2 reads.  The
+  // existing 0->1 dependency carries depth access masks only, so leaning on
+  // transitivity through it would be implementation-sensitive.
+  dependencies.emplace_back(
+    0, // from opaque/capture
+    2, // to blend
+    vk::PipelineStageFlagBits::eColorAttachmentOutput,
+    vk::PipelineStageFlagBits::eFragmentShader,
+    vk::AccessFlagBits::eColorAttachmentWrite,
+    vk::AccessFlagBits::eInputAttachmentRead
+  );
 
   auto renderPassCI = vk::RenderPassCreateInfo2(
     vk::RenderPassCreateFlags(),
@@ -3330,20 +3454,17 @@ void AsyVkRender::modifyShaderOptions(std::vector<std::string>& options, Pipelin
   if (type != PIPELINE_COUNT)
     options.emplace_back("MATERIAL");
 
-  if (type == PIPELINE_OPAQUE) {
-    options.emplace_back("OPAQUE");
+  // The fully-opaque-scene variant draws straight into
+  // opaqueGraphicsRenderPass, whose subpass has no capture attachment, so it
+  // needs neither the capture marker nor the compute-only defines below.
+  if (type == PIPELINE_OPAQUE)
     return;
-  }
 
   if (GPUcompress) {
     options.emplace_back("GPUCOMPRESS");
   }
 
   // from now on, only things relevant to compute
-  if (interlock) {
-    options.emplace_back("HAVE_INTERLOCK");
-  }
-
   options.emplace_back("LOCALSIZE " + std::to_string(localSize));
   options.emplace_back("BLOCKSIZE " + std::to_string(blockSize));
 }
@@ -3367,12 +3488,44 @@ void AsyVkRender::pipelineModulesForType(PipelineType type, PipelineConfig const
   }
 }
 
+// Which pipelines draw into the subpass that carries the capture attachment is
+// decided by render pass and subpass, not by the shader: PIPELINE_OPAQUE goes
+// to opaqueGraphicsRenderPass, whose subpass 0 has no capture attachment, and
+// everything else goes to graphicsRenderPass, where subpass 0 carries it.  The
+// count/compress pipelines draw into countRenderPass, which has no
+// attachments, and the transparent (subpass 1) and blend/compress (subpass 2)
+// pipelines do not see the capture as a color attachment.
+bool AsyVkRender::usesCaptureAttachment(PipelineType type, int subpass) const
+{
+  if (subpass != 0)
+    return false;
+  switch (type) {
+    case PIPELINE_OPAQUE:
+      return false; // opaqueGraphicsRenderPass: no capture attachment
+    case PIPELINE_COUNT:
+    case PIPELINE_COMPRESS:
+      return false; // countRenderPass: no attachments in any subpass
+    default:
+      return true;
+  }
+}
+
+// Sample count for a pipeline of this type; see vkrender.h for why it is keyed
+// on the type rather than on anything in PipelineConfig.  Only PIPELINE_OPAQUE
+// draws into opaqueGraphicsRenderPass, which is multisampled; everything else
+// draws either into graphicsRenderPass, which is single-sample end to end, or
+// into countRenderPass, whose subpasses declare no attachments and so accept
+// any sample count.
+vk::SampleCountFlagBits AsyVkRender::pipelineSamples(PipelineType type) const
+{
+  return type == PIPELINE_OPAQUE ? msaaSamples : vk::SampleCountFlagBits::e1;
+}
+
 template<typename V>
 void AsyVkRender::createGraphicsPipeline(PipelineType type, vk::UniquePipeline & graphicsPipeline, vk::PrimitiveTopology topology,
                                          vk::PolygonMode fillMode, vk::ShaderModule vertexModule, vk::ShaderModule fragmentModule,
                                          std::string const & name,
                                          int graphicsSubpass, bool enableDepthWrite,
-                                         bool transparent, bool disableMultisample,
                                          bool screenVertex)
 {
   auto specializationInfo = vk::SpecializationInfo();
@@ -3461,9 +3614,12 @@ void AsyVkRender::createGraphicsPipeline(PipelineType type, vk::UniquePipeline &
     1.0f
   );
 
+  // The sample count has to match the render pass this pipeline draws into,
+  // and which render pass that is follows from the type (see
+  // pipelineSamples()).
   auto multisamplingCI = vk::PipelineMultisampleStateCreateInfo(
     vk::PipelineMultisampleStateCreateFlags(),
-    transparent || disableMultisample ? vk::SampleCountFlagBits::e1 : msaaSamples,
+    pipelineSamples(type),
     VK_FALSE,
     0.0f,
     nullptr,
@@ -3482,12 +3638,42 @@ void AsyVkRender::createGraphicsPipeline(PipelineType type, vk::UniquePipeline &
     vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA
   );
 
+  // graphicsRenderPass's subpass 0 carries a second color attachment -- the
+  // opaque capture (see createGraphicsRenderPass and usesCaptureAttachment).
+  // Every pipeline drawing there must therefore declare two blend attachment
+  // states, whether or not its fragment shader writes the capture; the VUID
+  // that requires it is cited in vkrender.h.
+  //
+  // The capture entry keeps blending off and a full write mask.  Blending is
+  // off because renderPass-06041 requires blendEnable=false for any format
+  // whose features lack COLOR_ATTACHMENT_BLEND_BIT, which RGBA32F generally
+  // does not have.  The full mask is the only choice that works for both kinds
+  // of pipeline: a fragment shader that declares no output at location 1
+  // produces no writes there whatever the mask says ("if a color attachment at
+  // a given Location does not have an output variable declared, the values
+  // must not be modified"), while the OPAQUECAPTURE modules need theirs to
+  // land.
+  auto captureBlendAttachment = vk::PipelineColorBlendAttachmentState(
+    VK_FALSE,
+    vk::BlendFactor::eZero,
+    vk::BlendFactor::eZero,
+    vk::BlendOp::eAdd,
+    vk::BlendFactor::eZero,
+    vk::BlendFactor::eZero,
+    vk::BlendOp::eAdd,
+    vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA
+  );
+
+  std::array<vk::PipelineColorBlendAttachmentState, 2> colorBlendAttachments=
+    {colorBlendAttachment, captureBlendAttachment};
+  auto const captureAttachment=usesCaptureAttachment(type, graphicsSubpass);
+
   auto colorBlendCI = vk::PipelineColorBlendStateCreateInfo(
     vk::PipelineColorBlendStateCreateFlags(),
     VK_FALSE,
     vk::LogicOp::eCopy,
-    1,
-    &colorBlendAttachment,
+    captureAttachment ? 2u : 1u,
+    captureAttachment ? colorBlendAttachments.data() : &colorBlendAttachment,
     {0.0f, 0.0f, 0.0f, 0.0f}
   );
 
@@ -3564,8 +3750,6 @@ void AsyVkRender::createGraphicsPipeline(PipelineType type, vk::UniquePipeline& 
         config.namePrefix,
         config.graphicsSubpass,
         config.enableDepthWrite,
-        config.transparent,
-        config.disableMultisample,
         config.screenVertex
     );
 }
@@ -3591,8 +3775,6 @@ void AsyVkRender::createPipelineSet(
             config.namePrefix + std::to_string(u),
             config.graphicsSubpass,
             config.enableDepthWrite,
-            config.transparent,
-            config.disableMultisample,
             config.screenVertex
         );
     }
@@ -3602,7 +3784,7 @@ void AsyVkRender::createShaderModules()
 {
   // Shaders depend on width/height and on the toggleable settings (srgb,
   // fxaa, ibl, orthographic) only through push constants, plus a few
-  // session-fixed #defines (GPUcompress, interlock, localSize, blockSize),
+  // session-fixed #defines (GPUcompress, localSize, blockSize),
   // so compile each module exactly once per session; pipeline (re)creation
   // reuses them.
   if (!shaderModules.empty())
@@ -3621,28 +3803,38 @@ void AsyVkRender::createShaderModules()
   auto const frag = [this](std::string const& file, std::vector<std::string> const& options) {
     return createShaderModule(EShLangFragment, SHADER_DIRECTORY + file, options);
   };
+  // Append OPAQUECAPTURE for the four *TransFrag modules below, which are used
+  // only by opaque batches in a transparency scene and so are the ones that
+  // need to capture.  The vertex stage is unchanged: OPAQUECAPTURE adds a
+  // fragment output and nothing else, so the two stages' interfaces still
+  // match.
+  auto const withCapture = [this, &optionsFor](std::vector<std::string> const& base, PipelineType type) {
+    std::vector<std::string> options = optionsFor(base, type);
+    options.emplace_back("OPAQUECAPTURE");
+    return options;
+  };
 
   std::vector<std::string> const noOptions;
   // Material triangles and lines share shaders and defines.
   shaderModules[MaterialVert] = vert("vertex.glsl", optionsFor(materialShaderOptions, PIPELINE_OPAQUE));
   shaderModules[MaterialFrag] = frag("fragment.glsl", optionsFor(materialShaderOptions, PIPELINE_OPAQUE));
   shaderModules[MaterialTransVert] = vert("vertex.glsl", optionsFor(materialShaderOptions, PIPELINE_TRANSPARENT));
-  shaderModules[MaterialTransFrag] = frag("fragment.glsl", optionsFor(materialShaderOptions, PIPELINE_TRANSPARENT));
+  shaderModules[MaterialTransFrag] = frag("fragment.glsl", withCapture(materialShaderOptions, PIPELINE_TRANSPARENT));
   // Color triangles
   shaderModules[ColorVert] = vert("vertex.glsl", optionsFor(colorShaderOptions, PIPELINE_OPAQUE));
   shaderModules[ColorFrag] = frag("fragment.glsl", optionsFor(colorShaderOptions, PIPELINE_OPAQUE));
   shaderModules[ColorTransVert] = vert("vertex.glsl", optionsFor(colorShaderOptions, PIPELINE_TRANSPARENT));
-  shaderModules[ColorTransFrag] = frag("fragment.glsl", optionsFor(colorShaderOptions, PIPELINE_TRANSPARENT));
+  shaderModules[ColorTransFrag] = frag("fragment.glsl", withCapture(colorShaderOptions, PIPELINE_TRANSPARENT));
   // Triangle groups
   shaderModules[TriangleVert] = vert("vertex.glsl", optionsFor(triangleShaderOptions, PIPELINE_OPAQUE));
   shaderModules[TriangleFrag] = frag("fragment.glsl", optionsFor(triangleShaderOptions, PIPELINE_OPAQUE));
   shaderModules[TriangleTransVert] = vert("vertex.glsl", optionsFor(triangleShaderOptions, PIPELINE_TRANSPARENT));
-  shaderModules[TriangleTransFrag] = frag("fragment.glsl", optionsFor(triangleShaderOptions, PIPELINE_TRANSPARENT));
+  shaderModules[TriangleTransFrag] = frag("fragment.glsl", withCapture(triangleShaderOptions, PIPELINE_TRANSPARENT));
   // Points
   shaderModules[PointVert] = vert("vertex.glsl", optionsFor(pointShaderOptions, PIPELINE_OPAQUE));
   shaderModules[PointFrag] = frag("fragment.glsl", optionsFor(pointShaderOptions, PIPELINE_OPAQUE));
   shaderModules[PointTransVert] = vert("vertex.glsl", optionsFor(pointShaderOptions, PIPELINE_TRANSPARENT));
-  shaderModules[PointTransFrag] = frag("fragment.glsl", optionsFor(pointShaderOptions, PIPELINE_TRANSPARENT));
+  shaderModules[PointTransFrag] = frag("fragment.glsl", withCapture(pointShaderOptions, PIPELINE_TRANSPARENT));
   // Count pass: empty options, +WIDTH for points, +GPUCOMPRESS if enabled.
   std::vector<std::string> countOptions;
   if (GPUcompress)
@@ -3693,7 +3885,7 @@ void AsyVkRender::createGraphicsPipelines()
       *shaderModules[MaterialVert], *shaderModules[MaterialFrag],
       *shaderModules[MaterialTransVert], *shaderModules[MaterialTransFrag],
       *shaderModules[CountVert], *shaderModules[CountFrag],
-      "materialPipeline", 0, true, false, false, false
+      "materialPipeline", 0, true, false
     },
     // Color triangles
     {
@@ -3701,7 +3893,7 @@ void AsyVkRender::createGraphicsPipelines()
       *shaderModules[ColorVert], *shaderModules[ColorFrag],
       *shaderModules[ColorTransVert], *shaderModules[ColorTransFrag],
       *shaderModules[CountVert], *shaderModules[CountFrag],
-      "colorPipeline", 0, true, false, false, false
+      "colorPipeline", 0, true, false
     },
     // Triangle groups
     {
@@ -3709,7 +3901,7 @@ void AsyVkRender::createGraphicsPipelines()
       *shaderModules[TriangleVert], *shaderModules[TriangleFrag],
       *shaderModules[TriangleTransVert], *shaderModules[TriangleTransFrag],
       *shaderModules[CountVert], *shaderModules[CountFrag],
-      "trianglePipeline", 0, true, false, false, false
+      "trianglePipeline", 0, true, false
     },
     // Lines (share the material shaders)
     {
@@ -3717,7 +3909,7 @@ void AsyVkRender::createGraphicsPipelines()
       *shaderModules[MaterialVert], *shaderModules[MaterialFrag],
       *shaderModules[MaterialTransVert], *shaderModules[MaterialTransFrag],
       *shaderModules[CountVert], *shaderModules[CountFrag],
-      "linePipeline", 0, true, false, false, false
+      "linePipeline", 0, true, false
     },
     // Points
     {
@@ -3730,7 +3922,7 @@ void AsyVkRender::createGraphicsPipelines()
       *shaderModules[PointVert], *shaderModules[PointFrag],
       *shaderModules[PointTransVert], *shaderModules[PointTransFrag],
       *shaderModules[PointCountVert], *shaderModules[CountFrag],
-      "pointPipeline", 0, true, false, false, false
+      "pointPipeline", 0, true, false
     }
   };
 
@@ -3746,7 +3938,7 @@ void AsyVkRender::createGraphicsPipelines()
       vk::ShaderModule(), vk::ShaderModule(),
       *shaderModules[TransparentVert], *shaderModules[TransparentFrag],
       *shaderModules[CountVert], *shaderModules[CountFrag],
-      "transparentPipeline", 1, false, true, false, false
+      "transparentPipeline", 1, false
   };
   createPipelineSet<ColorVertex>(transparentPipelines, transparentConfig, PIPELINE_TRANSPARENT, PIPELINE_MAX);
 
@@ -3755,7 +3947,7 @@ void AsyVkRender::createGraphicsPipelines()
       *shaderModules[ScreenVert], *shaderModules[CompressFrag],
       vk::ShaderModule(), vk::ShaderModule(),
       vk::ShaderModule(), vk::ShaderModule(),
-      "compressPipeline", 2, false, false, true, true
+      "compressPipeline", 2, false, true
   };
   createGraphicsPipeline<ColorVertex>(PIPELINE_COMPRESS, compressPipeline, compressConfig);
 
@@ -3777,7 +3969,7 @@ void AsyVkRender::createBlendPipeline() {
       *shaderModules[ScreenVert], *shaderModules[BlendFrag],
       vk::ShaderModule(), vk::ShaderModule(),
       vk::ShaderModule(), vk::ShaderModule(),
-      "blendPipeline", 2, false, false, true, true
+      "blendPipeline", 2, false, true
   };
   createGraphicsPipeline<ColorVertex>(PIPELINE_DONTCARE, blendPipeline, blendConfig);
 
@@ -3894,13 +4086,32 @@ void AsyVkRender::createAttachments()
   setDebugObjectName(vk::Image(depthImg.getImage()), "depthImg");
   setDebugObjectName(*depthImageView, "depthImageView");
 
-  depthResolveImg = createImage(backbufferExtent.width, backbufferExtent.height, vk::SampleCountFlagBits::e1, vk::Format::eD32Sfloat,
+  // Single-sample depth for graphicsRenderPass; opaqueGraphicsRenderPass uses
+  // the multisampled depthImg above.
+  graphicsDepthImg = createImage(backbufferExtent.width, backbufferExtent.height, vk::SampleCountFlagBits::e1, vk::Format::eD32Sfloat,
           vk::ImageUsageFlagBits::eDepthStencilAttachment,
           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
   );
-  createImageView(vk::Format::eD32Sfloat, vk::ImageAspectFlagBits::eDepth, depthResolveImg.getImage(), depthResolveImageView);
-  setDebugObjectName(vk::Image(depthResolveImg.getImage()), "depthResolve");
-  setDebugObjectName(*depthResolveImageView, "depthResolveImageView");
+  createImageView(vk::Format::eD32Sfloat, vk::ImageAspectFlagBits::eDepth, graphicsDepthImg.getImage(), graphicsDepthImageView);
+  setDebugObjectName(vk::Image(graphicsDepthImg.getImage()), "graphicsDepth");
+  setDebugObjectName(*graphicsDepthImageView, "graphicsDepthImageView");
+
+  // The opaque capture attachment: linear color in rgb, gl_FragCoord.z in
+  // alpha.  Subpass 0 uses it as a color attachment and subpass 2 as an input
+  // attachment, so both usage flags are required -- the latter for
+  // VUID-VkSubpassDescription-pInputAttachments-02647.  Reassigning captureImg
+  // destroys the previous image, which is what makes this safe to re-run on
+  // resize; writeCaptureDescriptor() then repoints the descriptor at the new
+  // view.
+  constexpr auto captureFormat=vk::Format::eR32G32B32A32Sfloat;
+
+  captureImg = createImage(backbufferExtent.width, backbufferExtent.height, vk::SampleCountFlagBits::e1, captureFormat,
+          vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eInputAttachment,
+          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+  );
+  createImageView(captureFormat, vk::ImageAspectFlagBits::eColor, captureImg.getImage(), captureImageView);
+  setDebugObjectName(vk::Image(captureImg.getImage()), "captureImg");
+  setDebugObjectName(*captureImageView, "captureImageView");
 }
 
 void AsyVkRender::updateUniformBuffer(uint32_t currentFrame)
@@ -4026,18 +4237,43 @@ void AsyVkRender::beginCountFrameRender(int imageIndex)
 
 void AsyVkRender::beginGraphicsFrameRender(int imageIndex)
 {
+  // pClearValues is indexed by attachment *number*, and the two render passes
+  // number their attachments differently, so each gets its own array.  Only
+  // the elements corresponding to cleared attachments are read.
   std::array<vk::ClearValue, 3> clearColors;
+  vk::RenderPass renderPass;
+  vk::Framebuffer framebuffer;
+  uint32_t clearCount;
 
-  clearColors[0]= vk::ClearValue(Background);
-  clearColors[1].depthStencil.depth = 1.f;
-  clearColors[1].depthStencil.stencil = 0;
-  clearColors[2] = vk::ClearValue(Background);
+  if (Opaque) {
+    // opaqueGraphicsRenderPass: [0]=color, [1]=depth, [2]=resolve target.
+    clearColors[0]= vk::ClearValue(Background);
+    clearColors[1].depthStencil.depth = 1.f;
+    clearColors[1].depthStencil.stencil = 0;
+    clearColors[2] = vk::ClearValue(Background);
+    clearCount=3u;
+    renderPass=*opaqueGraphicsRenderPass;
+    framebuffer=*opaqueGraphicsFramebuffers[imageIndex];
+  } else {
+    // graphicsRenderPass: [0]=depth, [1]=color, [2]=capture.
+    clearColors[0].depthStencil.depth = 1.f;
+    clearColors[0].depthStencil.stencil = 0;
+    clearColors[1] = vk::ClearValue(Background);
+    // alpha=0 is the "no opaque geometry here" sentinel blend.glsl tests; rgb
+    // is meaningless wherever alpha is 0.
+    clearColors[2]=vk::ClearValue(
+      vk::ClearColorValue(std::array<float, 4>{0.f, 0.f, 0.f, 0.f})
+    );
+    clearCount=3u;
+    renderPass=*graphicsRenderPass;
+    framebuffer=*graphicsFramebuffers[imageIndex];
+  }
 
   auto renderPassInfo = vk::RenderPassBeginInfo(
-    Opaque ? *opaqueGraphicsRenderPass : *graphicsRenderPass,
-    Opaque ? *opaqueGraphicsFramebuffers[imageIndex] : *graphicsFramebuffers[imageIndex],
+    renderPass,
+    framebuffer,
     vk::Rect2D(vk::Offset2D(0, 0), backbufferExtent),
-    clearColors.size(),
+    clearCount,
     &clearColors[0]
   );
 
@@ -4310,18 +4546,10 @@ void AsyVkRender::refreshBuffers(FrameObject & object, int imageIndex) {
   beginCountFrameRender(imageIndex);
   currentCommandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *graphicsPipelineLayout, 0, 1, &*object.descriptorSet, 0, nullptr);
 
-  if (!interlock) {
-    drawBuffer(object.pointBuffers, &pointData,
-               *pointPipelines[PIPELINE_COUNT]);
-    drawBuffer(object.lineBuffers, &lineData,
-               *linePipelines[PIPELINE_COUNT]);
-    drawBuffer(object.materialBuffers, &materialData,
-               *materialPipelines[PIPELINE_COUNT]);
-    drawBuffer(object.colorBuffers, &colorData,
-               *colorPipelines[PIPELINE_COUNT]);
-    drawBuffer(object.triangleBuffers, &triangleData,
-               *trianglePipelines[PIPELINE_COUNT]);
-  }
+  // Opaque geometry never enters the fragment[]/depth[] lists: it is captured
+  // into a framebuffer attachment, so counting it here would reserve region
+  // space that is never filled and inflate every pixel's list extent.
+  // Transparent fragments are counted below, unconditionally.
 
   nextSubpass(currentCommandBuffer);
 
@@ -4334,6 +4562,11 @@ void AsyVkRender::refreshBuffers(FrameObject & object, int imageIndex) {
   if (GPUcompress) {
     std::uint32_t* p = elemBfMappedMem->getCopyPtr();
     p[0]=1;
+    // elementBf is HOST_VISIBLE|HOST_CACHED without COHERENT, so this host
+    // write has to be flushed before it is submitted: otherwise the compress
+    // pass can read a stale element count and every downstream transparency
+    // computation (elements, g, the sum dispatches) is wrong.
+    elemBfMappedMem->flush();
 
     compressCount(object);
     endFrameRender();
@@ -4379,7 +4612,6 @@ void AsyVkRender::refreshBuffers(FrameObject & object, int imageIndex) {
     // Invalidate cached host-visible memory before reading GPU results.
     elemBfMappedMem->invalidate();
     elements=p[0];
-    p[0]=1;
   } else {
     endFrameRender();
     endFrameCommands();
@@ -4533,8 +4765,10 @@ void AsyVkRender::preDrawBuffers(FrameObject & object, int imageIndex)
 
     refreshBuffers(object, imageIndex);
     resizeFragmentBuffer(object);
-    if (!interlock)
-      copied=true;
+    // The count pass uploads only the transparent data: opaque geometry is
+    // captured into an attachment rather than demoted into the lists, so its
+    // vertex/index buffers are uploaded by drawBuffers() instead, which sets
+    // `copied` just before drawing the transparent batch.
   }
 }
 
@@ -4550,12 +4784,10 @@ void AsyVkRender::drawBuffers(FrameObject & object, int imageIndex)
 
   if(!Opaque) {
     // The transparent data was already uploaded during the count pass in
-    // refreshBuffers (which always draws the transparent COUNT pipeline, even
-    // when interlock causes the opaque count draws to be skipped).  With
-    // interlock, `copied` had to stay false through the opaque draws above so
-    // those buffers could upload, but that would make drawTransparent re-upload
-    // the identical transparent vertices/indices a second time.  Set it here --
-    // after the opaque uploads but before drawTransparent (mirrors glrender).
+    // refreshBuffers (which always draws the transparent COUNT pipeline).  Set
+    // `copied` here -- after the opaque uploads but before drawTransparent --
+    // so drawTransparent does not re-upload the identical transparent
+    // vertices/indices a second time.
     // The first upload is guaranteed complete before this pass reads the
     // buffer: the count/compute submission waited on the transfer semaphore
     // and resizeFragmentBuffer() waited on inComputeFence (or the GPUcompress
@@ -4672,7 +4904,7 @@ void AsyVkRender::drawFrame()
   // fxaa is deliberately not polled here: in addition to the push constant
   // (constants[3] bit 3) it gates the post-process pass dispatch and pipeline
   // creation, so it remains session-fixed.  The remaining shader #defines
-  // (GPUcompress, interlock, localSize, blockSize) are session-fixed as well,
+  // (GPUcompress, localSize, blockSize) are session-fixed as well,
   // so the modules compiled once per session (see createShaderModules) stay
   // valid.
   if (recreatePipeline)

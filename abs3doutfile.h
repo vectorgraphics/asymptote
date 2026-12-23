@@ -25,6 +25,11 @@ public:
 
   void setKEY(const string& KEY) {this->KEY=KEY;}
 
+  // A scene fact only some formats carry: whether anything in it has to be composited
+  // per pixel. Told before `close()`, since it is known only once the elements have been
+  // written, and formats that cannot express it ignore it.
+  virtual void setSceneOpaque(bool) {}
+
   virtual void close()=0;
 
   virtual void addPatch(triple const* controls, prc::RGBAColour const* c)=0;

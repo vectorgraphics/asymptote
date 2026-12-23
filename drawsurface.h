@@ -25,6 +25,15 @@ namespace camp {
 void storecolor(float *colors, int i, const vm::array &pens, int j);
 #endif
 
+// Whether geometry has to be composited per pixel is decided here and nowhere else: an
+// alpha below 1 cannot be drawn in any order. Patches offer four corner colours or one
+// material, triangles a colour per vertex, and both ask this of the alphas they hold.
+inline bool transparentColours(const prc::RGBAColour* c, size_t n) {
+  for(size_t i=0; i < n; ++i)
+    if(c[i].A < 1.0) return true;
+  return false;
+}
+
 class drawSurface : public drawElement {
 protected:
   triple *controls;
@@ -52,8 +61,24 @@ protected:
 public:
 #ifdef HAVE_RENDERER
   BezierCurve C;
-  bool transparent;
 #endif
+  // Copied from the rule below whenever a renderer runs, to choose between shader
+  // variants. A file output asks `isTransparent()` instead: nothing renders for one, so
+  // this member would otherwise be read unassigned.
+  bool transparent = false;
+
+  // The scene's own answer, asked of the geometry rather than of a frame: its vertex
+  // colours, or its material when it has none. This is what `render()` sets `transparent`
+  // from as well.
+  bool isTransparent() const override {
+    if(colors)
+      return transparentColours(colors,nColors());
+    return diffuse.A < 1.0;
+  }
+
+  // Four corner colours for a patch or a quad, three for a triangle: the count the
+  // constructor allocates, said once so the two cannot drift apart.
+  size_t nColors() const { return ncontrols == 16 || ncontrols == 4 ? 4 : 3; }
 
   string wrongsize() {
     return (ncontrols == 16 ? "4x4" : "triangular")+
@@ -96,7 +121,7 @@ public:
     emissive=rgba(vm::read<camp::pen>(p,1));
     specular=rgba(vm::read<camp::pen>(p,2));
 
-    size_t nodes=(ncontrols == 16 ? 4 : 3);
+    size_t nodes=nColors();
     size_t size=checkArray(&pens);
     if(size > 0) {
       if(size != nodes) reportError("one vertex pen required per node");
@@ -362,6 +387,11 @@ public:
     emissive=rgba(vm::read<camp::pen>(p,1));
     specular=rgba(vm::read<camp::pen>(p,2));
   }
+
+  // A primitive composites on its material's alpha, which is all this element can
+  // contribute. The mesh siblings emitted beside a primitive say the same thing; nothing
+  // here depends on their being present.
+  bool isTransparent() const override { return diffuse.A < 1.0; }
 
   drawPRC(const vm::array& t, const vm::array&p, double opacity,
           double shininess, double metallic, double fresnel0, bool lightOn=false) :
@@ -681,6 +711,14 @@ public:
 class drawTriangles : public drawBaseTriangles {
   size_t nC;
   prc::RGBAColour*C;
+
+  // Every colour this element writes rather than the three of each triangle: a colour
+  // below 1 that no triangle ends up using would cost the per-pixel path and nothing
+  // else, while the reverse would claim an opaque scene that is not.
+  bool isTransparent() const override {
+    if(C && transparentColours(C,nC)) return true;
+    return diffuse.A < 1.0;
+  }
   uint32_t (*CI)[3]=nullptr;
   size_t Ci;
 

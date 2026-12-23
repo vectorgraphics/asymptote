@@ -199,6 +199,12 @@ public:
     return false;
   }
 
+  // Does this element write geometry that has to be composited per pixel? Asked of the
+  // scene data rather than of a rendered frame, so the answer does not depend on what is
+  // on screen -- which is what lets a page settle its engine before anything is drawn.
+  // Nothing answers it unless it can emit transparency.
+  virtual bool isTransparent() const { return false; }
+
   // Used to compute deviation of a surface from a quadrilateral.
   virtual void displacement() {}
 

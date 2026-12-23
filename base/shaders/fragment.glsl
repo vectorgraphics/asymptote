@@ -41,16 +41,6 @@ layout(binding = 6, std430) buffer DepthBuffer
   float depth[];
 };
 
-layout(binding = 7, std430) buffer OpaqueBuffer
-{
-  vec4 opaqueColor[];
-};
-
-layout(binding = 8, std430) buffer OpaqueDepthBuffer
-{
-  float opaqueDepth[];
-};
-
 #ifdef GPUCOMPRESS
 layout(binding=9, std430) buffer indexBuffer
 {
@@ -105,6 +95,22 @@ vec4 outColor;
 layout(location = 0) out vec4 outColor;
 #endif
 
+#ifdef OPAQUECAPTURE
+// Second color attachment of subpass 0.  Carries the captured opaque base to
+// the blend pass as an input attachment: linear color in rgb, and
+// gl_FragCoord.z in alpha.  This requires linearColor.a == 1 -- alpha is
+// overwritten with depth here and blend rebuilds the base as vec4(cap.rgb,
+// 1.0), so a semi-transparent fragment captured this way would silently render
+// fully opaque.  Patches satisfy it by construction (alpha < 1 goes to the
+// transparent lists), and points reach this path unconditionally, being opaque
+// only because drawPixel::render never varies their alpha; if pixel() ever gains
+// transparency it must join the accumulate path, not be captured here.
+// Cleared to alpha=0 each frame, which is the "no opaque geometry here"
+// sentinel -- gl_FragCoord.z == 0 would mean a fragment exactly on the near
+// plane, which Asymptote never generates.
+layout(location = 1) out vec4 captureOut;
+#endif
+
 vec3 Emissive;
 
 vec3 normal;
@@ -112,11 +118,9 @@ vec3 normal;
 const float gamma=2.2;
 const float invGamma=1.0/gamma;
 
-/**
- * @brief Converts linear color (measuring photon count) to srgb (what our brain thinks
- * is the brightness
- * example linearToPerceptual(vec3(0.5)) is approximately vec3(0.729)
- */
+// Converts linear color (measuring photon count) to srgb, what our brain
+// thinks of as brightness; e.g. linearToPerceptual(vec3(0.5)) is
+// approximately vec3(0.729).
 vec3 linearToPerceptual(vec3 inColor)
 {
   // an actual 0.5 brightness (half amount of photons) would
@@ -166,8 +170,8 @@ vec3 IBLColor(vec3 viewDir)
   //
   // based on the split sum formula approximation
   // L(v)=\int_\Omega L(l)f(l,v) \cos \theta_l
-  // which, by the split sum approiximation (assuming independence+GGX distrubition),
-  // roughly equals (within a margin of error)
+  // which, by the split sum approximation (assuming independence+GGX
+  // distribution), roughly equals (within a margin of error)
   // [\int_\Omega L(l)] * [\int_\Omega f(l,v) \cos \theta_l].
   // the first term is the reflectance irradiance integral
 
@@ -233,7 +237,6 @@ vec3 BRDF(vec3 viewDirection, vec3 lightDirection)
 }
 
 void main() {
-
   uint nlights = push.constants[0];
 
 #ifdef NORMAL
@@ -274,11 +277,11 @@ void main() {
   outColor = mat.emissive;
 #endif /*NORMAL*/
 
-  // for reasons, the swapchain/FXAA shader expects a "perceptual" color,
-  // while all of our calculations have been linear (i.e. by measuring photon counts)
-  // (e.g. our 0.5 is much much brighter than what swap chain/monitor thinks 0.5 is)
-  // need to give the output image the color our brain perceives with the same photon count
-  // as the original pixel
+  // for reasons, the swapchain/FXAA shader expects a "perceptual" color, while
+  // all of our calculations have been linear (i.e. by measuring photon counts)
+  // (e.g. our 0.5 is much much brighter than what swap chain/monitor thinks
+  // 0.5 is) need to give the output image the color our brain perceives with
+  // the same photon count as the original pixel
   vec4 linearColor=outColor;
 
   // Convert to perceptual space if the sRGB flag (push.constants[3] bit 1)
@@ -290,24 +293,32 @@ void main() {
     outColor=linearColor;
   }
 
+#if defined(OPAQUECAPTURE)
+  // Opaque capture.  This pipeline draws with depthCompareOp=LESS and depth
+  // write ON, so the hardware depth test does all of the winner selection: a
+  // fragment that loses writes neither depth nor either color attachment, and
+  // the winner writes all three from the same invocation.  The captured base
+  // lands in a framebuffer attachment, whose writes are gated by the depth
+  // test on every implementation.  Nearest wins; equal-depth ties go
+  // to the first arrival.
+  //
+  // This is deliberately outside the WIDTH guard below.  WIDTH marks a point
+  // pipeline and excludes only the PSI accumulate path, which a point never
+  // takes; leaving the capture inside it too would declare captureOut without
+  // ever storing it, and a pixel covered by a point would then composite over
+  // the background instead of over the point.
+  captureOut=vec4(linearColor.rgb,gl_FragCoord.z);
+#else
 #ifndef WIDTH
-#if defined(TRANSPARENT) || (!defined(HAVE_INTERLOCK) && !defined(OPAQUE))
+#if defined(TRANSPARENT)
+  // Transparent geometry: push this fragment into the pixel's list for the
+  // blend pass to sort and composite.
   uint pixel=uint(gl_FragCoord.y)*push.constants[1]+uint(gl_FragCoord.x);
   uint element=INDEX(pixel);
   uint listIndex=atomicAdd(offset[element],-1u)-1u;
   fragment[listIndex]=linearColor;
   depth[listIndex]=gl_FragCoord.z;
   discard;
-#else
-#if defined(HAVE_INTERLOCK) && !defined(OPAQUE)
-  uint pixel=uint(gl_FragCoord.y)*push.constants[1]+uint(gl_FragCoord.x);
-  beginInvocationInterlockARB();
-  if(opaqueDepth[pixel] == 0.0 || gl_FragCoord.z < opaqueDepth[pixel])
-    {
-    opaqueDepth[pixel]=gl_FragCoord.z;
-    opaqueColor[pixel]=linearColor;
-  }
-  endInvocationInterlockARB();
 #endif
 #endif
 #endif
