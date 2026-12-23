@@ -682,6 +682,7 @@ describe("WebGPUEngine.init: the async/sync seam (D0)", () => {
     expect(warn).not.toHaveBeenCalled();
     expect(engine.isDelegated).toBe(false);
   });
+
 });
 
 describe("one device per page", () => {
@@ -833,9 +834,55 @@ describe("one device per page", () => {
       expect(canvas.configured).toHaveLength(0);
     }
 
+    // One line for all four frames: the page has been told, and a gallery of images
+    // would otherwise say the same thing once per image. See `reportedOnPage()`.
     const warnings = warn.mock.calls.filter((call) => /unavailable/.test(String(call[0])));
-    expect(warnings).toHaveLength(4);
+    expect(warnings).toHaveLength(1);
     expect(refused).not.toHaveBeenCalled();
+  });
+
+  it("says so for every image whose own canvas cannot be used", async () => {
+    // Which element already carries another kind of context is a fact about that element
+    // and not about the page: on a page where one image's canvas is taken and the rest
+    // are free, only the taken ones have to explain themselves. Reporting it once per
+    // page would silence the second and third for no reason anyone could act on.
+    sharedPage();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { device } = fakeDevice();
+    stubGPU({ requestAdapter: async () => ({ requestDevice: async () => device }) });
+
+    for (let i = 0; i < 3; i++) {
+      const { canvas } = fakeCanvas(device);
+      // Something else owns this element for life, so `getContext("webgpu")` returns null
+      // and the engine can only fall back.
+      canvas.getContext("2d");
+      const engine = new WebGPUEngine();
+      engine.init(canvas, false);
+      await flush();
+    }
+
+    expect(warn.mock.calls.filter((call) => /unavailable/.test(String(call[0])))).toHaveLength(3);
+  });
+
+  it("says it to every frame where no page can be told", async () => {
+    // Without a document to share through -- node, or an embedder on another origin --
+    // there is nobody to report on the page's behalf, so each frame speaks for itself
+    // rather than going quiet on the strength of a page it cannot see.
+    noPage();
+    stubGPU({
+      requestAdapter: async () => ({
+        requestDevice: async () => Promise.reject(new Error("no adapter")),
+      }),
+    });
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    for (let i = 0; i < 3; i++) {
+      const engine = new WebGPUEngine();
+      engine.init(fakeCanvas(null).canvas, false);
+      await flush();
+    }
+
+    expect(warn.mock.calls.filter((call) => /unavailable/.test(String(call[0])))).toHaveLength(3);
   });
 
   it("forgets a device the platform loses, so the next frame asks afresh", async () => {

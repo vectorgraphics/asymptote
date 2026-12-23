@@ -206,6 +206,34 @@ async function platformDevice(gpu: GPU): Promise<GPUDevice> {
  *  the `asygl` and `offscreen` slots `WebGLEngine.initGL()` caches its context in. */
 export const PAGE_DEVICE = "asyglDevice";
 
+/** Where a page keeps the fallbacks its frames have already been told about. */
+const PAGE_WARNINGS = "asyglReported";
+
+/** How many distinct reasons a page remembers: past that it reports again rather than
+ *  keep a list for the life of the document. */
+const MAX_REPORTED_REASONS = 8;
+
+/** Has this page already been told about this reason?
+ *
+ *  A gallery gives every image a frame and they fall back together, so one line per image
+ *  says the same thing N times and buries what is worth reading. Reasons are kept apart
+ *  rather than collapsed into a single notice, so a page whose frames fail differently
+ *  still reports each way it failed; a frame that cannot see a document reports for
+ *  itself. */
+function reportedOnPage(detail: string): boolean {
+  const scope = pageScope();
+  if (!scope) return false;
+  try {
+    const seen = (scope[PAGE_WARNINGS] as string[] | undefined) ?? [];
+    if (seen.includes(detail)) return true;
+    if (seen.length < MAX_REPORTED_REASONS) scope[PAGE_WARNINGS] = [...seen, detail];
+    return false;
+  } catch {
+    /* a document that will not take a write gets no quiet */
+  }
+  return false;
+}
+
 /** Take a device off the page, but only while it is still the one there: by now another
  *  frame may have replaced it. A document that refuses writes is a no-op throughout. */
 function dropPageDevice(scope: Record<string, unknown>, pending: Promise<GPUDevice>): void {
@@ -1824,7 +1852,9 @@ export class WebGPUEngine implements Renderer {
       if (!gpu) throw new Error("navigator.gpu is unavailable");
       device = await this.acquireSharedDevice(gpu);
     } catch (error) {
-      this.fallbackToWebGL(error);
+      // No gpu, no adapter, or a device refused: the same answer for every image on the
+      // page, so it is said once.
+      this.fallbackToWebGL(error, true);
       return;
     }
     // Assign before configuring: `createDepthView` reads `this.device`, and
@@ -1850,7 +1880,9 @@ export class WebGPUEngine implements Renderer {
       this.releaseGpuResources();
       this.releaseDevice(device);
       this.device = null;
-      this.fallbackToWebGL(error);
+      // The modules are compiled from the device's own limits, so a failure here is a
+      // fact about the platform rather than about this scene.
+      this.fallbackToWebGL(error, true);
       return;
     }
     // Point of no return. `getContext("webgpu")` gives the canvas exactly one
@@ -1863,10 +1895,14 @@ export class WebGPUEngine implements Renderer {
         // Nothing was claimed, so this is the recoverable kind of failure after
         // all: release what we hold and let WebGL have the canvas. A page that
         // cannot get WebGPU should still draw.
+        //
+        // Not a page-wide fact: which element already carries another kind of context
+        // is a property of this canvas alone, so on a page where one image's element is
+        // taken and the rest are free, only this one has to say so.
         this.releaseGpuResources();
         this.releaseDevice(device);
         this.device = null;
-        this.fallbackToWebGL(error);
+        this.fallbackToWebGL(error, false);
         return;
       }
       // Unrecoverable: the canvas is claimed but unusable, and the D0 fallback
@@ -2223,11 +2259,20 @@ export class WebGPUEngine implements Renderer {
     this.captureView = this.captureTexture.createView();
   }
 
-  /** Build the WebGL fallback and hand it the same surface. */
-  private fallbackToWebGL(reason: unknown): void {
-    if (this.delegate) return; // already fell back: warn exactly once
+  /** Build the WebGL fallback and hand it the same surface.
+   *
+   *  `pageWide` says whether the reason is a fact about the platform or about this
+   *  image. A page of images falls back together when there is no adapter to be had, and
+   *  saying so once per image buries what is worth reading; but a canvas that will not
+   *  give a WebGPU context belongs to one element, and only that image has to explain
+   *  itself. So the caller states which it is rather than the message being guessed at
+   *  -- two images failing for different reasons must both be heard. */
+  private fallbackToWebGL(reason: unknown, pageWide: boolean): void {
+    if (this.delegate) return; // already fell back: this frame says nothing more
     const detail = reason instanceof Error ? reason.message : String(reason);
-    console.warn(`AsyGL: WebGPU unavailable (${detail}); falling back to 'webgl'.`);
+    if (!pageWide || !reportedOnPage(detail)) {
+      console.warn(`AsyGL: WebGPU unavailable (${detail}); falling back to 'webgl'.`);
+    }
     const delegate = new WebGLEngine();
     try {
       delegate.init(this.surface, this.alpha);
