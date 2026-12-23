@@ -224,6 +224,8 @@ void jsfile::finish(string name)
       out << newl << drawElement::centers[i] << ",";
     out << newl << drawElement::centers[last] << newl << "];" << newl;
   }
+  // Where the web layer needs it: the last fact before `webGLStart()` runs.
+  out << s << "opaque=" << std::boolalpha << sceneOpaque << ";" << newl << newl;
   out << "</script>"
       << newl << "</head>"
       << newl << newl << "<body style=\"overflow: hidden;\" onload=\"webGLStart();\">"

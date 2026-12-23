@@ -1689,10 +1689,16 @@ bool picture::shipout3(const string& prefix, const string& format,
 #endif
 
     if(fileObj) {
+      // One pass, and no second look at the geometry: an element says whether it can emit
+      // transparency, and the outfile is told before it closes so the fact lands with the
+      // scene data rather than in a pass of its own.
+      bool opaque=true;
       for (auto& p : pic->nodes) {
         assert(p);
+        if(p->isTransparent()) opaque=false;
         p->write(fileObj);
       }
+      fileObj->setSceneOpaque(opaque);
 
       fileObj->close();
       delete fileObj;

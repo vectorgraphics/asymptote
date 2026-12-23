@@ -8,6 +8,7 @@
 // the factory -- no changes to core/ or dom/ are required.
 
 import type { mat3, mat4 } from "gl-matrix";
+import { W } from "../core/types";
 import { WebGLEngine } from "./webgl/webgl";
 import { WebGPUEngine } from "./webgpu/webgpu";
 
@@ -180,6 +181,14 @@ export type EngineChoice = "webgl" | "webgpu" | "auto";
 /** Read the engine choice. `document.asy` is the C++/JS config object; the
  *  field is additive, and a page that never sets it gets `'auto'` -- the best
  *  engine available, which is WebGPU where one exists and WebGL otherwise. */
+/** Does this page carry Asymptote's own verdict that nothing needs compositing?
+ *
+ *  `W` is the page's `document.asy`, so a page written by an older Asymptote -- which
+ *  never emits the flag -- leaves it false and keeps today's behaviour. */
+function isOpaqueEmbeddedScene(): boolean {
+  return W.embedded && W.opaque === true;
+}
+
 function readEngineChoice(): EngineChoice {
   const asy = typeof document !== "undefined" ? (document as any).asy : null;
   if (asy) {
@@ -221,6 +230,13 @@ function readEngineChoice(): EngineChoice {
  */
 export function createRenderer(): Renderer {
   const choice = readEngineChoice();
+  // An embedded picture that needs no per-pixel compositing gets WebGL outright: a page
+  // of them would otherwise ask for one device each, and exact transparency is worth
+  // nothing to a scene that has none. IBL is the exception -- the maps are textures this
+  // engine cannot sample, so such a scene keeps WebGPU whatever else is true of it. A
+  // page that asks for `webgpu` by name still gets it: this changes a default, not an
+  // answer.
+  if (choice === "auto" && isOpaqueEmbeddedScene() && !W.ibl) return new WebGLEngine();
   switch (choice) {
     case "webgl":
       return new WebGLEngine();

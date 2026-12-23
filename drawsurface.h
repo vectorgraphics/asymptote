@@ -25,6 +25,15 @@ namespace camp {
 void storecolor(float *colors, int i, const vm::array &pens, int j);
 #endif
 
+// Whether geometry has to be composited per pixel is decided here and nowhere else: an
+// alpha below 1 cannot be drawn in any order. Patches offer four corner colours or one
+// material, triangles a colour per vertex, and both ask this of the alphas they hold.
+inline bool transparentColours(const prc::RGBAColour* c, size_t n) {
+  for(size_t i=0; i < n; ++i)
+    if(c[i].A < 1.0) return true;
+  return false;
+}
+
 class drawSurface : public drawElement {
 protected:
   triple *controls;
@@ -52,8 +61,20 @@ protected:
 public:
 #ifdef HAVE_RENDERER
   BezierCurve C;
-  bool transparent;
 #endif
+  // Copied from the rule below whenever a renderer runs, to choose between shader
+  // variants. A file output asks `isTransparent()` instead: nothing renders for one, so
+  // this member would otherwise be read unassigned.
+  bool transparent = false;
+
+  // The scene's own answer, asked of the geometry rather than of a frame -- four corner
+  // colours for a patch, three for a triangular one, and the material when there are no
+  // vertex colours. This is what `render()` sets `transparent` from as well.
+  bool isTransparent() const override {
+    if(colors)
+      return transparentColours(colors, ncontrols == 16 || ncontrols == 4 ? 4 : 3);
+    return diffuse.A < 1.0;
+  }
 
   string wrongsize() {
     return (ncontrols == 16 ? "4x4" : "triangular")+
@@ -681,6 +702,14 @@ public:
 class drawTriangles : public drawBaseTriangles {
   size_t nC;
   prc::RGBAColour*C;
+
+  // Every colour this element writes rather than the three of each triangle: a colour
+  // below 1 that no triangle ends up using would cost the per-pixel path and nothing
+  // else, while the reverse would claim an opaque scene that is not.
+  bool isTransparent() const override {
+    if(C && transparentColours(C,nC)) return true;
+    return diffuse.A < 1.0;
+  }
   uint32_t (*CI)[3]=nullptr;
   size_t Ci;
 

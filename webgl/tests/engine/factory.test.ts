@@ -67,6 +67,8 @@ afterEach(() => {
   vi.restoreAllMocks();
   delete (globalThis as any).document;
   W.ibl = false; // the factory now reads it; keep it from leaking between tests
+  W.opaque = false;
+  W.embedded = false;
   if (realNavigator) Object.defineProperty(globalThis, "navigator", realNavigator);
 });
 
@@ -94,6 +96,62 @@ describe("createRenderer() engine factory", () => {
     expect(r).toBeInstanceOf(WebGPUEngine);
     expect((r as WebGPUEngine).isDelegated).toBe(false);
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  // A page of embedded pictures would otherwise ask for one device each, and a scene
+  // with no transparency has nothing to gain from exact compositing. Asymptote says so in
+  // the page; a page that does not say keeps whatever it had.
+  // `W` is the page's `document.asy`, which is how Asymptote writes the flag.
+  const opaqueEmbedded = (choice: string) => {
+    setEngine(choice);
+    W.embedded = true;
+    W.opaque = true;
+  };
+
+  it("an embedded scene with no transparency gets WebGL without asking", () => {
+    const gpu = stubGPU(null);
+    opaqueEmbedded("auto");
+
+    const r = createRenderer();
+
+    expect(r).toBeInstanceOf(WebGLEngine);
+    // Not merely a different engine: the platform is never consulted, which is the whole
+    // point for a phone that has to enumerate adapters to say no.
+    expect(gpu.read).toBe(false);
+  });
+
+  it("an embedded scene that does ask keeps WebGPU", () => {
+    stubGPU(null);
+    setEngine("auto");
+    W.embedded = true;
+    W.opaque = false;
+
+    expect(createRenderer()).toBeInstanceOf(WebGPUEngine);
+  });
+
+  it("a page on its own keeps WebGPU however opaque it is", () => {
+    stubGPU(null);
+    opaqueEmbedded("auto");
+    W.embedded = false;
+
+    expect(createRenderer()).toBeInstanceOf(WebGPUEngine);
+  });
+
+  it("an ibl scene keeps WebGPU however opaque and embedded it is", () => {
+    // The maps are textures this engine cannot sample, so there is nothing to gain here.
+    stubGPU(null);
+    opaqueEmbedded("auto");
+    W.ibl = true;
+
+    expect(createRenderer()).toBeInstanceOf(WebGPUEngine);
+  });
+
+  it("an explicit 'webgpu' outranks the flag", () => {
+    stubGPU(null);
+    opaqueEmbedded("webgpu");
+
+    // The flag changes a default, not an answer.
+    expect(createRenderer()).toBeInstanceOf(WebGPUEngine);
   });
 
   it("'webgl' returns WebGLEngine and never touches navigator.gpu", () => {

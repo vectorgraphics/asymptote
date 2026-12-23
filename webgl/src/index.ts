@@ -253,10 +253,15 @@ export function webGLStart() {
   // engine first becomes able to draw, whether that is the device resolving or
   // the WebGL delegate taking over. Registered last so that even a synchronous
   // fire lands after all of the setup above.
-  renderer.onReady?.(() => {
+  const engineReady = () => {
     setEngineReady();
     redrawScene();
-  });
+  };
+  // An engine with nothing to wait for has no `onReady` to register with, and is ready
+  // the moment `init()` returned -- which is not the same as never being ready. Treating
+  // the absence as silence would leave an embedded picture never composited at all.
+  if (renderer.onReady) renderer.onReady(engineReady);
+  else engineReady();
 
   home();
   requestAnimationFrame(animate);

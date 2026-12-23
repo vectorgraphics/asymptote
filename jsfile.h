@@ -15,6 +15,9 @@ class jsfile : public abs3Doutfile {
   bool finished;
   string fileName;
   bool transformInitialized;
+  // Told by the caller as elements are written, and emitted at the end of the script --
+  // where it is used, just before `webGLStart()` runs.
+  bool sceneOpaque = true;
 
 public:
   jsfile();
@@ -22,6 +25,8 @@ public:
   ~jsfile();
 
   void close() override;
+
+  void setSceneOpaque(bool opaque) override {sceneOpaque=opaque;}
 
   void addKey() {
     if(settings::keys)

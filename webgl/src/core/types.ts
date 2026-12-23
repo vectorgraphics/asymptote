@@ -29,6 +29,9 @@ export interface AsyRenderingCanvas {
 
   ibl: boolean;
   webgl2: boolean;
+  /** Nothing in the scene has to be composited per pixel, as emitted by Asymptote.
+   *  Absent on a page written before the flag existed, which is the same as false. */
+  opaque: boolean;
   autoplay: boolean;
 
   imageURL: string;
@@ -77,6 +80,7 @@ const asyRenderingCanvas: AsyRenderingCanvas = {
 
   ibl: false,
   webgl2: false,
+  opaque: false,
   autoplay: true,
 
   imageURL: "",

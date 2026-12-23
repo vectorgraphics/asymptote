@@ -256,8 +256,7 @@ void drawBezierPatch::render(double size2, const triple& b, const triple& B,
 #ifdef HAVE_RENDERER
   if(invisible) return;
   if(gl->mode == DRAWMODE_NORMAL)
-    transparent=colors ? colors[0].A+colors[1].A+colors[2].A+colors[3].A < 4.0 :
-    diffuse.A < 1.0;
+    transparent=isTransparent();
   else
     transparent=false;
 
@@ -510,8 +509,7 @@ void drawBezierTriangle::render(double size2, const triple& b, const triple& B,
 #ifdef HAVE_RENDERER
   if(invisible) return;
   if(gl->mode == DRAWMODE_NORMAL)
-    transparent=colors ? colors[0].A+colors[1].A+colors[2].A < 3.0 :
-      diffuse.A < 1.0;
+    transparent=isTransparent();
   else
     transparent=false;
 
