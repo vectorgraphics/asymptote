@@ -213,6 +213,19 @@ const PAGE_WARNINGS = "asyglReported";
  *  keep a list for the life of the document. */
 const MAX_REPORTED_REASONS = 8;
 
+/** A reason's own words, whichever realm it was born in.
+ *
+ *  `instanceof Error` is a statement about realms rather than about errors. A gallery gives
+ *  every image a frame of its own and they share one device promise through the page's
+ *  document, so the error thrown by the frame that asked reaches the others as an object
+ *  their own `Error` does not recognise -- and stringifying that prefixes the message, so
+ *  one refusal is spelled "Error: no WebGPU adapter" here and "no WebGPU adapter" there.
+ *  The page remembers reasons by what they say, and would remember this one twice. */
+function reasonText(reason: unknown): string {
+  const message = (reason as { message?: unknown } | null | undefined)?.message;
+  return typeof message === "string" ? message : String(reason);
+}
+
 /** Has this page already been told about this reason?
  *
  *  A gallery gives every image a frame and they fall back together, so one line per image
@@ -2269,7 +2282,7 @@ export class WebGPUEngine implements Renderer {
    *  -- two images failing for different reasons must both be heard. */
   private fallbackToWebGL(reason: unknown, pageWide: boolean): void {
     if (this.delegate) return; // already fell back: this frame says nothing more
-    const detail = reason instanceof Error ? reason.message : String(reason);
+    const detail = reasonText(reason);
     if (!pageWide || !reportedOnPage(detail)) {
       console.warn(`AsyGL: WebGPU unavailable (${detail}); falling back to 'webgl'.`);
     }

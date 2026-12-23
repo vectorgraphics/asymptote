@@ -16,6 +16,7 @@
 // `"webgpu"` context. Everything else is a hand-rolled fake.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { runInNewContext } from "node:vm";
 import {
   WebGPUEngine,
   PAGE_DEVICE,
@@ -883,6 +884,34 @@ describe("one device per page", () => {
     }
 
     expect(warn.mock.calls.filter((call) => /unavailable/.test(String(call[0])))).toHaveLength(3);
+  });
+
+  it("says an error from another frame's realm in that error's own words", async () => {
+    // Every image on a gallery page is a frame of its own, and they share one device
+    // promise through the page's document -- so the refusal thrown by the frame that asked
+    // reaches the others as an object their own `Error` does not recognise. Described by
+    // how this realm stringifies such an object, one refusal reads two ways and the page
+    // remembers the reason twice: with Vulkan off, a gallery fell back twice per load.
+    sharedPage();
+    const foreign: unknown = runInNewContext('new Error("no WebGPU adapter")');
+    expect(foreign instanceof Error).toBe(false);
+    stubGPU({
+      requestAdapter: async () => ({ requestDevice: async () => Promise.reject(foreign) }),
+    });
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    for (let i = 0; i < 3; i++) {
+      const engine = new WebGPUEngine();
+      engine.init(fakeCanvas(null).canvas, false);
+      await flush();
+    }
+
+    const lines = warn.mock.calls
+      .map((call) => String(call[0]))
+      .filter((text) => /unavailable/.test(text));
+    expect(lines).toEqual([
+      "AsyGL: WebGPU unavailable (no WebGPU adapter); falling back to 'webgl'.",
+    ]);
   });
 
   it("forgets a device the platform loses, so the next frame asks afresh", async () => {
