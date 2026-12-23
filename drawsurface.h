@@ -67,14 +67,18 @@ public:
   // this member would otherwise be read unassigned.
   bool transparent = false;
 
-  // The scene's own answer, asked of the geometry rather than of a frame -- four corner
-  // colours for a patch, three for a triangular one, and the material when there are no
-  // vertex colours. This is what `render()` sets `transparent` from as well.
+  // The scene's own answer, asked of the geometry rather than of a frame: its vertex
+  // colours, or its material when it has none. This is what `render()` sets `transparent`
+  // from as well.
   bool isTransparent() const override {
     if(colors)
-      return transparentColours(colors, ncontrols == 16 || ncontrols == 4 ? 4 : 3);
+      return transparentColours(colors,nColors());
     return diffuse.A < 1.0;
   }
+
+  // Four corner colours for a patch or a quad, three for a triangle: the count the
+  // constructor allocates, said once so the two cannot drift apart.
+  size_t nColors() const { return ncontrols == 16 || ncontrols == 4 ? 4 : 3; }
 
   string wrongsize() {
     return (ncontrols == 16 ? "4x4" : "triangular")+
@@ -117,7 +121,7 @@ public:
     emissive=rgba(vm::read<camp::pen>(p,1));
     specular=rgba(vm::read<camp::pen>(p,2));
 
-    size_t nodes=(ncontrols == 16 ? 4 : 3);
+    size_t nodes=nColors();
     size_t size=checkArray(&pens);
     if(size > 0) {
       if(size != nodes) reportError("one vertex pen required per node");
@@ -383,6 +387,11 @@ public:
     emissive=rgba(vm::read<camp::pen>(p,1));
     specular=rgba(vm::read<camp::pen>(p,2));
   }
+
+  // A primitive composites on its material's alpha, which is all this element can
+  // contribute. The mesh siblings emitted beside a primitive say the same thing; nothing
+  // here depends on their being present.
+  bool isTransparent() const override { return diffuse.A < 1.0; }
 
   drawPRC(const vm::array& t, const vm::array&p, double opacity,
           double shininess, double metallic, double fresnel0, bool lightOn=false) :
