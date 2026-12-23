@@ -67,21 +67,6 @@ inline void checkpow2(unsigned int n, std::string s) {
   }
 }
 
-/**
- * Detect NVIDIA RTX 3000-series (Ampere) GPUs which have a known driver bug
- * with fragment shader interlock causing rendering artifacts.
- * Checks for "RTX 30", "RTX30", or chip codename "GA10" in the device string.
- */
-inline bool isNVIDIA30xx(const char* deviceStr)
-{
-  if (!deviceStr) return false;
-  string s(deviceStr);
-  return s.find("NVIDIA") != string::npos &&
-         (s.find("RTX 30") != string::npos ||
-          s.find("RTX30") != string::npos ||
-          s.find("GA10") != string::npos);
-}
-
 double pixelsPerBp();
 
 } // namespace camp
@@ -443,7 +428,6 @@ public:
   // SSBO support flag (true if shader storage buffers are available)
   // Vulkan always supports SSBOs, OpenGL may or may not - default to false for safety
   bool ssbo = false;  // Will be set based on capability detection
-  bool interlock = false;  // Fragment shader interlock support
 
   // Renderer-specific initialization flags (used by both OpenGL and Vulkan)
   bool initSSBO = true;  // Flag to indicate if SSBO buffers need initialization

@@ -1,8 +1,5 @@
-/**
- * @file fxaa.cs.glsl
- * @author Supakorn "Jamie" Rassameemasmuang (jamievlin [at] outlook.com)
- * @brief FXAA post-processing shader
- */
+// Supakorn "Jamie" Rassameemasmuang (jamievlin [at] outlook.com)
+// FXAA post-processing shader
 
 layout(binding=0)
 uniform sampler2D inputImageSampler;
@@ -24,15 +21,8 @@ layout(push_constant) uniform PushConstants
 
 const float gamma=2.2;
 
-/**
- * @brief Converts perceptual color (measuring what we think the brightness is)
- * to linear color (photon count)
- * example linearToPerceptual(vec3(0.729)) is approximately vec3(0.5)
- */
 vec3 perceptualToLinear(vec3 inColor)
 {
-  // what we think is 0.5 brightness has much less photons than half
-  // of the light's original photon count
   return pow(inColor, vec3(gamma));
 }
 
@@ -45,7 +35,7 @@ const float FXAA_EDGE_THRESHOLD=1/8.0;
 const float FXAA_EDGE_STEPS[] = {1, 1.5, 2, 2, 2, 2, 2, 2, 2, 4};
 const float FXAA_EDGE_GUESS_IF_NOT_ENDOFEDGE = 8.0;
 
-/** Assumes inColor is in perceptual space */
+// Assumes inColor is in perceptual space
 float getLumi(vec3 inColor)
 {
   // from nvidia's paper at
@@ -107,7 +97,7 @@ vec3 fxaa(ivec2 coord, ivec2 size)
   float pixelBlendFactorBeforeSquare=smoothstep(0, 1, pixelBlendFactorBeforeSmoothing);
   float pixelBlendFactor=pixelBlendFactorBeforeSquare*pixelBlendFactorBeforeSquare;
 
-  // return here to see belnd factor
+  // return here to see blend factor
 
   // step 4: determine if edge is horizontal or vertical
   const vec3 vecCheckEdge=vec3(0.25,-0.5,0.25);

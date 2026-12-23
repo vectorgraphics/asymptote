@@ -1025,7 +1025,7 @@ for(int i=0; i < 3; ++i) {
 // Writes warning about top-level static modifier and then 1, 1, 1
 @end verbatim
 
-Since version 1.22, non-static variables allocated in a loop body are allocated anew every iteration.  This is only noticable in obscure cases where a variable in a loop is accessed in the closure of a function defined in the loop: 
+Since version 1.22, non-static variables allocated in a loop body are allocated anew every iteration.  This is only noticeable in obscure cases where a variable in a loop is accessed in the closure of a function defined in the loop: 
 
 @verbatim
 int f();

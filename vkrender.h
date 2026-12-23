@@ -157,6 +157,15 @@ private:
   bool fxaa=false;
   bool srgb=false;
 
+  // Transient capture attachment for the transparency path.  Subpass 0 owns
+  // both the depth attachment and this float color attachment; each opaque
+  // fragment writes its linear color in rgb and gl_FragCoord.z in alpha.
+  // Framebuffer writes are gated by the depth test on every implementation, so
+  // the nearest fragment is the one that lands.  The blend pass reads it back
+  // through an input attachment, which requires a single-sample image.
+  vma::cxx::UniqueImage captureImg;
+  vk::UniqueImageView captureImageView;
+
   vk::UniqueSemaphore renderTimelineSemaphore;
   uint64_t currentTimelineValue = 0;
   vk::UniqueSemaphore createTimelineSemaphore(uint64_t initialValue = 0);
@@ -254,8 +263,12 @@ private:
   vma::cxx::UniqueImage depthImg;
   vk::UniqueImageView depthImageView;
 
-  vma::cxx::UniqueImage depthResolveImg;
-  vk::UniqueImageView depthResolveImageView;
+  // Single-sample depth attachment for graphicsRenderPass, which is
+  // single-sample end to end while opaqueGraphicsRenderPass is multisampled.
+  // An ImageView carries exactly one sample count, so the two paths cannot
+  // share one.
+  vma::cxx::UniqueImage graphicsDepthImg;
+  vk::UniqueImageView graphicsDepthImageView;
 
   vk::SampleCountFlagBits msaaSamples;
   vma::cxx::UniqueImage colorImg;
@@ -344,12 +357,6 @@ private:
 
   size_t depthBufferSize;
   vma::cxx::UniqueBuffer depthBf;
-
-  size_t opaqueBufferSize;
-  vma::cxx::UniqueBuffer opaqueBf;
-
-  size_t opaqueDepthBufferSize;
-  vma::cxx::UniqueBuffer opaqueDepthBf;
 
   size_t indexBufferSize;
   vma::cxx::UniqueBuffer indexBf;
@@ -588,6 +595,9 @@ private:
   void createDescriptorSets();
   void writeDescriptorSets();
   void writePostProcessDescSets();
+  // Re-write just binding 14 (the opaque capture) after createAttachments(),
+  // which is what creates the image view it points at.  See the definition.
+  void writeCaptureDescriptor();
   void writeMaterialAndLightDescriptors();
   void updateSceneDependentBuffers();
 
@@ -604,18 +614,43 @@ private:
   void updateIBL();
 
   void createCountRenderPass();
+
+  // Two graphics render passes, because the two cases need different sample
+  // counts and different attachments:
+  //
+  // opaqueGraphicsRenderPass -- used when Opaque == true.  One subpass of
+  // depth-tested rendering into a multisampled color+depth pair resolved to
+  // the backbuffer, so an opaque-only scene keeps hardware MSAA.
+  //
+  // graphicsRenderPass -- used when Opaque == false (the transparency path).
+  // Three subpasses, single-sample end to end; see its definition for why that
+  // is forced.
+  void createOpaqueGraphicsRenderPass();
   void createGraphicsRenderPass();
-  void createOpaqueRenderPass();
-  void createTransparentRenderPass();
-  void createBlendRenderPass();
   void createGraphicsPipelineLayout();
   void modifyShaderOptions(std::vector<std::string>& options, PipelineType type);
+  // True when a pipeline drawing into `subpass` must declare two color blend
+  // attachment states: graphicsRenderPass's subpass 0 carries the opaque
+  // capture, and VUID-VkGraphicsPipelineCreateInfo-renderPass-07609 then
+  // requires attachmentCount to equal that subpass's colorAttachmentCount.
+  // Pipelines drawing elsewhere are exempt -- countRenderPass declares no
+  // attachments at all (the same escape hatch subpass 1 relies on for the
+  // transparent pipelines), and opaqueGraphicsRenderPass has no capture.
+  bool usesCaptureAttachment(PipelineType type, int subpass) const;
+
+  // Sample count for a pipeline of this type.  Derived from the type alone
+  // because createPipelineSet fills the OPAQUE and TRANSPARENT slots of each
+  // geometry array from *one* config: the OPAQUE slot targets
+  // opaqueGraphicsRenderPass (msaaSamples) while the TRANSPARENT slot
+  // targets graphicsRenderPass (single-sample), so no per-config flag can
+  // express that.
+  vk::SampleCountFlagBits pipelineSamples(PipelineType type) const;
+
   template<typename V>
   void createGraphicsPipeline(PipelineType type, vk::UniquePipeline & graphicsPipeline, vk::PrimitiveTopology topology,
                               vk::PolygonMode fillMode, vk::ShaderModule vertexModule, vk::ShaderModule fragmentModule,
                               std::string const & name,
                               int graphicsSubpass, bool enableDepthWrite=true,
-                              bool transparent=false, bool disableMultisample=false,
                               bool screenVertex=false);
   void createBlendPipeline();
   void createComputePipeline(
@@ -670,8 +705,6 @@ private:
     std::string namePrefix;
     int graphicsSubpass;
     bool enableDepthWrite;
-    bool transparent;
-    bool disableMultisample;
     // Empty vertex input state (screen-space shaders: compress, blend).
     bool screenVertex = false;
   };
