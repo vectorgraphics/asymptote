@@ -32,6 +32,24 @@ export function setCanvas() {
   setArcballFactor(1 + (8 * Math.hypot(W.viewportMargin[0], W.viewportMargin[1])) / size2);
 }
 
+/** Size the engine's surface to this picture, at the head of an embedded frame.
+ *
+ *  An embedded picture is drawn into the engine's own surface and copied onto the visible
+ *  canvas, and a WebGL engine shares that one surface with every other frame on the page
+ *  -- a context can only draw to one canvas. It therefore arrives carrying whichever size
+ *  its last user left it, and a picture drawn at another size is copied into this frame's
+ *  canvas cropped or stretched. {@link setCanvas} cannot stand in for it: that runs on a
+ *  window resize, which for an engine whose device arrives asynchronously happens before
+ *  there is a surface to size. */
+export function sizeSurface() {
+  if (!W.embedded) return;
+  const surface = renderer.canvas;
+  if (surface.width !== W.canvasWidth || surface.height !== W.canvasHeight) {
+    surface.width = W.canvasWidth;
+    surface.height = W.canvasHeight;
+  }
+}
+
 // True once the engine has said it can draw: before that a frame is a no-op and
 // there is nothing to composite, which matters because asking the visible canvas
 // for a 2D context too early would settle who owns it for good.

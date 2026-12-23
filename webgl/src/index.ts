@@ -83,6 +83,7 @@ import {
 } from "./dom/input";
 import {
   setEngineReady,
+  sizeSurface,
   compositeEmbedding,
   setRenderer as setCanvasRenderer,
 } from "./dom/canvas";
@@ -133,9 +134,9 @@ export async function drawScene() {
 }
 
 async function drawFrame() {
-  // No size report here: core sizes the canvas element itself (core/camera.ts, via
-  // `setCanvas()`), and an engine that owns attachments sized from it notices a canvas
-  // that moved at the head of its own frame.
+  // An embedded picture is drawn into a surface this frame shares with the page's other
+  // frames, so it has to be this picture's size before anything is drawn into it.
+  sizeSurface();
   renderer.setViewport();
   renderer.beginFrame();
 
@@ -160,10 +161,17 @@ async function drawFrame() {
 
   drawBuffers();
 
-  // Awaited before compositing: for an engine that draws in two submissions this is
-  // when the image exists, and compositing before it would copy the previous frame.
-  await renderer.present();
+  const presented = renderer.present();
+  if (presented) {
+    // An engine that draws in two submissions has no image until this resolves, and
+    // compositing before it would copy the previous frame.
+    await presented;
+  }
 
+  // Compositing follows the drawing without a gap where another frame can draw into a
+  // surface this page shares: an embedded picture is copied out of that surface, so a
+  // picture left there by another frame is the picture this frame would show. An engine
+  // whose `present()` is synchronous has already put the whole image down.
   compositeEmbedding();
 
   if (wireframe == 0) setRemesh(false);
