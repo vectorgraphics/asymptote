@@ -85,3 +85,25 @@ fn fragment_points_capture(
   let shaded = shadePoints(in);
   return CaptureOut(shaded, vec4<f32>(shaded.rgb, fragCoord.z));
 }
+
+// ---------------------------------------------------------------------------
+// The same two paths with the second attachment left out
+// ---------------------------------------------------------------------------
+//
+// A scene Asymptote says has nothing to composite needs no opaque base, and the
+// attachment that base would live in is a canvas-sized `rgba32float`. These are
+// the same two shaders minus location 1 -- the same `shadeLit` and `shadePoints`,
+// so a picture cannot come out different between the two spellings. Which one a
+// frame draws with is the pipeline's choice, as it always was here.
+
+/// The lit path of a frame that will never be composited.
+@fragment
+fn fragment_lit(in: LitIn) -> @location(0) vec4<f32> {
+  return shadeLit(in);
+}
+
+/// The points path of a frame that will never be composited.
+@fragment
+fn fragment_points(in: PointIn) -> @location(0) vec4<f32> {
+  return shadePoints(in);
+}

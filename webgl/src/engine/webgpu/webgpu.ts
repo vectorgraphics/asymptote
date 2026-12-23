@@ -850,23 +850,28 @@ export class WebGPUEngine implements Renderer {
   /** The opaque pass's attachments: the surface, the opaque capture, and depth. */
   private surfacePassDescriptor(): GPURenderPassDescriptor {
     const [r, g, b, a] = backgroundRGBA();
+    const colorAttachments: GPURenderPassColorAttachment[] = [
+      {
+        view: this.surfaceView,
+        clearValue: { r, g, b, a },
+        loadOp: "clear",
+        storeOp: "store",
+      },
+    ];
+    // Only a frame that will be composited carries the opaque base, and the pipelines
+    // were built to match -- see `needsCapture`.
+    if (this.needsCapture) {
+      colorAttachments.push({
+        view: this.captureView,
+        // Zero alpha is the sentinel, not an arbitrary clear colour.
+        clearValue: { r: 0, g: 0, b: 0, a: 0 },
+        loadOp: "clear",
+        storeOp: "store",
+      });
+    }
     return {
       label: "asygl-opaque",
-      colorAttachments: [
-        {
-          view: this.surfaceView,
-          clearValue: { r, g, b, a },
-          loadOp: "clear",
-          storeOp: "store",
-        },
-        {
-          view: this.captureView,
-          // Zero alpha is the sentinel, not an arbitrary clear colour.
-          clearValue: { r: 0, g: 0, b: 0, a: 0 },
-          loadOp: "clear",
-          storeOp: "store",
-        },
-      ],
+      colorAttachments,
       depthStencilAttachment: {
         view: this.depthView,
         depthClearValue: DEPTH_CLEAR,
@@ -1938,17 +1943,23 @@ export class WebGPUEngine implements Renderer {
     // that window would have its errors reported as a verdict about the capture
     // format. A negative answer is not fatal here: `createCaptureView()` enforces
     // it, where the attachment is actually built.
-    try {
-      await this.probeCaptureAttachment(device);
-    } catch (error) {
-      // `probeCaptureAttachment` handles its own failures and is documented not
-      // to throw; this is here because the cost of being wrong is a canvas that
-      // never becomes ready, which no probe result is worth.
-      console.warn(
-        `AsyGL: the capture-format probe did not complete ` +
-          `(${error instanceof Error ? error.message : String(error)}); ` +
-          `assuming support per the spec.`
-      );
+    //
+    // Not asked at all of a scene that will build no attachment: the verdict is read
+    // by `createCaptureView()` alone, so asking one would cost a 1x1 pass, an error
+    // scope pair and the await above -- for an answer nothing here reads.
+    if (this.needsCapture) {
+      try {
+        await this.probeCaptureAttachment(device);
+      } catch (error) {
+        // `probeCaptureAttachment` handles its own failures and is documented not
+        // to throw; this is here because the cost of being wrong is a canvas that
+        // never becomes ready, which no probe result is worth.
+        console.warn(
+          `AsyGL: the capture-format probe did not complete ` +
+            `(${error instanceof Error ? error.message : String(error)}); ` +
+            `assuming support per the spec.`
+        );
+      }
     }
     this.ready = true;
     // Upload any maps the bootstrap handed us while acquisition was in flight,
@@ -2018,6 +2029,25 @@ export class WebGPUEngine implements Renderer {
     return FALLBACK_SURFACE_FORMAT;
   }
 
+  /** Does this frame need the opaque base -- the second colour attachment the
+   *  composite samples to know what is behind each transparent fragment?
+   *
+   *  Asymptote answers for the scene: `document.asy.opaque` says nothing in it has to
+   *  be composited per pixel, and its rule is the wider of the two -- any alpha below
+   *  1 anywhere in a patch's corner colours, a triangle mesh's vertex colours or a
+   *  primitive's material -- so a scene it calls opaque cannot produce a transparent
+   *  batch on the page's own reckoning either. A page written before the flag existed
+   *  leaves it false and keeps the attachment, which is what it has always had.
+   *
+   *  What the attachment costs is why it is worth asking: `rgba32float` at canvas size,
+   *  held for the life of the frame, by a scene that would never read it. A frame that
+   *  turned out to need compositing after all is declined by the OIT path rather than
+   *  drawn wrong -- see {@link WebGPUEngine.buildOITListBindGroups}, which cannot build
+   *  its list groups without a capture view. */
+  private get needsCapture(): boolean {
+    return W.opaque !== true;
+  }
+
   /**
    * Compile the WGSL and stand up the camera buffer and the IBL placeholders.
    *
@@ -2034,6 +2064,7 @@ export class WebGPUEngine implements Renderer {
       nlights: MAX_LIGHTS,
       surfaceFormat: this.surfaceFormat,
       depthFormat: DEPTH_FORMAT,
+      capture: this.needsCapture,
     });
 
     // COPY_DST on both: `setCamera`/`setScene`/`setViewport` run once per frame
@@ -2249,6 +2280,9 @@ export class WebGPUEngine implements Renderer {
    *  that rejects it cannot render exact transparency at all, and the probe's
    *  verdict is enforced here rather than quantised around. */
   private createCaptureView(): void {
+    // Nothing to composite into, so nothing to capture: this is also what lets a
+    // device that rejected the format still draw a scene that never reads it.
+    if (!this.needsCapture) return;
     // A verdict the device actually returned; an *unverified* probe is not a
     // rejection, and allocates as usual.
     const probe = this.captureProbeResult;

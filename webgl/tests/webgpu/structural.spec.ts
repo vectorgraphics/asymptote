@@ -385,6 +385,128 @@ test('webgpu structural: opaque pass carries surface + rgba32float capture', asy
 });
 
 // ---------------------------------------------------------------------------
+// The same gate for a scene Asymptote says has nothing to composite
+// ---------------------------------------------------------------------------
+//
+// Such a scene needs no opaque base, so the engine builds its pipelines without one
+// and draws with capture.wgsl's other pair of entry points. That is only correct if a
+// pass and the pipelines drawing into it agree on how many attachments there are,
+// which is a device-side question -- naga validates a module on its own, and says
+// nothing about a pass. Here it is Dawn answering.
+
+test('webgpu structural: an opaque scene draws without the capture attachment', async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+
+  page.on('pageerror', (err) => pageErrors.push(String(err)));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+
+  await page.addInitScript(() => {
+    (window as any).__gpuErrors = [];
+    window.addEventListener('uncapturederror', (e: any) => {
+      (window as any).__gpuErrors.push(String(e?.error?.message ?? e));
+    });
+
+    (window as any).__passes = [];
+    const origBegin = GPUCommandEncoder.prototype.beginRenderPass;
+    GPUCommandEncoder.prototype.beginRenderPass = function (this: any, d: any) {
+      (window as any).__passes.push({
+        label: d?.label ?? '',
+        colorAttachmentCount: (d?.colorAttachments ?? []).length,
+      });
+      return origBegin.call(this, d);
+    };
+
+    (window as any).__textures = [];
+    const origCreateTexture = GPUDevice.prototype.createTexture;
+    GPUDevice.prototype.createTexture = function (this: any, d: any) {
+      (window as any).__textures.push({ label: d?.label ?? '', format: d?.format ?? '' });
+      return origCreateTexture.call(this, d);
+    };
+
+    (window as any).__pipelines = [];
+    const origCreatePipeline = GPUDevice.prototype.createRenderPipeline;
+    GPUDevice.prototype.createRenderPipeline = function (this: any, d: any) {
+      (window as any).__pipelines.push({
+        label: d?.label ?? '',
+        fragmentEntryPoint: d?.fragment?.entryPoint ?? '',
+        targetCount: (d?.fragment?.targets ?? []).length,
+      });
+      return origCreatePipeline.call(this, d);
+    };
+
+    // The emitter's verdict on this page, and WebGPU by name so the fast path cannot
+    // decide it for us: the point is what the engine does *with* the flag.
+    let v: any;
+    Object.defineProperty(document, 'asy', {
+      configurable: true,
+      get: () => v,
+      set: (o: any) => {
+        v = o;
+        if (o) {
+          o.engine = 'webgpu';
+          o.opaque = true;
+        }
+      },
+    });
+  });
+
+  await page.goto('file://' + path.join(fixturesDir, 'cube.html'), {
+    waitUntil: 'load',
+  });
+
+  const claimed = await page
+    .waitForFunction(() => (window as any).__pipelines?.length > 0, undefined, { timeout: 15_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!claimed) throw new Error('no render pipeline was ever created for cube.html');
+
+  await page.evaluate(() => {
+    (window as any).updateScene?.();
+  });
+  await page.waitForTimeout(500);
+
+  const state = await page.evaluate(() => ({
+    gpuErrors: (window as any).__gpuErrors ?? [],
+    passes: (window as any).__passes ?? [],
+    textures: (window as any).__textures ?? [],
+    pipelines: (window as any).__pipelines ?? [],
+  }));
+
+  // 1. No opaque base, and no question about its format either: not one rgba32float
+  //    texture, not even the probe's 1x1. The verdict is read by `createCaptureView()`
+  //    alone, and this scene builds no attachment for it to guard.
+  expect(
+    state.textures.filter((t: any) => /capture/.test(t.label)),
+    'an opaque scene still asked the device about the capture format'
+  ).toHaveLength(0);
+  expect(state.textures.filter((t: any) => t.format === 'rgba32float')).toHaveLength(0);
+
+
+  // 2. Every pipeline declares one target and names a fragment stage that writes only
+  //    it -- the pair has to agree, or Dawn rejects the pass.
+  expect(state.pipelines.length).toBeGreaterThan(0);
+  for (const p of state.pipelines) {
+    expect(p.targetCount, p.label).toBe(1);
+    expect(p.fragmentEntryPoint, p.label).not.toContain('_capture');
+  }
+
+  // 3. The passes that drew agree with them: one colour attachment each.
+  const opaque = state.passes.filter((p: any) => p.label === 'asygl-opaque');
+  expect(opaque.length, 'the frame never opened an opaque pass').toBeGreaterThan(0);
+  for (const p of opaque) expect(p.colorAttachmentCount).toBe(1);
+
+  // 4. And Dawn had nothing to say about it.
+  expect(state.gpuErrors, 'uncaptured WebGPU errors').toEqual([]);
+  expect(pageErrors).toEqual([]);
+  expect(consoleErrors).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
 // Phase 6: IBL over WebGPU
 // ---------------------------------------------------------------------------
 //

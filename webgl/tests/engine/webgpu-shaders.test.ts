@@ -119,11 +119,12 @@ function fakeDevice() {
 const SURFACE: GPUTextureFormat = "bgra8unorm-srgb";
 const DEPTH: GPUTextureFormat = "depth24plus";
 
-const opts = (nmaterials = 8, nlights = MAX_LIGHTS) => ({
+const opts = (nmaterials = 8, nlights = MAX_LIGHTS, capture = true) => ({
   nmaterials,
   nlights,
   surfaceFormat: SURFACE,
   depthFormat: DEPTH,
+  capture,
 });
 
 /** Look up one built pipeline by its `asygl-<key>` label.
@@ -383,6 +384,20 @@ describe("createShaders: modules, layout, and the pipeline variants", () => {
     for (const key of PIPELINE_KEYS) {
       const target = byLabel(pipelines, key).descriptor.fragment.targets[1];
       expect(target.writeMask, key).toBeUndefined();
+    }
+  });
+
+  it("leaves the capture out of every variant when nothing will be composited", () => {
+    // A scene Asymptote says has no transparency gets one attachment and the entry
+    // points that write only that: a pipeline and its pass have to agree on how many
+    // attachments there are, and the one left out is a canvas-sized rgba32float this
+    // frame would never read.
+    const { device, pipelines } = fakeDevice();
+    createShaders(device, opts(8, MAX_LIGHTS, false));
+    for (const key of PIPELINE_KEYS) {
+      const p: any = byLabel(pipelines, key);
+      expect(p.descriptor.fragment.targets, key).toHaveLength(1);
+      expect(p.descriptor.fragment.entryPoint, key).not.toContain("_capture");
     }
   });
 

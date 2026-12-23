@@ -419,6 +419,7 @@ async function opaqueFrame(): Promise<Harness> {
 
 beforeEach(() => {
   W.background = [0.25, 0.5, 0.75, 1];
+  W.opaque = false; // the capture decision reads it; keep it from leaking between tests
   vi.spyOn(WebGLEngine.prototype, "init").mockImplementation(() => {});
 });
 
@@ -426,6 +427,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   restoreGlobals();
   W.background = [];
+  W.opaque = false;
 });
 
 // ---------------------------------------------------------------------------
@@ -657,6 +659,33 @@ describe("the capture attachment", () => {
     fresh.engine.beginFrame();
     expect(captureTextures(fresh)).toHaveLength(1);
   });
+
+  it("is left out for a scene Asymptote says has nothing to composite", async () => {
+    // The flag is the emitter's own verdict on the scene, and its rule is the wider of
+    // the two -- any alpha below 1 anywhere in a patch's corner colours, a mesh's vertex
+    // colours or a primitive's material -- so a scene it calls opaque cannot produce a
+    // transparent batch by the page's reckoning either. An attachment costing
+    // `rgba32float` at canvas size for the life of the frame is then pure overhead, and
+    // leaving it out also frees a device that rejected the format to draw the scene:
+    // the refusal is only fatal to a frame that reads it.
+    W.opaque = true;
+    const h = await acquiredEngine();
+    h.engine.beginFrame();
+    h.engine.drawBatch(makeBatch("material"), "material", "fill");
+    await h.engine.present();
+
+    expect(captureTextures(h)).toHaveLength(0);
+    const opaque = h.fake.passes.find((p) => passLabel(p) === "asygl-opaque");
+    // The pass and the pipelines have to agree on how many attachments there are: one
+    // here, and one target where it drew from.
+    expect(opaque.descriptor.colorAttachments).toHaveLength(1);
+    expect(opaque.pipelines[0].descriptor.fragment.targets).toHaveLength(1);
+
+    // Nor is the question asked. A verdict about the format is read by
+    // `createCaptureView()` alone, so probing would cost a 1x1 pass and an error scope
+    // pair -- and, worse, the await that holds one open across a frame's first draws.
+    expect(h.engine.captureProbe).toBeNull();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -678,6 +707,7 @@ describe("createShaders: two colour targets, and which variants write the second
       nlights: MAX_LIGHTS,
       surfaceFormat: SURFACE,
       depthFormat: "depth24plus",
+      capture: true,
     });
     return { shaders, pipelines: fake.pipelines };
   }

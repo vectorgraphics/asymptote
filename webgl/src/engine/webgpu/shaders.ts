@@ -938,6 +938,12 @@ export interface PipelineOptions extends WGSLShaderOptions {
   surfaceFormat: GPUTextureFormat;
   /** The depth-stencil attachment format (must match the render pass). */
   depthFormat: GPUTextureFormat;
+  /** Whether the frame's opaque pass carries the opaque base -- the second colour
+   *  attachment `compositeDeferred` samples. A scene with nothing to composite has no
+   *  use for it, and it is a canvas-sized `rgba32float`, so such a frame builds its
+   *  pipelines without it instead of allocating one and ignoring it: see capture.wgsl's
+   *  second section for the entry points that go with it. */
+  capture: boolean;
 }
 
 /** The direct analog of the WebGL blend set in `WebGLEngine.init`
@@ -1024,23 +1030,32 @@ export function createShaders(device: GPUDevice, opts: PipelineOptions): WebGPUP
    *  within ~5e-4 of an opaque surface. */
   const captureWriteTarget: GPUColorTargetState = { format: CAPTURE_FORMAT };
 
+  /** The entry points this frame's pipelines name. The `_capture` pair writes the
+   *  opaque base as well as the surface; without the attachment there is nothing for
+   *  them to write, so the same two shaders answer with location 0 alone. */
+  const litEntry = opts.capture ? "fragment_lit_capture" : "fragment_lit";
+  const pointsEntry = opts.capture ? "fragment_points_capture" : "fragment_points";
+
   /** Both colour targets, in attachment order -- the shape of the opaque pass's
    *  `colorAttachments` (see `WebGPUEngine.surfacePassDescriptor`). Every variant
-   *  built here belongs to that pass and so writes both. The passes after it
-   *  (count, compute, store, composite) build their own pipelines with their own
-   *  target lists -- the count and store passes have no colour attachment at all --
-   *  so "two targets" is a property of this pass, not of the engine. */
-  const opaqueTargets: GPUColorTargetState[] = [target, captureWriteTarget];
+   *  built here belongs to that pass, so a pass and its pipelines have to agree on
+   *  how many attachments there are: a frame with nothing to composite carries one.
+   *  The passes after it (count, compute, store, composite) build their own pipelines
+   *  with their own target lists -- the count and store passes have no colour
+   *  attachment at all -- so "two targets" is a property of this pass, not of the
+   *  engine. */
+  const opaqueTargets: GPUColorTargetState[] = opts.capture
+    ? [target, captureWriteTarget]
+    : [target];
 
   /** Pixel markers do not blend. GL and Vulkan draw them opaque -- transparency is
    *  implemented for materials there, and markers are not among them -- so blending
    *  here would make one scene look different depending on which engine rendered
    *  it. When markers become translucent everywhere, this goes away with the rest
    *  of the distinction. */
-  const pixelTargets: GPUColorTargetState[] = [
-    { format: opts.surfaceFormat },
-    captureWriteTarget,
-  ];
+  const pixelTargets: GPUColorTargetState[] = opts.capture
+    ? [{ format: opts.surfaceFormat }, captureWriteTarget]
+    : [{ format: opts.surfaceFormat }];
 
   /** One pipeline's per-variant state.
    *
@@ -1071,8 +1086,8 @@ export function createShaders(device: GPUDevice, opts: PipelineOptions): WebGPUP
       fragment: {
         module: fragmentModule,
         entryPoint: v.fragmentEntryPoint,
-        // Every variant declares both: the pass has two colour attachments and a
-        // pipeline may not declare fewer than it has.
+        // As many as the pass has attachments -- one fewer when this frame has no
+        // opaque base to capture into.
         targets: v.targets ?? opaqueTargets,
       },
       // No culling, so the fragment stage's own facing test is what flips normals
@@ -1088,8 +1103,9 @@ export function createShaders(device: GPUDevice, opts: PipelineOptions): WebGPUP
     return pipeline;
   };
 
-  /** Build one variant of a lit program. The capture entry point -- which writes
-   *  both colour attachments -- is the only fragment stage any of them has. */
+  /** Build one variant of a lit program. Its fragment stage is the capture entry
+   *  point when this frame has an opaque base to write, and the same shader without
+   *  that output when it has none. */
   const program = (
     key: DrawPipelineKey,
     vertexEntryPoint: string,
@@ -1099,7 +1115,7 @@ export function createShaders(device: GPUDevice, opts: PipelineOptions): WebGPUP
     make({
       key,
       vertexEntryPoint,
-      fragmentEntryPoint: "fragment_lit_capture",
+      fragmentEntryPoint: litEntry,
       buffers,
       ...options,
     });
@@ -1116,7 +1132,7 @@ export function createShaders(device: GPUDevice, opts: PipelineOptions): WebGPUP
   const pixel = make({
     key: "pixel",
     vertexEntryPoint: "vertex_points",
-    fragmentEntryPoint: "fragment_points_capture",
+    fragmentEntryPoint: pointsEntry,
     buffers: [POSITION_WIDTH_INSTANCE_LAYOUT, MATERIAL_INDEX_INSTANCE_LAYOUT],
     targets: pixelTargets,
   });
