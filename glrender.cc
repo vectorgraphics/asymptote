@@ -500,7 +500,7 @@ void AsyGLRender::bindCaptureFramebuffer()
 
 void AsyGLRender::initShaders()
 {
-  fpu_mask mask; // Work around FE_INVALID in Mesa/libgallium during shader compilation
+  fpu_scope scope(false); // Work around FE_INVALID in Mesa/libgallium during shader compilation
   Nlights = nlights == 0 ? 0 : std::max(Nlights, nlights);
   nmaterials = materials.size();
 
@@ -970,7 +970,7 @@ void AsyGLRender::clearCount()
   lastshader=zeroShader;
   glUniform1ui(glGetUniformLocation(zeroShader,"width"),Width);
   {
-    fpu_mask mask; // Work around FE_INVALID
+    fpu_scope scope(false); // Work around FE_INVALID
     glDrawArrays(GL_TRIANGLES, 0, 3);
   }
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -983,7 +983,7 @@ void AsyGLRender::compressCount()
   lastshader=compressShader;
   glUniform1ui(glGetUniformLocation(compressShader,"width"),Width);
   {
-    fpu_mask mask; // Work around FE_INVALID
+    fpu_scope scope(false); // Work around FE_INVALID
     glDrawArrays(GL_TRIANGLES, 0, 3);
   }
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -1371,7 +1371,7 @@ void AsyGLRender::drawBuffer(VertexBuffer& data, GLint shader, bool color, unsig
   }
 
   {
-    fpu_mask mask; // Work around FE_INVALID
+    fpu_scope scope(false); // Work around FE_INVALID
     glDrawElements(drawType, data.indices.size(), GL_UNSIGNED_INT, (void *) 0);
   }
 
@@ -1456,7 +1456,7 @@ void AsyGLRender::aBufferTransparency()
     glUniform1i(glGetUniformLocation(program,"capTex"),0);
   }
   {
-    fpu_mask mask; // Work around FE_INVALID
+    fpu_scope scope(false); // Work around FE_INVALID
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
     glDrawArrays(GL_TRIANGLES,0,3);
   }
@@ -1684,7 +1684,7 @@ void AsyGLRender::render(RenderFunctionArgs const& args)
         glfwWindowHint(GLFW_SAMPLES, multisample);
     }
 
-    fpu_mask mask; // Work around FE_INVALID in Mesa/libgallium during GL initialization
+    fpu_scope scope(false); // Work around FE_INVALID in Mesa/libgallium during GL initialization
     GLFWwindow* newWindow = glfwCreateRenderWindow(Width, Height, title.empty() ? Prefix.c_str() : title.c_str(), this);
     if(newWindow == nullptr) {
       cerr << "Failed to create GLFW window" << endl;

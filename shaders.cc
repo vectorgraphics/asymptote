@@ -41,7 +41,7 @@ GLuint compileAndLinkShader(std::vector<ShaderfileModePair> const& shaders,
   glBindAttribLocation(shader,widthAttrib,"width");
 
   {
-    fpu_mask mask; // Work around FE_INVALID
+    fpu_scope scope(false); // Work around FE_INVALID
     glLinkProgram(shader);
   }
 

@@ -89,7 +89,7 @@ GLFWwindow* glfwCreateRenderWindow(int width, int height, const std::string& tit
   glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
   glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
 
-  fpu_mask mask;
+  fpu_scope scope(false);
   auto window = glfwCreateWindow(width, height, title.c_str(), nullptr, nullptr);
 
   if (window == nullptr)
@@ -132,7 +132,7 @@ void glfwPostEmptyEventWrapper()
  */
 void glfwSetRenderWindow(GLFWwindow* window, int width, int height, bool reposition)
 {
-  fpu_mask mask;
+  fpu_scope scope(false);
   ::glfwSetWindowSize(window, width, height);
   if (reposition) {
     // Position will be calculated by the caller using windowposition()
@@ -155,7 +155,7 @@ void glfwRendererHideWindow(GLFWwindow* window)
 void glfwRendererShowWindow(GLFWwindow* window)
 {
   if (window != nullptr) {
-    fpu_mask mask;
+    fpu_scope scope(false);
     ::glfwShowWindow(window);
   }
 }
@@ -288,11 +288,11 @@ void glfwRunLoop(GLFWwindow* window,
       auto idleFunc = getIdleFunc();
       if (idleFunc != nullptr) {
         idleFunc();
-        fpu_mask mask;
+        fpu_scope scope(false);
         glfwPollEvents();
       } else {
         // Use shouldWait to decide between wait and poll
-        fpu_mask mask;
+        fpu_scope scope(false);
         if (shouldWait && shouldWait()) {
           glfwWaitEvents();
         } else {
@@ -300,7 +300,7 @@ void glfwRunLoop(GLFWwindow* window,
         }
       }
     } else {
-      fpu_mask mask;
+      fpu_scope scope(false);
       glfwPollEvents();
     }
   }

@@ -19,7 +19,7 @@ double pixelsPerBp()
     double ppi = 96.0;
 #ifdef HAVE_LIBGLFW
     {
-      fpu_mask mask;
+      fpu_scope scope(false);
       glfwInit();
     }
     GLFWmonitor* monitor = glfwGetPrimaryMonitor();
@@ -756,7 +756,7 @@ void AsyRender::showWindow()
 {
   GLFWwindow* win = glfwWindow;
   if(View && !hideWindow && !glfwGetWindowAttrib(win, GLFW_VISIBLE)) {
-    fpu_mask mask;
+    fpu_scope scope(false);
     ::glfwShowWindow(win);
   }
 }
@@ -989,7 +989,7 @@ void AsyRender::initDisplay(int contentWidth, int contentHeight)
   oHeight = contentHeight;
 
   {
-    fpu_mask mask;
+    fpu_scope scope(false);
     glfwInit();
   }
   GLFWmonitor* monitor = glfwGetPrimaryMonitor();
@@ -1068,7 +1068,7 @@ void AsyRender::setsize(int w, int h, bool reposition)
   if (View && glfwWindow != nullptr) {
     GLFWwindow* win = glfwWindow;
     {
-      fpu_mask mask;
+      fpu_scope scope(false);
       ::glfwSetWindowSize(win, w, h);
     }
     if (reposition) {

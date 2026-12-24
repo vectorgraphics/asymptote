@@ -44,27 +44,35 @@ inline void fpu_trap(bool trap = true)
 inline void fpu_trap(bool=true) {}
 #endif
 
-// Masks FPU exceptions for the lifetime of the object, then restores the
-// previous trap state.  Use around calls into third-party libraries (GLFW,
-// libdecor/GTK, librsvg/libxml2, Mesa) that compute NaN or infinity on
-// purpose, e.g. libxml2's xmlXPathInit() evaluates 0.0/0.0.
-class fpu_mask {
+// Sets whether FPU exceptions trap for the lifetime of the object, then
+// restores the previous trap state.  Use fpu_scope(false) around calls into
+// third-party libraries (GLFW, libdecor/GTK, librsvg/libxml2, Mesa) that
+// compute NaN or infinity on purpose, e.g. libxml2's xmlXPathInit() evaluates
+// 0.0/0.0.  The object must be named: a temporary is destroyed immediately.
+class fpu_scope {
 #ifdef HAVE_FEENABLEEXCEPT
   int saved;
 public:
-  fpu_mask() : saved(fedisableexcept(fpu_exceptions())) {}
-  ~fpu_mask() {
+  explicit fpu_scope(bool trap) : saved(fedisableexcept(fpu_exceptions())) {
+    if(trap) {
+      feclearexcept(fpu_exceptions()); // Don't trap on stale exceptions.
+      fpu_trap(true);
+    }
+  }
+  ~fpu_scope() {
     feclearexcept(fpu_exceptions());
+    fpu_trap(false);
     if(saved > 0) feenableexcept(saved);
   }
 #elif defined(_WIN32)
   unsigned int saved;
 public:
-  fpu_mask() : saved(0) {
+  explicit fpu_scope(bool trap) : saved(0) {
     _controlfp_s(&saved,0,0);
-    fpu_trap(false);
+    if(trap) _clearfp(); // Don't trap on stale exceptions.
+    fpu_trap(trap);
   }
-  ~fpu_mask() {
+  ~fpu_scope() {
     unsigned int mask=_EM_INVALID | _EM_ZERODIVIDE | _EM_OVERFLOW;
     unsigned int current=0;
     _clearfp();
@@ -72,10 +80,10 @@ public:
   }
 #else
 public:
-  fpu_mask() {}
+  explicit fpu_scope(bool) {}
 #endif
-  fpu_mask(const fpu_mask&)=delete;
-  fpu_mask& operator=(const fpu_mask&)=delete;
+  fpu_scope(const fpu_scope&)=delete;
+  fpu_scope& operator=(const fpu_scope&)=delete;
 };
 
 #endif

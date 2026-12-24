@@ -538,7 +538,7 @@ void AsyVkRender::recreateSwapChain()
 {
   device->waitIdle();
 
-  fpu_mask mask; // Work around FE_INVALID
+  fpu_scope scope(false); // Work around FE_INVALID
   try {
     // Reset timeline semaphore values to avoid timeout issues
     currentTimelineValue = 0;
@@ -3870,7 +3870,7 @@ void AsyVkRender::createShaderModules()
 
 void AsyVkRender::createGraphicsPipelines()
 {
-  fpu_mask mask; // Work around FE_INVALID
+  fpu_scope scope(false); // Work around FE_INVALID
   auto const drawMode =
     (mode == DRAWMODE_WIREFRAME || mode == DRAWMODE_OUTLINE)
     ? vk::PolygonMode::eLine
@@ -4352,13 +4352,13 @@ void AsyVkRender::drawBuffer(FrameBufferPair& bufpair, VertexBuffer * data, vk::
 // doing so, so mask FPU traps around these calls (#667).
 static void nextSubpass(vk::CommandBuffer& commandBuffer)
 {
-  fpu_mask mask;
+  fpu_scope scope(false);
   commandBuffer.nextSubpass(vk::SubpassContents::eInline);
 }
 
 void AsyVkRender::endFrameRender()
 {
-  fpu_mask mask;
+  fpu_scope scope(false);
   currentCommandBuffer.endRenderPass();
 }
 
@@ -4859,7 +4859,7 @@ void AsyVkRender::copyToSwapchainImg(vk::CommandBuffer& cmdBuffer, uint32_t cons
   );
 
   {
-    fpu_mask mask; // NVK builds its blit pipeline on first use (#667).
+    fpu_scope scope(false); // NVK builds its blit pipeline on first use (#667).
     cmdBuffer.blitImage(
       prePresentationImages[frameIndex].getImage(),
       vk::ImageLayout::eTransferSrcOptimal,
