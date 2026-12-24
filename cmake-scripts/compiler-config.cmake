@@ -36,25 +36,41 @@ elseif (TARGET_X86_64_V3_OR_HIGHER STREQUAL "OFF")
 else()
     # AUTO: detect AVX2 support on the build CPU
     set(ACCEPTABLE_X86_ARCHITECTURE_FLAGS AMD64 x86 x86_64 x86-64 i386 i686)
-    if (CMAKE_SYSTEM_PROCESSOR IN_LIST ACCEPTABLE_X86_ARCHITECTURE_FLAGS)
+    if (NOT CMAKE_SYSTEM_PROCESSOR IN_LIST ACCEPTABLE_X86_ARCHITECTURE_FLAGS)
+        message(STATUS "Not an x86 architecture (${CMAKE_SYSTEM_PROCESSOR}), x86-64-v3 targeting not applicable")
+    elseif (MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+        # /arch:AVX2, and the _xgetbv the probe relies on, are x64-only.
+        message(STATUS "32-bit MSVC build, x86-64-v3 targeting not applicable")
+    else()
+        # MSVC has no __builtin_cpu_supports, so ask the CPU and the OS
+        # directly: XCR0 bits 1 and 2 report whether the OS has enabled the
+        # SSE/AVX state AVX2 needs (bits 5-7 are AVX-512 state, so they must not
+        # be part of this test). Merely compiling an intrinsics test would pass
+        # on any x64 host and force /arch:AVX2 everywhere. The source is kept in
+        # a variable so the run test and the fallback compile test below agree.
         if (MSVC)
-            # MSVC: check for AVX2 intrinsics header availability
-            include(CheckCXXSourceCompiles)
-            check_cxx_source_compiles("
-                #include <immintrin.h>
+            set(ASY_AVX2_PROBE_SOURCE "
+                #include <intrin.h>
                 int main() {
-                    __m256i v = _mm256_setzero_si256();
-                    return _mm256_movemask_epi8(v);
+                    int info[4];
+                    __cpuidex(info, 1, 0);
+                    if (!(info[2] & (1 << 27)) || !(info[2] & (1 << 28))) return 1;
+                    __cpuidex(info, 7, 0);
+                    if (!(info[1] & (1 << 5))) return 1;
+                    return (_xgetbv(0) & 0x6) == 0x6 ? 0 : 1;
                 }
-            " HAVE_BUILD_CPU_AVX2)
+            ")
+            include(CheckCXXSourceRuns)
+            check_cxx_source_runs("${ASY_AVX2_PROBE_SOURCE}" HAVE_BUILD_CPU_AVX2)
         else()
-            include(CheckCSourceRuns)
-            check_c_source_runs("
+            set(ASY_AVX2_PROBE_SOURCE "
                 #include <stdlib.h>
                 int main() {
                     return __builtin_cpu_supports(\"avx2\") ? 0 : 1;
                 }
-            " HAVE_BUILD_CPU_AVX2)
+            ")
+            include(CheckCSourceRuns)
+            check_c_source_runs("${ASY_AVX2_PROBE_SOURCE}" HAVE_BUILD_CPU_AVX2)
         endif()
 
         if (HAVE_BUILD_CPU_AVX2)
@@ -72,9 +88,20 @@ else()
                 endif()
             endif()
         else()
-            message(STATUS "Build CPU does not support AVX2, using baseline x86-64")
+            # A probe that does not compile answers the same as one that ran and
+            # said no, so compile it separately to tell the cases apart.
+            if (MSVC)
+                include(CheckCXXSourceCompiles)
+                check_cxx_source_compiles("${ASY_AVX2_PROBE_SOURCE}" ASY_AVX2_PROBE_BUILDS)
+            else()
+                include(CheckCSourceCompiles)
+                check_c_source_compiles("${ASY_AVX2_PROBE_SOURCE}" ASY_AVX2_PROBE_BUILDS)
+            endif()
+            if (ASY_AVX2_PROBE_BUILDS)
+                message(STATUS "Build CPU does not support AVX2, using baseline x86-64")
+            else()
+                message(STATUS "AVX2 probe is not compilable with this toolchain, using baseline x86-64")
+            endif()
         endif()
-    else()
-        message(STATUS "Not an x86 architecture (${CMAKE_SYSTEM_PROCESSOR}), x86-64-v3 targeting not applicable")
     endif()
 endif()

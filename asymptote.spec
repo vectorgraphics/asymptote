@@ -53,7 +53,7 @@ that LaTeX does for scientific text.
 
 %build
 CFLAGS="`echo $RPM_OPT_FLAGS | sed s/-O2/-O3/` -fno-lto" \
-%configure --with-latex=%{_texmf}/tex/latex --with-context=%{_texmf}/tex/context/third
+%configure --with-latex=%{_texmf}/tex/latex --with-context=%{_texmf}/tex/context/third --with-x86-64-v3-targeting=no
 # Build the info page (and its example-PDF dependencies) here so that
 # %install stays lean and only copies the pre-built info file.
 make all info %{?_smp_mflags}
