@@ -401,7 +401,9 @@ void AsyRender::capzoom()
 void AsyRender::zoom(double dx, double dy)
 {
   double zoomFactor = settings::getSetting<double>("zoomfactor");
-  if (zoomFactor > 0.0) {
+  // At 1, log(zoomFactor) below would be 0.  Just above 1 is safe: the next
+  // double is about 1+2.2e-16, so limit is about 3e18, large but finite.
+  if (zoomFactor > 1.0) {
     double zoomStep = settings::getSetting<double>("zoomstep");
     const double limit = log(0.1*DBL_MAX) / log(zoomFactor);
     double stepPower = zoomStep * dy;
@@ -1074,6 +1076,7 @@ void AsyRender::setsize(int w, int h, bool reposition)
     if (reposition) {
       int x, y;
       windowposition(x, y, w, h);
+      fpu_scope scope(false);
       ::glfwSetWindowPos(win, x, y);
     }
   }

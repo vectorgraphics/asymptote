@@ -1777,7 +1777,7 @@ void AsyGLRender::render(RenderFunctionArgs const& args)
   if(View) {
     // Process pending resize events from fitscreen() before entering the main loop,
     // so the framebuffer has reached its target size before the first frame renders.
-    glfwPollEvents();
+    glfwProcessEvents(false);
     mainLoop();
   } else {
     update();

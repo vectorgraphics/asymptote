@@ -17,54 +17,73 @@ void exitHandler(int);
 namespace camp
 {
 
+// Whether FPU exceptions trapped just before the last call to
+// glfwProcessEvents().  The callbacks below run inside GLFW, where traps are
+// masked, so they restore this state for Asymptote's own code.
+static bool handlersTrap=false;
+
 // Static GLFW callback wrappers that delegate to RenderCallbacks interface
 static void onMouseButton(GLFWwindow* window, int button, int action, int mods)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(handlersTrap);
     callbacks->onMouseButton(button, action, mods);
+  }
 }
 
 static void onFramebufferResize(GLFWwindow* window, int width, int height)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(handlersTrap);
     callbacks->onFramebufferResize(width, height);
+  }
 }
 
 static void onScroll(GLFWwindow* window, double xoffset, double yoffset)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(handlersTrap);
     callbacks->onScroll(xoffset, yoffset);
+  }
 }
 
 static void onCursorPos(GLFWwindow* window, double xpos, double ypos)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(handlersTrap);
     callbacks->onCursorPos(xpos, ypos);
+  }
 }
 
 static void onKey(GLFWwindow* window, int key, int scancode, int action, int mods)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(handlersTrap);
     callbacks->onKey(key, scancode, action, mods);
+  }
 }
 
 static void onWindowFocus(GLFWwindow* window, int focused)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(handlersTrap);
     callbacks->onWindowFocus(focused);
+  }
 }
 
 static void onClose(GLFWwindow* window)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(handlersTrap);
     callbacks->onClose();
+  }
 }
 
 GLFWwindow* glfwCreateRenderWindow(int width, int height, const std::string& title,
@@ -120,6 +139,16 @@ void glfwDestroyWindow(GLFWwindow* window)
     ::glfwDestroyWindow(window);  // Use global namespace to call GLFW's function
   }
   glfwTerminate();
+}
+
+void glfwProcessEvents(bool wait)
+{
+  fpu_scope scope(false);
+  handlersTrap=scope.wasTrapping();
+  if (wait)
+    glfwWaitEvents();
+  else
+    glfwPollEvents();
 }
 
 void glfwPostEmptyEventWrapper()
@@ -288,20 +317,13 @@ void glfwRunLoop(GLFWwindow* window,
       auto idleFunc = getIdleFunc();
       if (idleFunc != nullptr) {
         idleFunc();
-        fpu_scope scope(false);
-        glfwPollEvents();
+        glfwProcessEvents(false);
       } else {
         // Use shouldWait to decide between wait and poll
-        fpu_scope scope(false);
-        if (shouldWait && shouldWait()) {
-          glfwWaitEvents();
-        } else {
-          glfwPollEvents();
-        }
+        glfwProcessEvents(shouldWait && shouldWait());
       }
     } else {
-      fpu_scope scope(false);
-      glfwPollEvents();
+      glfwProcessEvents(false);
     }
   }
 }
@@ -310,6 +332,7 @@ void glfwRunLoop(GLFWwindow* window,
 
 void *postEmptyEvent(void *)
 {
+  fpu_scope scope(false); // A new thread inherits its creator's trap state.
   glfwPostEmptyEvent();
   return NULL;
 }

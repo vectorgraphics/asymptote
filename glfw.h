@@ -44,6 +44,12 @@ GLFWwindow* glfwCreateRenderWindow(int width, int height, const std::string& tit
 void glfwDestroyWindow(GLFWwindow* window);
 
 /**
+ * Process pending events, first waiting for one if wait is true.
+ * FPU traps are masked in GLFW but not in the RenderCallbacks it invokes.
+ */
+void glfwProcessEvents(bool wait);
+
+/**
  * Post an empty event to wake up the main loop.
  */
 void glfwPostEmptyEventWrapper();

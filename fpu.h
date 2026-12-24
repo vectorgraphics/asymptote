@@ -64,6 +64,8 @@ public:
     fpu_trap(false);
     if(saved > 0) feenableexcept(saved);
   }
+  // Whether exceptions trapped just before this object was constructed.
+  bool wasTrapping() const {return saved > 0;}
 #elif defined(_WIN32)
   unsigned int saved;
 public:
@@ -78,9 +80,15 @@ public:
     _clearfp();
     _controlfp_s(&current,saved & mask,mask);
   }
+  // Whether exceptions trapped just before this object was constructed.
+  bool wasTrapping() const {
+    unsigned int mask=_EM_INVALID | _EM_ZERODIVIDE | _EM_OVERFLOW;
+    return (saved & mask) != mask;
+  }
 #else
 public:
   explicit fpu_scope(bool) {}
+  bool wasTrapping() const {return false;}
 #endif
   fpu_scope(const fpu_scope&)=delete;
   fpu_scope& operator=(const fpu_scope&)=delete;
