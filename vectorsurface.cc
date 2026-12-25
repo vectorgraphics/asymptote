@@ -401,6 +401,7 @@ public:
   void layers(vector<VectorLayer>& L, const VectorLayer *coarse);
   void addTriangle(LayerBuilder& builder, Index i) const;
   void addVisible(LayerBuilder& builder, Index i) const;
+  bool addsAll(Index i) const;
   bool nearVisible(Index i, const Polygon& p, double distance) const;
   Polygon edge(Index i, int k) const {
     Polygon P;
@@ -2470,8 +2471,10 @@ void VectorMesh::layers(vector<VectorLayer>& L, const VectorLayer *coarse)
     base(L.back(),members,locate);
   }
   if(!coarse) return;
-  // Curves might need to be painted before the first transparent layer.
-  if(!opaque && !scene.curves.empty()) L.push_back(VectorLayer());
+  // Curves and figures might need to be painted before the first transparent
+  // layer.
+  if(!opaque && !(scene.curves.empty() && scene.figures.empty()))
+    L.push_back(VectorLayer());
 
   const double overlap=scene.overlap;
   vector<char> needed(n,0);
@@ -2482,12 +2485,18 @@ void VectorMesh::layers(vector<VectorLayer>& L, const VectorLayer *coarse)
     vector<Index> M=transparent ? members[i] :
       repaint(members[i],layerOf,needed,locate,skirted);
     if(M.empty()) continue;
+    // Whatever lies in front of the area to be painted must be painted again.
     for(Index k : M) {
+      if(above[k].empty()) continue;
+      Vec2 A[3];
+      for(int l=0; l < 3; ++l) A[l]=point(triangles[k],l).z;
+      Polygon T=polygon(A);
+      bool all=addsAll(k);
       for(Index j : above[k]) {
         if(needed[j]) continue;
-        Vec2 A[3];
         for(int l=0; l < 3; ++l) A[l]=point(triangles[j],l).z;
-        if(nearVisible(k,polygon(A),overlap)) needed[j]=1;
+        if(all ? near(T,polygon(A),overlap) :
+           nearVisible(k,polygon(A),overlap)) needed[j]=1;
       }
     }
     position[i]=L.size();
@@ -2782,29 +2791,38 @@ bool VectorMesh::nearVisible(Index i, const Polygon& p, double distance) const
   return false;
 }
 
+// Does addVisible add all of triangle i, even though part of it, possibly in
+// its interior, may be hidden?
+bool VectorMesh::addsAll(Index i) const
+{
+  const Triangle& t=triangles[i];
+  Vec2 A[3];
+  for(int k=0; k < 3; ++k) A[k]=point(t,k).z;
+  double sum=0.0;
+  for(const Polygon& v : visible[i]) sum += area(v);
+  if(sum >= (1.0-1.0e-6)*area(polygon(A))) return true;
+  // Only what is subsequently painted over may be enlarged.
+  if(opacity(t) < 1.0) return false;
+  for(int k=0; k < 3; ++k)
+    if(!nearVisible(i,Polygon(1,A[k]),scene.overlap)) return false;
+  return true;
+}
+
 // Add to a layer the visible portion of triangle i and its vicinity.
 void VectorMesh::addVisible(LayerBuilder& builder, Index i) const
 {
+  if(addsAll(i)) {
+    addTriangle(builder,i);
+    return;
+  }
+
   const double overlap=scene.overlap;
   const Triangle& t=triangles[i];
   Vec2 A[3];
   for(int k=0; k < 3; ++k) A[k]=point(t,k).z;
   Polygon T=polygon(A);
-  double total=area(T);
-  double sum=0.0;
-  for(const Polygon& v : visible[i]) sum += area(v);
-  bool all=sum >= (1.0-1.0e-6)*total;
   // Only what is subsequently painted over may be enlarged.
   bool enlarge=opacity(t) >= 1.0;
-  if(!all && enlarge) {
-    all=true;
-    for(int k=0; k < 3; ++k)
-      if(!nearVisible(i,Polygon(1,A[k]),overlap)) all=false;
-  }
-  if(all) {
-    addTriangle(builder,i);
-    return;
-  }
 
   if(!ccw(t)) std::reverse(T.begin(),T.end());
   double f=1.0/cross(A[0],A[1],A[2]);
@@ -3150,7 +3168,17 @@ void VectorMesh::output(VectorLayer& layer, const vector<Index>& members,
       if(!covered) continue;
       for(Index j : covers[i])
         if(layerOf[j] != none && layerOf[j] > current) needed[j]=1;
-    } else needed[i]=1;
+    } else {
+      // The extension also covers whatever lies in front of this part of
+      // triangle i.
+      needed[i]=1;
+      for(Index j : covers[i]) {
+        if(needed[j] || layerOf[j] == none || layerOf[j] <= current) continue;
+        Vec2 B[3];
+        for(int k=0; k < 3; ++k) B[k]=point(triangles[j],k).z;
+        if(near(q,polygon(B),overlap)) needed[j]=1;
+      }
+    }
 
     P.clear();
     for(size_t k=0; k < q.size(); ++k)
