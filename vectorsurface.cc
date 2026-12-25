@@ -3352,6 +3352,15 @@ void VectorMesh::strokes(Strokes& result, const vector<size_t>& layer) const
         }
         breaks.push_back(1.0);
         std::sort(breaks.begin(),breaks.end());
+        // Convert a fraction of the projected segment to a curve parameter,
+        // allowing for foreshortening.
+        auto parameter=[&](double s) {
+          if(!scene.infinity) {
+            double f=s*B.depth;
+            s=f/((1.0-s)*A.depth+f);
+          }
+          return interp(t0,t1,s);
+        };
         for(size_t k=1; k < breaks.size(); ++k) {
           double a=breaks[k-1];
           double b=breaks[k];
@@ -3367,7 +3376,7 @@ void VectorMesh::strokes(Strokes& result, const vector<size_t>& layer) const
             slot=std::min(slot,I.layer);
           }
           if(slot != invisible) --slot; // Paint on top of the preceding layer.
-          append(interp(t0,t1,a),interp(t0,t1,b),(b-a)*L,slot);
+          append(parameter(a),parameter(b),(b-a)*L,slot);
         }
         A=B;
       }
