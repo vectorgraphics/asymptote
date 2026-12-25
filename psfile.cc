@@ -453,27 +453,53 @@ void psfile::gouraudstream(ColorSpace colorspace, const array& pens,
        << "shfill" << newl;
 }
 
-// Begin a transparency group large enough to contain the given vertices, to be
-// composited with the current opacity.
-bool psfile::begingroup(const array& vertices)
+// Some PDF viewers disregard the opacity of a shading, but not that of a
+// transparency group: begin one that is large enough to contain the given
+// vertices.
+//
+// Within a transparency group, macOS Preview erroneously positions shadings
+// relative to the page, rather than to the group. It handles other form XObjects
+// correctly, so nest one of those within the group. The identity matrix avoids
+// roundoff error; devices that don't produce PDF files ignore pdfmark.
+//
+// This precedes the clipping path, as Ghostscript would otherwise apply it
+// again within each form, making antialiased edges too light.
+void psfile::begingouraudshade(const array& pens, const array& vertices,
+                               const array& edges)
 {
-  string outputformat=settings::getSetting<string>("outformat");
-  if(!transparentFormat(outputformat) || outputformat == "svg") return false;
-  bbox b;
+  shadegroup=false;
   size_t n=vertices.size();
+  if(n == 0 || pens.size() == 0 ||
+     read<pen *>(pens,0)->opacity() >= 1.0) return;
+  string outputformat=settings::getSetting<string>("outformat");
+  if(!transparentFormat(outputformat) || outputformat == "svg") return;
+  setfirstopacity(pens);
+  shadegroup=true;
+
+  bbox b;
   for(size_t i=0; i < n; i++)
     b += read<pair>(vertices,i);
   *out << "<< /Isolated true /Knockout false >> "
        << b.left << " " << b.bottom << " " << b.right << " " << b.top
        << " .begintransparencygroup" << newl
-       << "1 .setfillconstantalpha" << newl;
-  return true;
+       << "1 .setfillconstantalpha" << newl
+       << "gsave newpath " << b.left << " " << b.bottom << " moveto "
+       << b.right << " " << b.bottom << " lineto "
+       << b.right << " " << b.top << " lineto "
+       << b.left << " " << b.top << " lineto" << newl
+       << "matrix setmatrix [ /BBox [ pathbbox ] /_objdef {asymesh} /BP pdfmark"
+       << " grestore" << newl
+       << "gsave" << newl;
 }
 
-void psfile::endgroup(double opacity)
+void psfile::endgouraudshade(const array& pens)
 {
-  *out << ".endtransparencygroup" << newl
-       << opacity << " .setfillconstantalpha" << newl;
+  if(!shadegroup) return;
+  shadegroup=false;
+  *out << "grestore [ /EP pdfmark" << newl
+       << "gsave matrix setmatrix [ {asymesh} /SP pdfmark grestore" << newl
+       << ".endtransparencygroup" << newl
+       << read<pen *>(pens,0)->opacity() << " .setfillconstantalpha" << newl;
 }
 
 void psfile::gouraudshade(const pen& pentype,
@@ -489,15 +515,10 @@ void psfile::gouraudshade(const pen& pentype,
   setfirstopacity(pens);
   ColorSpace colorspace=maxcolorspace(pens);
 
-  // Some PDF viewers disregard the opacity of a shading, but not that of a
-  // transparency group.
-  double opacity=read<pen *>(pens,0)->opacity();
-  bool group=opacity < 1.0 && begingroup(vertices);
-
   // Large meshes would overflow the PostScript operand stack.
   if(size > 256 && settings::getSetting<Int>("level") >= 3) {
     gouraudstream(colorspace,pens,vertices,edges);
-    if(group) endgroup(opacity);
+    endgouraudshade(pens);
     return;
   }
 
@@ -518,7 +539,7 @@ void psfile::gouraudshade(const pen& pentype,
   *out << "]" << newl
        << ">>" << newl
        << "shfill" << newl;
-  if(group) endgroup(opacity);
+  endgouraudshade(pens);
 }
 
 void psfile::vertexpen(array *pi, int j, ColorSpace colorspace)

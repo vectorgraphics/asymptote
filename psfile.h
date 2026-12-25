@@ -103,6 +103,7 @@ public:
   string filename;
   bool pdfformat;    // Is final output format PDF?
   bool pdf;          // Output direct PDF?
+  bool shadegroup=false; // Is the current shading in a transparency group?
   unsigned char *buffer;
   size_t count;
 
@@ -282,9 +283,8 @@ public:
 
   virtual void begingouraudshade(const vm::array& pens,
                                  const vm::array& vertices,
-                                 const vm::array& edges) {}
-  bool begingroup(const vm::array& vertices);
-  void endgroup(double opacity);
+                                 const vm::array& edges);
+  void endgouraudshade(const vm::array& pens);
   void gouraudstream(ColorSpace colorspace, const vm::array& pens,
                      const vm::array& vertices, const vm::array& edges);
   virtual void gouraudshade(const pen& pentype, const vm::array& pens,
