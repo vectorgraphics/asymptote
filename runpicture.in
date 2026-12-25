@@ -15,13 +15,16 @@ Intarray*  => IntArray()
 Intarray2*  => IntArray2()
 realarray* => realArray()
 realarray2* => realArray2()
+realarray3* => realArray3()
 patharray* => pathArray()
+path3array* => path3Array()
 penarray* => penArray()
 penarray2* => penArray2()
 pairarray* => pairArray()
 pairarray2* => pairArray2()
 triplearray* => tripleArray()
 triplearray2* => tripleArray2()
+triplearray3* => tripleArray3()
 transform => primTransform()
 callablePen* => penFunction()
 
@@ -43,6 +46,7 @@ callablePen* => penFunction()
 #include "drawimage.h"
 #include "drawpath3.h"
 #include "drawsurface.h"
+#include "vectorsurface.h"
 
 using namespace camp;
 using namespace settings;
@@ -52,11 +56,14 @@ typedef array Intarray;
 typedef array Intarray2;
 typedef array realarray;
 typedef array realarray2;
+typedef array realarray3;
 typedef array pairarray;
 typedef array pairarray2;
 typedef array triplearray;
 typedef array triplearray2;
+typedef array triplearray3;
 typedef array patharray;
+typedef array path3array;
 typedef array penarray;
 typedef array penarray2;
 
@@ -66,11 +73,14 @@ using types::IntArray;
 using types::IntArray2;
 using types::realArray;
 using types::realArray2;
+using types::realArray3;
 using types::pairArray;
 using types::pairArray2;
 using types::tripleArray;
 using types::tripleArray2;
+using types::tripleArray3;
 using types::pathArray;
+using types::path3Array;
 using types::penArray;
 using types::penArray2;
 
@@ -104,6 +114,17 @@ function *jsTransform()
 function *penFunction()
 {
   return new function(primPen(),primInt(),primInt());
+}
+
+static Vec3 rgbColor(pen p)
+{
+  p.torgb();
+  return Vec3(p.red(),p.green(),p.blue());
+}
+
+static Vec3 rgbColor(const array *a)
+{
+  return Vec3(read<double>(a,0),read<double>(a,1),read<double>(a,2));
 }
 
 // Ignore unclosed begingroups but not spurious endgroups.
@@ -242,6 +263,181 @@ void tensorshade(picture *f, patharray *g, bool stroke=false,
   f->append(new drawTensorShade(G,stroke,fillrule,*copyarray2(p),B,
                                 *copyarray2(z)));
 }
+
+// Draw the visible portions of a collection of Bezier patches and triangles P
+// on the picture f as vector graphics. For each patch, colors[i] contains the
+// colors of the corners (if any), and material[i] and surface[i] are indices;
+// later surfaces obscure earlier ones with which they coincide.
+// Each material is specified by the pens {diffuse,emissive,specular}, the
+// parameters {opacity,shininess,metallic,fresnel0,lightOn}, and an index into
+// the sets of lights.
+void _drawpatches(picture *f, triplearray3 *P, penarray2 *colors,
+                  Intarray *material, Intarray *surface,
+                  penarray2 *pens, realarray2 *parameters, Intarray *light,
+                  triplearray2 *lightposition, realarray3 *lightcolor,
+                  path3array *curves, penarray *curvepens,
+                  realarray2 *modelview, realarray2 *projection,
+                  bool infinity, transform t=identity)
+{
+  VectorScene scene;
+  static const char *mismatch="invalid patch";
+
+  size_t n=checkArrays(P,colors);
+  checkEqual(n,checkArray(material));
+  checkEqual(n,checkArray(surface));
+  size_t nmaterials=checkArrays(pens,parameters);
+  checkEqual(nmaterials,checkArray(light));
+  size_t nlights=checkArrays(lightposition,lightcolor);
+
+  for(size_t i=0; i < nlights; ++i) {
+    array *position=read<array *>(lightposition,i);
+    array *color=read<array *>(lightcolor,i);
+    size_t m=checkArrays(position,color);
+    std::vector<VectorLight> L(m);
+    for(size_t j=0; j < m; ++j) {
+      triple v=unit(read<triple>(position,j));
+      L[j].direction=Vec3(v.getx(),v.gety(),v.getz());
+      array *c=read<array *>(color,j);
+      if(checkArray(c) < 3) error(mismatch);
+      L[j].color=rgbColor(c);
+    }
+    scene.lights.push_back(L);
+  }
+
+  for(size_t i=0; i < nmaterials; ++i) {
+    VectorMaterial m;
+    array *p=read<array *>(pens,i);
+    array *q=read<array *>(parameters,i);
+    if(checkArray(p) != 3 || checkArray(q) != 5) error(mismatch);
+    m.diffuse=rgbColor(read<pen>(p,0));
+    m.emissive=rgbColor(read<pen>(p,1));
+    m.specular=rgbColor(read<pen>(p,2));
+    m.opacity=read<double>(q,0);
+    m.shininess=read<double>(q,1);
+    m.metallic=read<double>(q,2);
+    m.fresnel0=read<double>(q,3);
+    m.lightOn=read<double>(q,4) != 0.0;
+    m.light=unsignedcast(read<Int>(light,i));
+    if(m.light >= nlights) error(mismatch);
+    scene.materials.push_back(m);
+  }
+
+  scene.patches.reserve(n);
+  for(size_t i=0; i < n; ++i) {
+    VectorPatch p;
+    array *Pi=read<array *>(P,i);
+    if(checkArray(Pi) != 4) error(mismatch);
+    p.triangular=checkArray(read<array *>(Pi,0)) == 1;
+    size_t k=0;
+    for(size_t j=0; j < 4; ++j) {
+      array *Pij=read<array *>(Pi,j);
+      size_t m=checkArray(Pij);
+      if(m != (p.triangular ? j+1 : 4)) error(mismatch);
+      for(size_t l=0; l < m; ++l) {
+        triple v=read<triple>(Pij,l);
+        p.P[k++]=Vec3(v.getx(),v.gety(),v.getz());
+      }
+    }
+    array *c=read<array *>(colors,i);
+    size_t m=checkArray(c);
+    if(m != 0 && m != (p.triangular ? 3 : 4)) error(mismatch);
+    for(size_t j=0; j < m; ++j)
+      p.colors.push_back(rgbColor(read<pen>(c,j)));
+    p.material=unsignedcast(read<Int>(material,i));
+    p.surface=unsignedcast(read<Int>(surface,i));
+    if(p.material >= nmaterials) error(mismatch);
+    scene.patches.push_back(p);
+  }
+
+  size_t ncurves=checkArrays(curves,curvepens);
+  mem::vector<pen> styles;
+  for(size_t i=0; i < ncurves; ++i) {
+    path3 g=read<path3>(curves,i);
+    pen p=read<pen>(curvepens,i);
+    Int m=g.length();
+    if(m < 0 || p.invisible()) continue;
+    if(styles.empty() || styles.back() != p) styles.push_back(p);
+    VectorCurve c;
+    c.cyclic=g.cyclic();
+    c.width=p.width();
+    c.cap=p.cap() == 0 ? 0.0 : c.width;
+    c.style=styles.size()-1;
+    auto add=[&](const triple& v) {
+      c.P.push_back(Vec3(v.getx(),v.gety(),v.getz()));
+    };
+    add(g.point((Int) 0));
+    for(Int j=0; j < m; ++j) {
+      add(g.postcontrol(j));
+      add(g.precontrol(j+1));
+      add(g.point(j+1));
+    }
+    scene.curves.push_back(c);
+  }
+
+  real *M;
+  copyArray2C(M,modelview,true,4);
+  std::copy(M,M+16,scene.modelview);
+  delete[] M;
+  copyArray2C(M,projection,true,4);
+  std::copy(M,M+16,scene.projection);
+  delete[] M;
+  scene.infinity=infinity;
+  double T[]={t.getx(),t.getxx(),t.getxy(),t.gety(),t.getyx(),t.getyy()};
+  std::copy(T,T+6,scene.T);
+
+  std::vector<VectorLayer> layers=scene.layers();
+  drawLayers *D=new drawLayers();
+  for(const VectorLayer& L : layers) {
+    if(!L.vertices.empty()) {
+      array *g=new array(0);
+      for(const std::vector<Vec2>& p : L.outline) {
+        size_t N=p.size();
+        mem::vector<solvedKnot> nodes(N);
+        for(size_t i=0; i < N; ++i) {
+          nodes[i].pre=nodes[i].point=nodes[i].post=pair(p[i].x,p[i].y);
+          nodes[i].straight=true;
+        }
+        g->push(path(nodes,(Int) N,true));
+      }
+      size_t N=L.vertices.size();
+      array *p=new array(N);
+      array *z=new array(N);
+      array *edges=new array(N);
+      pen fillrule=pen(ZEROWINDING);
+      pen transparency=L.opacity < 1.0 ? pen(Transparency("Compatible",L.opacity))
+        : pen();
+      for(size_t i=0; i < N; ++i) {
+        const Vec3& c=L.colors[i];
+        pen q=pen(c.x,c.y,c.z);
+        if(L.opacity < 1.0) q=q+transparency;
+        (*p)[i]=q;
+        (*z)[i]=pair(L.vertices[i].x,L.vertices[i].y);
+        (*edges)[i]=(Int) L.flags[i];
+      }
+      D->add(new drawGouraudShade(*g,false,fillrule,*p,*z,*edges));
+    }
+    if(!D->empty() && !L.strokes.empty()) {
+      f->append(D);
+      D=new drawLayers();
+    }
+    for(const VectorStroke& S : L.strokes) {
+      size_t N=S.P.size()/3;
+      mem::vector<solvedKnot> nodes(S.cyclic ? N : N+1);
+      size_t M=nodes.size();
+      mem::vector<pair> Z;
+      for(const Vec2& z : S.P) Z.push_back(pair(z.x,z.y));
+      for(size_t i=0; i < M; ++i) {
+        nodes[i].point=Z[3*i];
+        nodes[i].pre=i > 0 ? Z[3*i-1] : (S.cyclic ? Z[3*N-1] : Z[0]);
+        nodes[i].post=i < N ? Z[3*i+1] : Z[3*N];
+        nodes[i].straight=false;
+      }
+      f->append(new drawPath(path(nodes,(Int) M,S.cyclic),styles[S.style]));
+    }
+  }
+  if(!D->empty()) f->append(D);
+}
+
 
 void functionshade(picture *f, patharray *g, bool stroke=false,
                    pen fillrule=CURRENTPEN, string shader=emptystring,

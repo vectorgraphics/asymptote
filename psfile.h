@@ -283,6 +283,10 @@ public:
   virtual void begingouraudshade(const vm::array& pens,
                                  const vm::array& vertices,
                                  const vm::array& edges) {}
+  bool begingroup(const vm::array& vertices);
+  void endgroup(double opacity);
+  void gouraudstream(ColorSpace colorspace, const vm::array& pens,
+                     const vm::array& vertices, const vm::array& edges);
   virtual void gouraudshade(const pen& pentype, const vm::array& pens,
                             const vm::array& vertices, const vm::array& edges);
 

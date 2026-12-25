@@ -400,6 +400,82 @@ void psfile::gradientshade(bool axial, ColorSpace colorspace,
        << "shfill" << newl;
 }
 
+string filter();
+
+// Output a Gouraud triangle mesh as a compressed binary stream.
+void psfile::gouraudstream(ColorSpace colorspace, const array& pens,
+                           const array& vertices, const array& edges)
+{
+  size_t size=pens.size();
+  size_t ncomponents=ColorComponents[colorspace];
+  bbox b;
+  for(size_t i=0; i < size; i++)
+    b += read<pair>(vertices,i);
+  double width=std::max(b.right-b.left,1.0e-3);
+  double height=std::max(b.top-b.bottom,1.0e-3);
+
+  beginImage((7+ncomponents)*size);
+  const double scale=16777215.0;
+  auto writeCoordinate=[&](double x) {
+    uint32_t n=(uint32_t) (scale*std::min(std::max(x,0.0),1.0)+0.5);
+    for(int shift=16; shift >= 0; shift -= 8)
+      writeByte((n >> shift) & 0xff);
+  };
+  for(size_t i=0; i < size; i++) {
+    writeByte(read<Int>(edges,i));
+    pair z=read<pair>(vertices,i);
+    writeCoordinate((z.getx()-b.left)/width);
+    writeCoordinate((z.gety()-b.bottom)/height);
+    pen *p=read<pen *>(pens,i);
+    p->convert();
+    if(!p->promote(colorspace))
+      reportError(inconsistent);
+    write(p,ncomponents);
+  }
+
+  *out << "/mesh currentfile " << filter()
+       << " filter /ReusableStreamDecode filter" << newl;
+  writeCompressed(buffer,count);
+  delete[] buffer;
+  *out << "def" << newl
+       << "<< /ShadingType 4" << newl
+       << "/ColorSpace /Device" << ColorDeviceSuffix[colorspace] << newl
+       << "/BitsPerCoordinate 24" << newl
+       << "/BitsPerComponent 8" << newl
+       << "/BitsPerFlag 8" << newl
+       << "/Decode [" << b.left << " " << b.left+width << " "
+       << b.bottom << " " << b.bottom+height;
+  for(size_t i=0; i < ncomponents; ++i)
+    *out << " 0 1";
+  *out << "]" << newl
+       << "/DataSource mesh" << newl
+       << ">>" << newl
+       << "shfill" << newl;
+}
+
+// Begin a transparency group large enough to contain the given vertices, to be
+// composited with the current opacity.
+bool psfile::begingroup(const array& vertices)
+{
+  string outputformat=settings::getSetting<string>("outformat");
+  if(!transparentFormat(outputformat) || outputformat == "svg") return false;
+  bbox b;
+  size_t n=vertices.size();
+  for(size_t i=0; i < n; i++)
+    b += read<pair>(vertices,i);
+  *out << "<< /Isolated true /Knockout false >> "
+       << b.left << " " << b.bottom << " " << b.right << " " << b.top
+       << " .begintransparencygroup" << newl
+       << "1 .setfillconstantalpha" << newl;
+  return true;
+}
+
+void psfile::endgroup(double opacity)
+{
+  *out << ".endtransparencygroup" << newl
+       << opacity << " .setfillconstantalpha" << newl;
+}
+
 void psfile::gouraudshade(const pen& pentype,
                           const array& pens, const array& vertices,
                           const array& edges)
@@ -412,6 +488,18 @@ void psfile::gouraudshade(const pen& pentype,
 
   setfirstopacity(pens);
   ColorSpace colorspace=maxcolorspace(pens);
+
+  // Some PDF viewers disregard the opacity of a shading, but not that of a
+  // transparency group.
+  double opacity=read<pen *>(pens,0)->opacity();
+  bool group=opacity < 1.0 && begingroup(vertices);
+
+  // Large meshes would overflow the PostScript operand stack.
+  if(size > 256 && settings::getSetting<Int>("level") >= 3) {
+    gouraudstream(colorspace,pens,vertices,edges);
+    if(group) endgroup(opacity);
+    return;
+  }
 
   *out << "<< /ShadingType 4" << newl
        << "/ColorSpace /Device" << ColorDeviceSuffix[colorspace] << newl
@@ -430,6 +518,7 @@ void psfile::gouraudshade(const pen& pentype,
   *out << "]" << newl
        << ">>" << newl
        << "shfill" << newl;
+  if(group) endgroup(opacity);
 }
 
 void psfile::vertexpen(array *pi, int j, ColorSpace colorspace)

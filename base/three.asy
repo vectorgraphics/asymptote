@@ -2217,8 +2217,21 @@ void draw(picture pic=currentpicture, Label L="", path3 g,
         if(pic != null && size(G) > 0)
           pic.addBox(min(G,P),max(G,P),min(q),max(q));
       }
-      if(pic != null)
-        draw(pic,project(G,P),q);
+      if(pic != null) {
+        path g=project(G,P);
+        if(is3D())
+          draw(pic,g,q);
+        else {
+          vectorscene S=vectorscene(pic,P);
+          S.add(G,q);
+          pic.add(new void(frame f, transform T) {
+              // Any surfaces determine which portion of this path is visible.
+              if(S.nsurfaces == 0)
+                draw(f,T*g,q);
+            },true);
+          pic.addPath(g,q);
+        }
+      }
     },true);
   Label L=L.copy();
   L.align(align);

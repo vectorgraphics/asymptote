@@ -48,7 +48,7 @@ vpath %.py GUI
 
 CAMP = camperror path bound drawpath drawlabel picture psfile texfile util settings \
        guide flatguide knot drawfill path3 drawpath3 drawsurface \
-       beziercurve bezierpatch sortTriangles pen pipestream
+       beziercurve bezierpatch sortTriangles pen pipestream vectorsurface
 
 RUNTIME_FILES = runtime runbacktrace runpicture runlabel runhistory runarray \
 	runfile runsystem runpair runtriple runpath runpath3d runstring \

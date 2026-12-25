@@ -1830,6 +1830,133 @@ void tensorshade(transform t=identity(), frame f, patch s,
   }
 }
 
+// A collection of surfaces and curves to be drawn together as vector graphics.
+struct vectorscene {
+  triple[][][] P;
+  pen[][] colors;
+  int[] patchmaterial;
+  int[] patchsurface;
+
+  pen[][] pens;
+  real[][] parameters;
+  int[] materiallight;
+
+  triple[][] lightposition;
+  real[][][] lightcolor;
+
+  path3[] curves;
+  pen[] curvepens;
+
+  int nsurfaces;
+
+  void add(surface s, int nu=1, int nv=1, material[] surfacepen,
+           pen[] meshpen, light light) {
+    int L=lightposition.length;
+    lightposition.push(light.position);
+    lightcolor.push(light.diffuse);
+
+    material last;
+    bool lastcolors;
+    int index=-1;
+    real alpha;
+    int count;
+    for(int i=0; i < s.s.length; ++i) {
+      patch p=s.s[i];
+      bool hascolors=p.colors.length > 0;
+      material m=surfacepen[i];
+      if(index < 0 || !alias(m,last) || hascolors != lastcolors) {
+        last=m;
+        lastcolors=hascolors;
+        m=material(m,light,hascolors);
+        index=pens.length;
+        pens.push(m.p);
+        parameters.push(new real[] {invisible((pen) m) ? 0 : m.opacity,
+                                    m.shininess,m.metallic,m.fresnel0,
+                                    m.lightOn ? 1 : 0});
+        materiallight.push(L);
+        alpha=0;
+        count=0;
+      }
+      if(hascolors) {
+        // PostScript doesn't support shading of opacity: use the mean.
+        for(pen q : p.colors)
+          alpha += opacity(q);
+        count += p.colors.length;
+        parameters[index][0]=alpha/count;
+      }
+      P.push(p.P);
+      colors.push(p.colors);
+      patchmaterial.push(index);
+      patchsurface.push(nsurfaces);
+
+      pen q=meshpen[i];
+      if(!invisible(q)) {
+        void add(path3 g) {
+          curves.push(g);
+          curvepens.push(q);
+        }
+        if(p.triangular)
+          add(p.external());
+        else {
+          real step=nu == 0 ? 0 : 1/nu;
+          for(int i=0; i <= nu; ++i)
+            add(p.uequals(i*step));
+          step=nv == 0 ? 0 : 1/nv;
+          for(int j=0; j <= nv; ++j)
+            add(p.vequals(j*step));
+        }
+      }
+    }
+    ++nsurfaces;
+  }
+
+  void add(path3 g, pen p) {
+    curves.push(g);
+    curvepens.push(p);
+  }
+
+  void draw(transform t=identity(), frame f, projection P) {
+    begingroup(f);
+    _drawpatches(f,this.P,this.colors,patchmaterial,patchsurface,pens,parameters,
+                 materiallight,lightposition,lightcolor,curves,curvepens,
+                 P.T.modelview,P.T.projection,P.infinity,t);
+    endgroup(f);
+  }
+}
+
+// Return the collection to which any surfaces and curves in the image pic of
+// a three-dimensional picture under the projection P should be added, so that
+// surfaces properly obscure whatever is behind them.
+private vectorscene vectorscene(picture pic, projection P)
+{
+  static vectorscene S;
+  static picture owner;
+  static node drawer;
+
+  // Has the drawer been erased?
+  bool current=alias(pic,owner);
+  if(current) {
+    current=false;
+    for(node n : pic.nodes)
+      if(alias(n,drawer)) {
+        current=true;
+        break;
+      }
+  }
+
+  if(!current) {
+    S=new vectorscene;
+    vectorscene s=S;
+    owner=pic;
+    pic.add(new void(frame f, transform T) {
+        if(s.nsurfaces > 0)
+          s.draw(T,f,P);
+      },true);
+    drawer=pic.nodes[pic.nodes.length-1];
+  }
+  return S;
+}
+
 restricted pen[] nullpens={nullpen};
 nullpens.cyclic=true;
 
@@ -1909,33 +2036,9 @@ void draw(transform t=identity(), frame f, surface s, int nu=1, int nv=1,
     }
   }
   if(!is3D || settings.render == 0) {
-    begingroup(f);
-    // Sort patches by mean distance from camera
-    triple camera=P.camera;
-    if(P.infinity) {
-      triple m=min(s);
-      triple M=max(s);
-      camera=P.target+camerafactor*(abs(M-m)+abs(m-P.target))*unit(P.vector());
-    }
-
-    real[][] depth=new real[s.s.length][];
-    for(int i=0; i < depth.length; ++i)
-      depth[i]=new real[] {dot(P.normal,camera-s.s[i].cornermean()),i};
-
-    depth=sort(depth);
-
-    light.T=shiftless(P.T.modelview);
-
-    // Draw from farthest to nearest
-    for(int p=depth.length-1; p >= 0; --p) {
-      real[] a=depth[p];
-      int k=round(a[1]);
-      tensorshade(t,f,s.s[k],surfacepen[k],light,P);
-      pen meshpen=meshpen[k];
-      if(!invisible(meshpen))
-        draw(f,t*project(s.s[k].external(),P),meshpen);
-    }
-    endgroup(f);
+    vectorscene S;
+    S.add(s,nu,nv,surfacepen,meshpen,light);
+    S.draw(t,f,P);
   }
 }
 
@@ -2151,9 +2254,12 @@ void draw(picture pic=currentpicture, surface s, int nu=1, int nv=1,
         draw(f,S,nu,nv,surfacepen,meshpen,light,meshlight,name,Render);
       }
       if(pic != null) {
-        pic.add(new void(frame f, transform T) {
-            draw(T,f,S,nu,nv,surfacepen,meshpen,light,meshlight,P);
-          },true);
+        if(is3D())
+          pic.add(new void(frame f, transform T) {
+              draw(T,f,S,nu,nv,surfacepen,meshpen,light,meshlight,P);
+            },true);
+        else
+          vectorscene(pic,P).add(S,nu,nv,surfacepen,meshpen,light);
         pic.addPoint(min(S,P));
         pic.addPoint(max(S,P));
       }
@@ -2778,9 +2884,23 @@ void dot(picture pic=currentpicture, triple v, material p=currentpen,
     size=0.5*dotsize(q);
   pic.add(new void(frame f, transform3 t, picture pic, projection P) {
       triple V=t*v;
-      dot(f,V,p,light,name,render,P,filltype);
-      if(pic != null)
-        dot(pic,project(V,P.t),q,filltype);
+      if(is3D())
+        dot(f,V,p,light,name,render,P,filltype);
+      if(pic != null) {
+        pair z=project(V,P.t);
+        if(is3D() || filltype != Fill)
+          dot(pic,z,q,filltype);
+        else {
+          pen dotpen=dotsize(q)+q+roundcap;
+          vectorscene S=vectorscene(pic,P);
+          S.add(V,dotpen);
+          pic.add(new void(frame f, transform T) {
+              if(S.nsurfaces == 0)
+                draw(f,T*z,dotpen);
+            },true);
+          pic.addPoint(z,dotpen);
+        }
+      }
     },true);
   triple R=size*(1,1,1);
   pic.addBox(v,v,-R,R);

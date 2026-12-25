@@ -201,6 +201,39 @@ public:
   drawElement *transformed(const transform& t);
 };
 
+// The consecutive layers of a projected surface
+class drawLayers : public drawElement {
+  mem::vector<drawElement *> layers;
+public:
+  drawLayers(const string& key="") : drawElement(key) {}
+
+  bool empty() {return layers.empty();}
+  void add(drawElement *layer) {layers.push_back(layer);}
+
+  // SVG doesn't support triangle meshes.
+  bool svg() {return true;}
+  bool svgpng() {return true;}
+
+  void bounds(bbox& b, iopipestream& iopipe, boxvector& vbox,
+              bboxlist& bboxstack) {
+    for(drawElement *layer : layers)
+      layer->bounds(b,iopipe,vbox,bboxstack);
+  }
+
+  bool draw(psfile *out) {
+    for(drawElement *layer : layers)
+      layer->draw(out);
+    return true;
+  }
+
+  drawElement *transformed(const transform& t) {
+    drawLayers *D=new drawLayers(KEY);
+    for(drawElement *layer : layers)
+      D->add(layer->transformed(t));
+    return D;
+  }
+};
+
 class drawTensorShade : public drawShade {
 protected:
   vm::array pens,boundaries,z;

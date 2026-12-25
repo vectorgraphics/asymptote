@@ -1,0 +1,3498 @@
+/*****
+ * vectorsurface.cc
+ *
+ * Convert a collection of Bezier patches into resolution-independent
+ * two-dimensional vector graphics, with hidden surface removal.
+ *
+ * Portable Document Format viewers differ widely in how they paint
+ * overlapping or abutting shapes. In particular:
+ *
+ *   - antialiased shapes that merely abut show hairline cracks;
+ *   - tensor patches that fold over themselves are painted unpredictably;
+ *   - the triangles of a single Gouraud triangle mesh fit together perfectly,
+ *     but are not antialiased, whereas clipping paths usually are.
+ *
+ * The scene is therefore reduced to a short list of layers, each consisting
+ * of a single Gouraud triangle mesh that overhangs the precise outline to
+ * which it is clipped:
+ *
+ * 1. Tessellate: approximate the patches by triangles, adaptively, to within
+ *    a fraction of a point. Patches that share a boundary curve share the
+ *    vertices on it, so there are no cracks between them.
+ *
+ * 2. Cut the triangles along the silhouette: the curve where the surface
+ *    turns away from the viewer. No resulting triangle folds over itself.
+ *
+ * 3. Cut triangles along the curves where they pass through each other.
+ *
+ * 4. Compare the depth of each pair of triangles that overlap in projection,
+ *    to determine which obscures the other, and discard the hidden triangles.
+ *
+ * 5. Paint all of the opaque triangles, back to front, as a single base layer.
+ *    As this has no internal boundaries, the background can't show through.
+ *
+ * 6. A mesh isn't antialiased internally. On top of the base layer, therefore,
+ *    repaint the bands along silhouettes and creases, as clipped layers, back
+ *    to front. Where two such layers of the same surface meet, extend the
+ *    lower one slightly underneath the upper one.
+ *
+ * 7. Paint the transparent triangles, clipped to their visible portions. Here
+ *    layers can't be extended beneath each other, so they are divided only
+ *    along the silhouettes of whatever is in front.
+ *
+ * 8. Divide curves into visible and hidden portions, and paint each visible
+ *    portion beneath any transparent layers that lie in front of it.
+ *****/
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <map>
+#include <unordered_map>
+
+#include "vectorsurface.h"
+
+namespace camp {
+
+using std::vector;
+using std::unordered_map;
+
+namespace {
+
+inline Vec2 operator+ (const Vec2& a, const Vec2& b)
+{return Vec2(a.x+b.x,a.y+b.y);}
+inline Vec2 operator- (const Vec2& a, const Vec2& b)
+{return Vec2(a.x-b.x,a.y-b.y);}
+inline Vec2 operator* (double s, const Vec2& a) {return Vec2(s*a.x,s*a.y);}
+inline double dot(const Vec2& a, const Vec2& b) {return a.x*b.x+a.y*b.y;}
+inline double cross(const Vec2& a, const Vec2& b) {return a.x*b.y-a.y*b.x;}
+inline double cross(const Vec2& a, const Vec2& b, const Vec2& c)
+{return cross(b-a,c-a);}
+inline double length(const Vec2& a) {return sqrt(dot(a,a));}
+
+inline Vec3 operator+ (const Vec3& a, const Vec3& b)
+{return Vec3(a.x+b.x,a.y+b.y,a.z+b.z);}
+inline Vec3 operator- (const Vec3& a, const Vec3& b)
+{return Vec3(a.x-b.x,a.y-b.y,a.z-b.z);}
+inline Vec3 operator* (double s, const Vec3& a)
+{return Vec3(s*a.x,s*a.y,s*a.z);}
+inline Vec3 operator* (const Vec3& a, const Vec3& b)
+{return Vec3(a.x*b.x,a.y*b.y,a.z*b.z);}
+inline double dot(const Vec3& a, const Vec3& b)
+{return a.x*b.x+a.y*b.y+a.z*b.z;}
+inline Vec3 cross(const Vec3& a, const Vec3& b)
+{return Vec3(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x);}
+inline double length(const Vec3& a) {return sqrt(dot(a,a));}
+inline Vec3 unit(const Vec3& a)
+{
+  double r=length(a);
+  return r > 0.0 ? (1.0/r)*a : a;
+}
+template<class V>
+inline V interp(const V& a, const V& b, double t) {return (1.0-t)*a+t*b;}
+
+inline double clamp01(double x) {return x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x);}
+
+inline double maxdiff(const Vec3& a, const Vec3& b)
+{
+  return std::max(std::max(fabs(a.x-b.x),fabs(a.y-b.y)),fabs(a.z-b.z));
+}
+
+typedef uint32_t Index;
+const Index none=UINT32_MAX;
+
+// A hashable key consisting of three integers.
+struct Key {
+  uint64_t a,b,c;
+  Key(uint64_t a, uint64_t b, uint64_t c=0) : a(a), b(b), c(c) {}
+  bool operator== (const Key& k) const {
+    return a == k.a && b == k.b && c == k.c;
+  }
+};
+
+struct KeyHash {
+  static uint64_t mix(uint64_t x) {
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+  }
+  size_t operator() (const Key& k) const {
+    return (size_t) mix(k.a+0x9e3779b97f4a7c15ULL*mix(k.b+
+                        0x9e3779b97f4a7c15ULL*mix(k.c)));
+  }
+};
+
+inline Key pairKey(uint64_t a, uint64_t b)
+{
+  return a < b ? Key(a,b) : Key(b,a);
+}
+
+inline Vec3 bezier(const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d,
+                   double t)
+{
+  double s=1.0-t;
+  return (s*s*s)*a+(3.0*s*s*t)*b+(3.0*s*t*t)*c+(t*t*t)*d;
+}
+
+// One third of the derivative of a Bezier curve
+inline Vec3 bezierP(const Vec3& a, const Vec3& b, const Vec3& c, const Vec3& d,
+                    double t)
+{
+  double s=1.0-t;
+  return (s*s)*(b-a)+(2.0*s*t)*(c-b)+(t*t)*(d-c);
+}
+
+// A point in the plane together with a depth, which is an affine function of
+// position along any line in the image and increases towards the viewer.
+struct Point {
+  Vec2 z;
+  double depth;
+};
+
+// A point common to all of the patches that meet there.
+struct Vertex : public Point {
+  double scale;      // Size, in bp, of a unit length in space at this point
+  double depthscale; // Size, in bp, of a unit change in depth at this point
+  Vec3 v;            // Position in eye coordinates
+};
+
+// A vertex, as seen by a particular patch
+struct Corner {
+  Index vertex;
+  Index patch;
+  double u,v;    // Parameters
+  Vec3 normal;   // Unit normal
+  double facing; // Cosine of the angle between the normal and the viewer
+  // Colors of the side seen when facing is positive and negative
+  Vec3 color[2];
+};
+
+struct Triangle {
+  Index c[3];
+  Index region;  // none if hidden
+  bool hidden;   // Is this triangle completely obscured by others?
+  int side;      // 0 if the normal is directed towards the viewer; otherwise 1
+  Index group;   // The entangled transparent regions that contain it, or none
+  Index level;   // Number of triangles of the group in front of this one
+};
+
+// A point where an edge is to be split
+struct Split {
+  double t;      // Parameter, relative to the canonical direction of the edge
+  bool contour;  // Does the point lie on the silhouette?
+};
+
+typedef vector<Vec2> Polygon;
+
+// A grid of cells, each listing the triangles with bounding boxes that meet it
+struct Grid {
+  struct Box {
+    double x0,y0,x1,y1;
+  };
+  vector<Box> box;
+  double x0,y0,x1,y1;
+  double size;
+  size_t nx,ny;
+  vector<vector<Index> > cells;
+
+  Grid(const vector<Box>& box) : box(box), x0(DBL_MAX), y0(DBL_MAX),
+                                 x1(-DBL_MAX), y1(-DBL_MAX), nx(0), ny(0) {
+    size_t n=box.size();
+    if(n == 0) return;
+    double sum=0.0;
+    for(const Box& B : box) {
+      x0=std::min(x0,B.x0);
+      y0=std::min(y0,B.y0);
+      x1=std::max(x1,B.x1);
+      y1=std::max(y1,B.y1);
+      sum += std::max(B.x1-B.x0,B.y1-B.y0);
+    }
+    size=std::max(1.5*sum/n,1.0e-3*std::max(x1-x0,y1-y0));
+    if(!(size > 0.0)) return;
+    nx=(size_t) ((x1-x0)/size)+1;
+    ny=(size_t) ((y1-y0)/size)+1;
+    cells.resize(nx*ny);
+    for(size_t i=0; i < n; ++i) {
+      size_t X1=X(box[i].x1),Y1=Y(box[i].y1);
+      for(size_t x=X(box[i].x0); x <= X1; ++x)
+        for(size_t y=Y(box[i].y0); y <= Y1; ++y)
+          cells[nx*y+x].push_back(i);
+    }
+  }
+  size_t X(double x) const {return std::min((size_t) ((x-x0)/size),nx-1);}
+  size_t Y(double y) const {return std::min((size_t) ((y-y0)/size),ny-1);}
+  bool contains(const Vec2& z) const {
+    return nx > 0 && z.x >= x0 && z.x <= x1 && z.y >= y0 && z.y <= y1;
+  }
+  const vector<Index>& cell(const Vec2& z) const {
+    return cells[nx*Y(z.y)+X(z.x)];
+  }
+};
+
+} // namespace
+
+// The depth of the plane through three points, as a function of position
+struct Plane {
+  Vec2 o;
+  double depth;
+  Vec2 gradient;
+  Plane(const Point& a, const Point& b, const Point& c) :
+    o(a.z), depth(a.depth) {
+    Vec2 p=b.z-a.z;
+    Vec2 q=c.z-a.z;
+    double P=b.depth-a.depth;
+    double Q=c.depth-a.depth;
+    double f=1.0/cross(p,q);
+    gradient=Vec2(f*(P*q.y-Q*p.y),f*(Q*p.x-P*q.x));
+  }
+  double operator() (const Vec2& z) const {return depth+dot(gradient,z-o);}
+};
+
+struct LayerBuilder;
+struct Locator;
+
+class VectorMesh {
+  const VectorScene& scene;
+
+  vector<VectorPatch> patches; // In eye coordinates
+  vector<Vertex> vertices;
+  vector<Corner> corners;
+  vector<Triangle> triangles;
+
+  // The curve bounding side i of patch p has index curves[4*p+i]; it is
+  // traversed in the canonical direction of the curve unless reversed.
+  struct Side {
+    Index curve;
+    bool reversed;
+  };
+  vector<Side> sides;
+
+  struct Curve {
+    Vec3 P[4];
+    Index first,last; // Vertices
+    size_t count;     // Number of patches that share this curve
+    bool sharp;       // Is this curve a boundary or a crease?
+    bool degenerate;  // Is this curve reduced to a point?
+  };
+  vector<Curve> curves;
+
+  unordered_map<Key,Index,KeyHash> curveVertex; // Vertices on curves
+  double fuzz;        // Size of roundoff errors in eye coordinates
+
+  bool positive;      // Does the map to the image preserve orientation?
+
+  // Do not subdivide an edge shorter than minSize, in bp, or one shorter than
+  // colorSize solely in order to better approximate the color.
+  double minSize,colorSize;
+
+public:
+  VectorMesh(const VectorScene& scene) :
+    scene(scene), minSize(4.0*scene.outlineTolerance),
+    colorSize(1.6*scene.surfaceTolerance) {
+    const double *T=scene.T;
+    const double *Q=scene.projection;
+    positive=(T[1]*T[5]-T[2]*T[4])*(Q[0]*Q[5]-Q[1]*Q[4]) > 0.0;
+  }
+
+  void construct(vector<VectorLayer>& L, const VectorLayer *coarse);
+
+  // Tessellation
+  Vertex project(const Vec3& v) const;
+  Index weld(const Vec3& v,
+             unordered_map<Key,vector<Index>,KeyHash>& cells);
+  void addPatches();
+  void evaluate(const VectorPatch& p, double u, double v,
+                Vec3& z, Vec3& n) const;
+  Vec3 normal(const VectorPatch& p, double u, double v) const;
+  Vec3 viewer(const Vec3& z) const {
+    return scene.infinity ? Vec3(0,0,1) : unit(-1.0*z);
+  }
+  Vec3 cornerColor(const VectorPatch& p, double u, double v) const;
+  Vec3 shade(const VectorPatch& p, double u, double v, const Vec3& z,
+             Vec3 n) const;
+  double facing(const VectorPatch& p, double u, double v) const;
+  Index addCorner(Index patch, double u, double v, bool contour=false);
+  int side(const Corner& a, const Corner& b) const;
+  bool curveOf(const Corner& a, const Corner& b, Index& curve,
+               bool& reversed, double& ta, double& tb) const;
+  Key edgeKey(const Corner& a, const Corner& b, bool& forward) const;
+  bool needsSplit(const Corner& a, const Corner& b) const;
+  bool triangleNeedsSplit(const Triangle& t) const;
+  double root(const VectorPatch& p, double u0, double v0, double g0,
+              double u1, double v1, double g1) const;
+  bool highlight(const Corner& a, const Corner& b, const Vec3& n) const;
+
+  typedef unordered_map<Key,Split,KeyHash> Splits;
+  void split(const Splits& splits);
+  void refine();
+  void cutSilhouette();
+  void tessellate();
+  void markSharp();
+
+  // Hidden surface removal
+  struct Overlap {
+    Index front,back;
+    double depth; // Greatest separation, in bp, normal to the surfaces
+  };
+  vector<Overlap> overlaps;
+  // The opaque triangles that at least partially obscure each triangle
+  vector<vector<Index> > covers;
+  // The visible portion of each triangle, as a union of convex polygons
+  vector<vector<Polygon> > visible;
+
+  Point point(const Triangle& t, int i) const {
+    return vertices[corners[t.c[i]].vertex];
+  }
+  // Is the given triangle seen counterclockwise in the image? This is
+  // determined topologically, as roundoff error might invert a sliver.
+  bool ccw(const Triangle& t) const {
+    return (t.side == 0) == positive;
+  }
+  size_t surface(const Triangle& t) const {
+    return patches[corners[t.c[0]].patch].surface;
+  }
+  double opacity(const Triangle& t) const {
+    return scene.materials[patches[corners[t.c[0]].patch].material].opacity;
+  }
+  const Vec3& color(const Triangle& t, int i) const {
+    return corners[t.c[i]].color[t.side];
+  }
+
+  vector<Grid::Box> boxes() const;
+  template<class F> void overlapping(F f) const;
+  bool coincident(const Triangle& s, const Triangle& t,
+                  const Plane& a, const Plane& b, double scale,
+                  double depth) const;
+  // The segments along which each triangle is to be cut
+  struct Cut {
+    Vec2 a,b;
+  };
+  typedef unordered_map<Index,vector<Cut> > Cuts;
+  void cut(const Cuts& cuts);
+  void cutIntersections();
+  void discardNoise();
+  bool findGroups();
+  void findLevels();
+  void compareDepths();
+  void removeHidden();
+  void findRegions();
+
+  // Nearly hidden triangles, of which only slivers are visible
+  vector<Index> slivers;
+
+  void layers(vector<VectorLayer>& L, const VectorLayer *coarse);
+  void addTriangle(LayerBuilder& builder, Index i) const;
+  void addVisible(LayerBuilder& builder, Index i) const;
+  bool nearVisible(Index i, const Polygon& p, double distance) const;
+  Polygon edge(Index i, int k) const {
+    Polygon P;
+    P.push_back(point(triangles[i],k).z);
+    P.push_back(point(triangles[i],(k+1)%3).z);
+    return P;
+  }
+  template<class F>
+  vector<Index> nearby(vector<Index>& start,
+                       unordered_map<Index,double>& distance,
+                       double limit, F f) const;
+  void base(VectorLayer& layer, const vector<vector<Index> >& members,
+            const Locator& locate) const;
+  bool exterior(Index i, int k, const Locator& locate) const;
+  vector<Index> repaint(const vector<Index>& members,
+                        const vector<Index>& layerOf,
+                        const vector<char>& needed,
+                        const Locator& locate, size_t& skirted) const;
+  // Does the color or depth change abruptly across edge k of triangle i?
+  bool abrupt(Index i, int k) const {
+    const Neighbor& N=neighbors[3*(size_t) i+k];
+    return N.triangle == none ||
+      (!N.smooth && !triangles[N.triangle].hidden);
+  }
+  void output(VectorLayer& layer, const vector<Index>& members,
+              const vector<Index>& painted, size_t skirted,
+              const vector<Index>& layerOf, Index current,
+              vector<char>& needed) const;
+  friend struct Locator;
+
+  // Curves
+  typedef vector<vector<VectorStroke> > Strokes;
+  void strokes(Strokes& result, const vector<size_t>& layer) const;
+  void dots(Strokes& result, const vector<size_t>& layer, const Grid& grid,
+            const VectorCurve& dot) const;
+
+  struct Neighbor {
+    Index triangle; // Adjacent triangle that lies on the same side, or none
+    bool smooth;    // Does the color vary continuously across the edge?
+  };
+  vector<Neighbor> neighbors; // Neighbor i of triangle t: neighbors[3*t+i]
+  size_t nregions=0;
+  friend struct VectorScene;
+};
+
+Vertex VectorMesh::project(const Vec3& v) const
+{
+  const double *Q=scene.projection;
+  const double *T=scene.T;
+  Vertex V;
+  V.v=v;
+  double w=scene.infinity ? 1.0 : Q[12]*v.x+Q[13]*v.y+Q[14]*v.z+Q[15];
+  if(!(w > 1.0e-6*fabs(Q[14]))) w=1.0e-6*fabs(Q[14]);
+  double f=1.0/w;
+  double x=(Q[0]*v.x+Q[1]*v.y+Q[2]*v.z+Q[3])*f;
+  double y=(Q[4]*v.x+Q[5]*v.y+Q[6]*v.z+Q[7])*f;
+  V.z=Vec2(T[0]+T[1]*x+T[2]*y,T[3]+T[4]*x+T[5]*y);
+  V.scale=sqrt(fabs(T[1]*T[5]-T[2]*T[4]))*f;
+  if(scene.infinity) {
+    V.depth=v.z;
+    V.depthscale=V.scale;
+  } else {
+    // The reciprocal of the distance to the viewer is affine in the image.
+    V.depth=f;
+    // Since w=-z/d, a change in f corresponds to a change -d*df/f^2 in z.
+    V.depthscale=Q[14] != 0.0 ? V.scale/(fabs(Q[14])*f*f) : V.scale;
+  }
+  return V;
+}
+
+// Return the index of the vertex at eye coordinates v, creating it if there
+// isn't already one there.
+Index VectorMesh::weld(const Vec3& v,
+                       unordered_map<Key,vector<Index>,KeyHash>& cells)
+{
+  double size=4.0*fuzz;
+  int64_t i=(int64_t) floor(v.x/size);
+  int64_t j=(int64_t) floor(v.y/size);
+  int64_t k=(int64_t) floor(v.z/size);
+  for(int64_t I=i-1; I <= i+1; ++I)
+    for(int64_t J=j-1; J <= j+1; ++J)
+      for(int64_t K=k-1; K <= k+1; ++K) {
+        auto p=cells.find(Key(I,J,K));
+        if(p == cells.end()) continue;
+        for(Index q : p->second)
+          if(length(vertices[q].v-v) <= fuzz) return q;
+      }
+  Index q=vertices.size();
+  vertices.push_back(project(v));
+  cells[Key(i,j,k)].push_back(q);
+  return q;
+}
+
+void VectorMesh::addPatches()
+{
+  const double *M=scene.modelview;
+  double size=0.0;
+  patches=scene.patches;
+  for(VectorPatch& p : patches) {
+    size_t n=p.triangular ? 10 : 16;
+    for(size_t i=0; i < n; ++i) {
+      Vec3 v=p.P[i];
+      v=Vec3(M[0]*v.x+M[1]*v.y+M[2]*v.z+M[3],
+             M[4]*v.x+M[5]*v.y+M[6]*v.z+M[7],
+             M[8]*v.x+M[9]*v.y+M[10]*v.z+M[11]);
+      p.P[i]=v;
+      size=std::max(size,std::max(std::max(fabs(v.x),fabs(v.y)),fabs(v.z)));
+    }
+  }
+  fuzz=std::max(1.0e-7*size,DBL_MIN*1.0e10);
+
+  // Discard patches that are reduced to a line or a point.
+  size_t count=0;
+  for(size_t i=0; i < patches.size(); ++i) {
+    const VectorPatch& p=patches[i];
+    size_t n=p.triangular ? 10 : 16;
+    Vec3 d;
+    for(size_t j=1; j < n; ++j)
+      if(length(p.P[j]-p.P[0]) > length(d)) d=p.P[j]-p.P[0];
+    d=unit(d);
+    double width=0.0;
+    for(size_t j=1; j < n; ++j) {
+      Vec3 v=p.P[j]-p.P[0];
+      width=std::max(width,length(v-dot(v,d)*d));
+    }
+    if(width <= 16.0*fuzz) continue;
+    if(count != i) patches[count]=p;
+    ++count;
+  }
+  patches.resize(count);
+
+  unordered_map<Key,vector<Index>,KeyHash> cells;
+  unordered_map<Key,vector<Index>,KeyHash> between;
+  sides.resize(4*patches.size());
+
+  for(size_t p=0; p < patches.size(); ++p) {
+    const Vec3 *P=patches[p].P;
+    // Control points along each side, in the order of increasing parameter
+    static const int quad[4][4]={{0,4,8,12},{12,13,14,15},{3,7,11,15},
+                                 {0,1,2,3}};
+    static const int tri[3][4]={{0,1,3,6},{6,7,8,9},{0,2,5,9}};
+    int nsides=patches[p].triangular ? 3 : 4;
+    for(int i=0; i < nsides; ++i) {
+      const int *index=patches[p].triangular ? tri[i] : quad[i];
+      Curve c;
+      for(int j=0; j < 4; ++j) c.P[j]=P[index[j]];
+      c.first=weld(c.P[0],cells);
+      c.last=weld(c.P[3],cells);
+      c.count=0;
+      c.sharp=false;
+      c.degenerate=c.first == c.last && length(c.P[1]-c.P[0]) <= fuzz &&
+        length(c.P[2]-c.P[0]) <= fuzz;
+
+      vector<Index>& candidates=between[pairKey(c.first,c.last)];
+      Index match=none;
+      bool reversed=false;
+      if(!c.degenerate) {
+        for(Index q : candidates) {
+          const Curve& C=curves[q];
+          if(C.degenerate) continue;
+          double tolerance=16.0*fuzz;
+          if(C.first == c.first && length(C.P[1]-c.P[1]) <= tolerance &&
+             length(C.P[2]-c.P[2]) <= tolerance) {
+            match=q;
+            break;
+          }
+          if(C.first == c.last && length(C.P[1]-c.P[2]) <= tolerance &&
+             length(C.P[2]-c.P[1]) <= tolerance) {
+            match=q;
+            reversed=true;
+            break;
+          }
+        }
+      }
+      if(match == none) {
+        match=curves.size();
+        curves.push_back(c);
+        candidates.push_back(match);
+      }
+      ++curves[match].count;
+      sides[4*p+i].curve=match;
+      sides[4*p+i].reversed=reversed;
+    }
+  }
+}
+
+// Evaluate the position and an unnormalized normal of patch p at (u,v).
+void VectorMesh::evaluate(const VectorPatch& p, double u, double v,
+                          Vec3& z, Vec3& n) const
+{
+  const Vec3 *P=p.P;
+  if(p.triangular) {
+    double w=1.0-u-v;
+    // P00=P[0]; P10=P[1], P11=P[2]; P20=P[3], P21=P[4], P22=P[5];
+    // P30=P[6], P31=P[7], P32=P[8], P33=P[9]
+    // Quadratic Bezier triangle obtained by one step of de Casteljau
+    Vec3 q00=w*P[0]+u*P[1]+v*P[2];
+    Vec3 q10=w*P[1]+u*P[3]+v*P[4];
+    Vec3 q11=w*P[2]+u*P[4]+v*P[5];
+    Vec3 q20=w*P[3]+u*P[6]+v*P[7];
+    Vec3 q21=w*P[4]+u*P[7]+v*P[8];
+    Vec3 q22=w*P[5]+u*P[8]+v*P[9];
+    Vec3 r0=w*q00+u*q10+v*q11;
+    Vec3 r1=w*q10+u*q20+v*q21;
+    Vec3 r2=w*q11+u*q21+v*q22;
+    z=w*r0+u*r1+v*r2;
+    n=cross(r1-r0,r2-r0);
+  } else {
+    Vec3 a[4],b[4];
+    for(int i=0; i < 4; ++i) {
+      a[i]=bezier(P[4*i],P[4*i+1],P[4*i+2],P[4*i+3],v);
+      b[i]=bezierP(P[4*i],P[4*i+1],P[4*i+2],P[4*i+3],v);
+    }
+    z=bezier(a[0],a[1],a[2],a[3],u);
+    n=cross(bezierP(a[0],a[1],a[2],a[3],u),bezier(b[0],b[1],b[2],b[3],u));
+  }
+}
+
+// Return a unit normal of patch p at (u,v), even if the patch is singular
+// there.
+Vec3 VectorMesh::normal(const VectorPatch& p, double u, double v) const
+{
+  Vec3 z,n;
+  evaluate(p,u,v,z,n);
+  double r=length(n);
+  double size=0.0;
+  int m=p.triangular ? 10 : 16;
+  for(int i=1; i < m; ++i)
+    size=std::max(size,length(p.P[i]-p.P[0]));
+  double tolerance=1.0e-7*size*size;
+  if(r > tolerance) return unit(n);
+  // Approach the singularity from the interior, along a parameter line if
+  // possible.
+  double center=p.triangular ? 1.0/3.0 : 0.5;
+  for(double t=1.0e-5; t < 0.5; t *= 10.0) {
+    double U=interp(u,center,t);
+    double V=interp(v,center,t);
+    if(!p.triangular) {
+      evaluate(p,u,V,z,n);
+      if(length(n) > t*tolerance) return unit(n);
+      evaluate(p,U,v,z,n);
+      if(length(n) > t*tolerance) return unit(n);
+    }
+    evaluate(p,U,V,z,n);
+    if(length(n) > t*tolerance) return unit(n);
+  }
+  return unit(n);
+}
+
+double VectorMesh::facing(const VectorPatch& p, double u, double v) const
+{
+  Vec3 z,n;
+  evaluate(p,u,v,z,n);
+  return dot(normal(p,u,v),viewer(z));
+}
+
+// Interpolate the colors specified at the corners of a patch.
+Vec3 VectorMesh::cornerColor(const VectorPatch& p, double u, double v) const
+{
+  const vector<Vec3>& c=p.colors;
+  if(p.triangular)
+    return (1.0-u-v)*c[0]+u*c[1]+v*c[2];
+  return interp(interp(c[0],c[1],u),interp(c[3],c[2],u),v);
+}
+
+// Return the color of a point of patch p with position z and unit normal n
+// directed towards the viewer. This should agree with
+// base/shaders/fragment.glsl.
+Vec3 VectorMesh::shade(const VectorPatch& p, double u, double v, const Vec3& z,
+                       Vec3 n) const
+{
+  const VectorMaterial& m=scene.materials[p.material];
+  Vec3 emissive=m.emissive;
+  Vec3 diffuse=m.diffuse;
+  if(!p.colors.empty()) {
+    Vec3 c=cornerColor(p,u,v);
+    if(m.lightOn) diffuse=c;
+    else emissive=emissive+c;
+  }
+  Vec3 color=emissive;
+  double roughness=1.0-m.shininess;
+  double roughness2=roughness*roughness;
+  Vec3 V=viewer(z);
+  double nv=std::max(dot(n,V),0.0);
+  double a=1.0+roughness2;
+  double k=0.125*a*a;
+  double alpha2=roughness2*roughness2;
+  for(const VectorLight& light : scene.lights[m.light]) {
+    const Vec3& L=light.direction;
+    double nl=dot(n,L);
+    if(nl <= 0.0) continue;
+    Vec3 h=unit(L+V);
+    double nh=std::max(dot(n,h),0.0);
+    double denom=nh*nh*(alpha2-1.0)+1.0;
+    double D=denom != 0.0 ? alpha2/(denom*denom) : 0.0;
+    // The factors nv and nl cancel against the denominator 4*nv*nl.
+    double G=1.0/((nv*(1.0-k)+k)*(nl*(1.0-k)+k));
+    double f=1.0-std::max(dot(h,V),0.0);
+    double f2=f*f;
+    double F=m.fresnel0+(1.0-m.fresnel0)*f2*f2*f;
+    double reflectance=nv > 0.0 ? 0.25*D*G : 0.0;
+    Vec3 dielectric=(1.0-F)*diffuse+(F*reflectance)*m.specular;
+    Vec3 metal=reflectance*diffuse;
+    color=color+nl*(light.color*interp(dielectric,metal,m.metallic));
+  }
+  return Vec3(clamp01(color.x),clamp01(color.y),clamp01(color.z));
+}
+
+// Determine whether the segment joining corners a and b of the same patch
+// lies along a side of the patch.
+bool VectorMesh::curveOf(const Corner& a, const Corner& b, Index& curve,
+                         bool& reversed, double& ta, double& tb) const
+{
+  const VectorPatch& p=patches[a.patch];
+  int i;
+  if(a.v == 0.0 && b.v == 0.0) {i=0; ta=a.u; tb=b.u;}
+  else if(p.triangular) {
+    if(a.u == 0.0 && b.u == 0.0) {i=2; ta=a.v; tb=b.v;}
+    else if(a.u == 1.0-a.v && b.u == 1.0-b.v) {i=1; ta=a.v; tb=b.v;}
+    else return false;
+  } else {
+    if(a.u == 1.0 && b.u == 1.0) {i=1; ta=a.v; tb=b.v;}
+    else if(a.v == 1.0 && b.v == 1.0) {i=2; ta=a.u; tb=b.u;}
+    else if(a.u == 0.0 && b.u == 0.0) {i=3; ta=a.v; tb=b.v;}
+    else return false;
+  }
+  curve=sides[4*(size_t) a.patch+i].curve;
+  reversed=sides[4*(size_t) a.patch+i].reversed;
+  if(reversed) {
+    ta=1.0-ta;
+    tb=1.0-tb;
+  }
+  return true;
+}
+
+// Return a unique key for the edge joining corners a and b, which is shared
+// by the corresponding edge of any abutting patch, and determine whether the
+// direction from a to b is the canonical one.
+Key VectorMesh::edgeKey(const Corner& a, const Corner& b, bool& forward) const
+{
+  Index curve;
+  bool reversed;
+  double ta,tb;
+  if(curveOf(a,b,curve,reversed,ta,tb)) {
+    forward=ta < tb;
+    const double scale=1099511627776.0; // 2^40
+    uint64_t A=(uint64_t) (scale*std::min(ta,tb));
+    uint64_t B=(uint64_t) (scale*std::max(ta,tb));
+    return Key(A,B,curve);
+  }
+  // Use the parameters rather than the vertices, as distinct points of a
+  // patch may coincide in space.
+  size_t A=&a-&corners[0];
+  size_t B=&b-&corners[0];
+  forward=A < B;
+  return Key(std::min(A,B),std::max(A,B),UINT64_MAX);
+}
+
+// Round parameters so that both t and 1-t are represented exactly.
+inline double roundParameter(double t)
+{
+  const double scale=1099511627776.0; // 2^40
+  return floor(t*scale+0.5)/scale;
+}
+
+Index VectorMesh::addCorner(Index patch, double u, double v, bool contour)
+{
+  const VectorPatch& p=patches[patch];
+  Corner c;
+  c.patch=patch;
+  c.u=u;
+  c.v=v;
+
+  Vec3 z,n;
+  evaluate(p,u,v,z,n);
+  c.normal=normal(p,u,v);
+
+  // Is this point shared with other patches?
+  int n0=0;
+  int side[2];
+  if(v == 0.0) side[n0++]=0;
+  if(p.triangular) {
+    if(u == 1.0-v) side[n0++]=1;
+    if(u == 0.0 && n0 < 2) side[n0++]=2;
+  } else {
+    if(u == 1.0) side[n0++]=1;
+    if(v == 1.0) side[n0++]=2;
+    if(u == 0.0 && n0 < 2) side[n0++]=3;
+  }
+  c.vertex=none;
+  for(int i=0; i < n0; ++i) {
+    const Side& s=sides[4*(size_t) patch+side[i]];
+    const Curve& C=curves[s.curve];
+    double t=side[i] == 0 || (side[i] == 2 && !p.triangular) ? u : v;
+    if(s.reversed) t=1.0-t;
+    if(C.degenerate || t == 0.0) {c.vertex=C.first; break;}
+    if(t == 1.0) {c.vertex=C.last; break;}
+    Key key(s.curve,(uint64_t) (1099511627776.0*t));
+    auto q=curveVertex.find(key);
+    if(q != curveVertex.end()) c.vertex=q->second;
+    else {
+      c.vertex=vertices.size();
+      vertices.push_back(project(bezier(C.P[0],C.P[1],C.P[2],C.P[3],t)));
+      curveVertex[key]=c.vertex;
+    }
+    break;
+  }
+  if(c.vertex == none) {
+    c.vertex=vertices.size();
+    vertices.push_back(project(z));
+  }
+
+  c.facing=dot(c.normal,viewer(z));
+  if(contour || fabs(c.facing) < 1.0e-9) c.facing=0.0;
+  c.color[0]=shade(p,u,v,z,c.normal);
+  c.color[1]=shade(p,u,v,z,-1.0*c.normal);
+
+  corners.push_back(c);
+  return corners.size()-1;
+}
+
+// Which side of the surface is visible between a and b (-1 if both are)?
+int VectorMesh::side(const Corner& a, const Corner& b) const
+{
+  if(a.facing >= 0.0 && b.facing >= 0.0) return 0;
+  if(a.facing <= 0.0 && b.facing <= 0.0) return 1;
+  return -1;
+}
+
+// Return true if the edge joining a to b, which has the normal n at its
+// midpoint, is too long to resolve a specular highlight.
+bool VectorMesh::highlight(const Corner& a, const Corner& b, const Vec3& n)
+  const
+{
+  const VectorMaterial& m=scene.materials[patches[a.patch].material];
+  double roughness=1.0-m.shininess;
+  double width=std::max(roughness*roughness,0.01);
+  double spread=std::max(length(a.normal-n),length(b.normal-n));
+  if(spread <= 0.75*width) return false;
+  Vec3 V=viewer(0.5*(vertices[a.vertex].v+vertices[b.vertex].v));
+  for(const VectorLight& light : scene.lights[m.light]) {
+    Vec3 h=unit(light.direction+V);
+    double d=std::min(length(n-h),length(n+h));
+    if(d < 1.5*spread+2.0*width) return true;
+  }
+  return false;
+}
+
+// Return true if the segment joining a to b is an inadequate approximation to
+// the surface.
+bool VectorMesh::needsSplit(const Corner& a, const Corner& b) const
+{
+  const Vertex& A=vertices[a.vertex];
+  const Vertex& B=vertices[b.vertex];
+  const VectorPatch& p=patches[a.patch];
+
+  Index curve;
+  bool reversed;
+  double ta,tb;
+  bool sharp=false;
+  if(curveOf(a,b,curve,reversed,ta,tb)) {
+    if(curves[curve].degenerate) return false;
+    sharp=curves[curve].sharp;
+  }
+
+  double tolerance=sharp ? scene.outlineTolerance : scene.surfaceTolerance;
+  int s=side(a,b);
+  double span=length(B.z-A.z);
+  double contrast=s >= 0 ? maxdiff(a.color[s],b.color[s]) : 0.0;
+
+  bool split=false;      // Is the shape inadequate?
+  bool splitcolor=false; // Is the color inadequate?
+  double size=0.0;
+  Vec3 last=A.v;
+  Vec3 middle;
+  for(int i=1; i < 4; ++i) {
+    double t=0.25*i;
+    double u=interp(a.u,b.u,t);
+    double v=interp(a.v,b.v,t);
+    Vec3 z,n;
+    evaluate(p,u,v,z,n);
+    n=normal(p,u,v);
+    size += length(z-last);
+    last=z;
+    if(i == 2) middle=n;
+    if(split) continue;
+
+    Vertex Z=project(z);
+    double error=length(Z.z-interp(A.z,B.z,t));
+    if(error > tolerance) split=true;
+    // Consider also the displacement in the direction of view.
+    else if(length(z-interp(A.v,B.v,t))*Z.scale >
+            4.0*scene.surfaceTolerance) split=true;
+    else {
+      double facing=dot(n,viewer(z));
+      if(s >= 0) {
+        // Is there a silhouette that crosses this edge twice?
+        if((s ? -facing : facing) < -1.0e-6) split=true;
+        else {
+          Vec3 c=shade(p,u,v,z,s ? -1.0*n : n);
+          double e=maxdiff(c,interp(a.color[s],b.color[s],t));
+          // Account for the color being displaced as well.
+          if(span > 0.0) e += contrast*std::min(error/span,1.0);
+          if(e > scene.colorTolerance) splitcolor=true;
+        }
+      }
+    }
+  }
+  size += length(B.v-last);
+  size *= std::max(A.scale,B.scale);
+  if(size < minSize) return false;
+  if(split) return true;
+  if(size < colorSize) return false;
+  if(splitcolor) return true;
+  if(length(a.normal-middle) > 0.25 || length(b.normal-middle) > 0.25)
+    return true;
+  return highlight(a,b,middle);
+}
+
+// Find the point between (u0,v0) and (u1,v1) where the surface turns away
+// from the viewer, given the values g0 and g1 (of opposite sign) of facing.
+double VectorMesh::root(const VectorPatch& p, double u0, double v0, double g0,
+                        double u1, double v1, double g1) const
+{
+  double a=0.0,b=1.0;
+  double t=0.5;
+  int last=0;
+  // Apply the Illinois variant of the method of false position.
+  for(int i=0; i < 60 && b-a > 1.0e-12; ++i) {
+    t=(a*g1-b*g0)/(g1-g0);
+    if(!(t > a && t < b)) t=0.5*(a+b);
+    double g=facing(p,interp(u0,u1,t),interp(v0,v1,t));
+    if(fabs(g) < 1.0e-13) break;
+    if((g > 0.0) == (g1 > 0.0)) {
+      b=t; g1=g;
+      if(last == 1) g0 *= 0.5;
+      last=1;
+    } else {
+      a=t; g0=g;
+      if(last == -1) g1 *= 0.5;
+      last=-1;
+    }
+  }
+  return t;
+}
+
+// Return true if a triangle should be divided in order to better resolve the
+// surface in its interior.
+bool VectorMesh::triangleNeedsSplit(const Triangle& t) const
+{
+  const Corner *c[3];
+  const Vertex *v[3];
+  for(int i=0; i < 3; ++i) {
+    c[i]=&corners[t.c[i]];
+    v[i]=&vertices[c[i]->vertex];
+  }
+  const VectorPatch& p=patches[c[0]->patch];
+  double size=0.0;
+  for(int i=0; i < 3; ++i)
+    size=std::max(size,length(v[i]->v-v[(i+1)%3]->v)*v[i]->scale);
+
+  if(size < minSize) return false;
+
+  // Check the center.
+  double third=1.0/3.0;
+  double u=third*(c[0]->u+c[1]->u+c[2]->u);
+  double w=third*(c[0]->v+c[1]->v+c[2]->v);
+  Vec3 z,n;
+  evaluate(p,u,w,z,n);
+  n=normal(p,u,w);
+  double facing=dot(n,viewer(z));
+  Vertex Z=project(z);
+  Vec2 mean=third*(v[0]->z+v[1]->z+v[2]->z);
+  if(length(Z.z-mean) > scene.surfaceTolerance) return true;
+
+  int s=side(*c[0],*c[1]);
+  int S=side(*c[1],*c[2]);
+  int R=side(*c[0],*c[2]);
+  if(s >= 0 && S >= 0 && R >= 0) {
+    // The surface faces the same way at each corner.
+    s=c[0]->facing+c[1]->facing+c[2]->facing >= 0.0 ? 0 : 1;
+    if((s ? -facing : facing) < -1.0e-6) return true;
+    if(size < colorSize) return false;
+    Vec3 color=shade(p,u,w,z,s ? -1.0*n : n);
+    return maxdiff(color,third*(c[0]->color[s]+c[1]->color[s]+c[2]->color[s]))
+      > scene.colorTolerance;
+  }
+
+  // Does the segment that will approximate the silhouette within this
+  // triangle deviate significantly from it?
+  Vec2 q[2];
+  int nq=0;
+  for(int i=0; i < 3 && nq < 2; ++i) {
+    const Corner& a=*c[i];
+    const Corner& b=*c[(i+1)%3];
+    if(a.facing*b.facing < 0.0) {
+      double t=root(p,a.u,a.v,a.facing,b.u,b.v,b.facing);
+      q[nq++]=Vec2(interp(a.u,b.u,t),interp(a.v,b.v,t));
+    } else if(a.facing == 0.0)
+      q[nq++]=Vec2(a.u,a.v);
+  }
+  if(nq < 2) return false;
+
+  Vec3 n0;
+  Vec3 z0,z1;
+  evaluate(p,q[0].x,q[0].y,z0,n0);
+  evaluate(p,q[1].x,q[1].y,z1,n0);
+  Vec2 a=project(z0).z;
+  Vec2 b=project(z1).z;
+  Vec2 m=0.5*(q[0]+q[1]);
+  Vec2 d=q[1]-q[0];
+  Vec2 normal(-0.5*d.y,0.5*d.x);
+
+  // Look for the silhouette on either side of the midpoint of the segment.
+  double g=this->facing(p,m.x,m.y);
+  if(fabs(g) < 1.0e-9) return false;
+  for(int sign=-1; sign <= 1; sign += 2) {
+    Vec2 e=m+(double) sign*normal;
+    e.x=clamp01(e.x);
+    e.y=clamp01(e.y);
+    if(p.triangular && e.x+e.y > 1.0) {
+      double f=0.5*(e.x+e.y-1.0);
+      e.x -= f;
+      e.y -= f;
+    }
+    double ge=this->facing(p,e.x,e.y);
+    if(ge*g < 0.0) {
+      double t=root(p,m.x,m.y,g,e.x,e.y,ge);
+      evaluate(p,interp(m.x,e.x,t),interp(m.y,e.y,t),z0,n0);
+      Vec2 r=project(z0).z;
+      Vec2 ab=b-a;
+      double L=length(ab);
+      double deviation=L > 0.0 ? fabs(cross(a,b,r))/L : length(r-a);
+      return deviation > scene.outlineTolerance;
+    }
+  }
+  return true;
+}
+
+// Subdivide the triangles at the given points of their edges.
+void VectorMesh::split(const Splits& splits)
+{
+  // New corners, indexed by the corners at the ends of an edge
+  unordered_map<Key,Index,KeyHash> middle;
+  size_t n=triangles.size();
+  vector<Triangle> result;
+  result.reserve(2*n);
+
+  for(size_t k=0; k < n; ++k) {
+    Triangle t=triangles[k];
+    Index m[3];
+    int count=0;
+    for(int i=0; i < 3; ++i) {
+      m[i]=none;
+      Index a=t.c[i];
+      Index b=t.c[(i+1)%3];
+      bool forward;
+      auto s=splits.find(edgeKey(corners[a],corners[b],forward));
+      if(s == splits.end()) continue;
+      ++count;
+      Key key=pairKey(a,b);
+      auto q=middle.find(key);
+      if(q != middle.end()) {
+        m[i]=q->second;
+        continue;
+      }
+      double f=s->second.t;
+      Corner A=corners[a];
+      Corner B=corners[b];
+      Index curve;
+      bool reversed;
+      double ta,tb;
+      double u,v;
+      if(curveOf(A,B,curve,reversed,ta,tb)) {
+        // Ensure that abutting patches use precisely the same point.
+        double r=roundParameter(forward ? interp(ta,tb,f) : interp(tb,ta,f));
+        if(r == ta || r == tb) {
+          --count;
+          continue;
+        }
+        if(reversed) r=1.0-r;
+        if(A.v == 0.0 && B.v == 0.0) {u=r; v=0.0;}
+        else if(patches[A.patch].triangular) {
+          v=r;
+          u=A.u == 0.0 && B.u == 0.0 ? 0.0 : 1.0-r;
+        } else if(A.v == 1.0 && B.v == 1.0) {u=r; v=1.0;}
+        else {u=A.u; v=r;}
+      } else {
+        if(!forward) f=1.0-f;
+        u=roundParameter(interp(A.u,B.u,f));
+        v=roundParameter(interp(A.v,B.v,f));
+      }
+      bool contour=s->second.contour;
+      if(contour) {
+        // This might instead be a silhouette of an abutting patch.
+        contour=A.facing*B.facing < 0.0 &&
+          fabs(facing(patches[A.patch],u,v)) < 1.0e-4;
+      }
+      m[i]=addCorner(A.patch,u,v,contour);
+      middle[key]=m[i];
+    }
+
+    auto add=[&](Index a, Index b, Index c) {
+      Triangle T=t;
+      T.c[0]=a;
+      T.c[1]=b;
+      T.c[2]=c;
+      T.region=0;
+      result.push_back(T);
+    };
+
+    if(count == 0) result.push_back(t);
+    else if(count == 3) {
+      add(t.c[0],m[0],m[2]);
+      add(m[0],t.c[1],m[1]);
+      add(m[2],m[1],t.c[2]);
+      add(m[0],m[1],m[2]);
+    } else {
+      // Rotate the triangle so that the first edge is divided and, if two
+      // edges are divided, the last one is not.
+      int r=0;
+      while(m[r] == none || (count == 2 && m[(r+2)%3] != none)) ++r;
+      Index a=t.c[r],b=t.c[(r+1)%3],c=t.c[(r+2)%3];
+      Index d=m[r],e=m[(r+1)%3];
+      if(count == 1) {
+        add(a,d,c);
+        add(d,b,c);
+      } else {
+        add(d,b,e);
+        // Divide the quadrilateral a,d,e,c along its shorter diagonal.
+        double ae=length(vertices[corners[a].vertex].v-
+                         vertices[corners[e].vertex].v);
+        double dc=length(vertices[corners[d].vertex].v-
+                         vertices[corners[c].vertex].v);
+        if(ae < dc) {
+          add(a,d,e);
+          add(a,e,c);
+        } else {
+          add(a,d,c);
+          add(d,e,c);
+        }
+      }
+    }
+  }
+  triangles.swap(result);
+}
+
+// Subdivide the triangles until they adequately approximate the surface.
+void VectorMesh::refine()
+{
+  // The outcome for each edge that has already been examined
+  unordered_map<Key,bool,KeyHash> examined;
+  const Split half={0.5,false};
+  for(int pass=0; pass < 24; ++pass) {
+    Splits splits;
+    for(Triangle& t : triangles) {
+      // During refinement, region indicates whether a triangle has already
+      // been found to be adequate.
+      int longest=-1;
+      if(t.region == 0 && triangleNeedsSplit(t)) {
+        // Divide the longest edge.
+        double size=0.0;
+        for(int i=0; i < 3; ++i) {
+          const Vertex& a=vertices[corners[t.c[i]].vertex];
+          const Vertex& b=vertices[corners[t.c[(i+1)%3]].vertex];
+          double L=length(b.v-a.v);
+          if(L > size) {
+            size=L;
+            longest=i;
+          }
+        }
+      }
+      t.region=1;
+      for(int i=0; i < 3; ++i) {
+        const Corner& a=corners[t.c[i]];
+        const Corner& b=corners[t.c[(i+1)%3]];
+        Index curve;
+        bool reversed;
+        double ta,tb;
+        if(curveOf(a,b,curve,reversed,ta,tb) && curves[curve].degenerate)
+          continue;
+        bool forward;
+        Key key=edgeKey(a,b,forward);
+        if(i == longest) {
+          splits[key]=half;
+          continue;
+        }
+        if(splits.count(key)) continue;
+        Key local=pairKey(t.c[i],t.c[(i+1)%3]);
+        auto e=examined.find(local);
+        if(e != examined.end()) continue;
+        examined[local]=true;
+        if(needsSplit(a,b)) splits[key]=half;
+      }
+    }
+    if(splits.empty()) break;
+    split(splits);
+  }
+}
+
+// Divide triangles along the curves where the surface turns away from the
+// viewer.
+void VectorMesh::cutSilhouette()
+{
+  for(int pass=0; pass < 4; ++pass) {
+    Splits splits;
+    for(const Triangle& t : triangles) {
+      for(int i=0; i < 3; ++i) {
+        const Corner& a=corners[t.c[i]];
+        const Corner& b=corners[t.c[(i+1)%3]];
+        if(a.facing*b.facing >= 0.0) continue;
+        Index curve;
+        bool reversed;
+        double ta,tb;
+        if(curveOf(a,b,curve,reversed,ta,tb) && curves[curve].degenerate)
+          continue;
+        bool forward;
+        Key key=edgeKey(a,b,forward);
+        if(splits.count(key)) continue;
+        double r=root(patches[a.patch],a.u,a.v,a.facing,b.u,b.v,b.facing);
+        Split s={forward ? r : 1.0-r,true};
+        splits[key]=s;
+      }
+    }
+    if(splits.empty()) break;
+    split(splits);
+  }
+}
+
+// Identify the curves along which the color of the scene is discontinuous.
+void VectorMesh::markSharp()
+{
+  const int nsamples=3;
+  struct Sample {
+    bool set;
+    Vec3 normal;
+    Vec3 color;
+    size_t material;
+  };
+  vector<Sample> samples(nsamples*curves.size());
+  for(Sample& s : samples) s.set=false;
+  for(size_t p=0; p < patches.size(); ++p) {
+    int nsides=patches[p].triangular ? 3 : 4;
+    for(int i=0; i < nsides; ++i) {
+      const Side& s=sides[4*p+i];
+      Curve& c=curves[s.curve];
+      if(c.degenerate) continue;
+      if(c.count != 2) {
+        c.sharp=true;
+        continue;
+      }
+      for(int j=0; j < nsamples; ++j) {
+        double T=(j+0.5)/nsamples;
+        double t=s.reversed ? 1.0-T : T;
+        double u,v;
+        if(i == 0) {u=t; v=0.0;}
+        else if(patches[p].triangular) {
+          v=t;
+          u=i == 1 ? 1.0-t : 0.0;
+        } else if(i == 1) {u=1.0; v=t;}
+        else if(i == 2) {u=t; v=1.0;}
+        else {u=0.0; v=t;}
+        Vec3 n=normal(patches[p],u,v);
+        Vec3 color;
+        if(!patches[p].colors.empty()) color=cornerColor(patches[p],u,v);
+        Sample& sample=samples[nsamples*(size_t) s.curve+j];
+        if(sample.set) {
+          if(fabs(dot(n,sample.normal)) < 0.999 ||
+             sample.material != patches[p].material ||
+             maxdiff(color,sample.color) > scene.colorTolerance)
+            c.sharp=true;
+        } else {
+          sample.set=true;
+          sample.normal=n;
+          sample.color=color;
+          sample.material=patches[p].material;
+        }
+      }
+    }
+  }
+}
+
+void VectorMesh::tessellate()
+{
+  addPatches();
+  markSharp();
+
+  for(size_t p=0; p < patches.size(); ++p) {
+    Triangle t;
+    t.side=0;
+    t.region=0;
+    t.hidden=false;
+    auto add=[&](Index a, Index b, Index c) {
+      t.c[0]=a;
+      t.c[1]=b;
+      t.c[2]=c;
+      triangles.push_back(t);
+    };
+    if(patches[p].triangular)
+      add(addCorner(p,0,0),addCorner(p,1,0),addCorner(p,0,1));
+    else {
+      Index c[]={addCorner(p,0,0),addCorner(p,1,0),addCorner(p,1,1),
+                 addCorner(p,0,1)};
+      Index m=addCorner(p,0.5,0.5);
+      for(int i=0; i < 4; ++i)
+        add(c[i],c[(i+1)%4],m);
+    }
+  }
+
+  refine();
+  cutSilhouette();
+
+  // Remove degenerate triangles.
+  size_t n=0;
+  for(const Triangle& t : triangles) {
+    Index a=corners[t.c[0]].vertex;
+    Index b=corners[t.c[1]].vertex;
+    Index c=corners[t.c[2]].vertex;
+    if(a == b || b == c || c == a) continue;
+    if(cross(vertices[a].z,vertices[b].z,vertices[c].z) == 0.0) continue;
+    if(opacity(t) <= 0.0) continue;
+    Triangle& T=triangles[n++];
+    T=t;
+    T.side=corners[t.c[0]].facing+corners[t.c[1]].facing+
+      corners[t.c[2]].facing >= 0.0 ? 0 : 1;
+  }
+  triangles.resize(n);
+}
+
+// Return the intersection of two triangles.
+static void intersect(const Vec2 *A, const Vec2 *B, Polygon& P)
+{
+  P.assign(A,A+3);
+  double s=cross(B[0],B[1],B[2]) >= 0.0 ? 1.0 : -1.0;
+  Polygon R;
+  for(int i=0; i < 3 && !P.empty(); ++i) {
+    const Vec2& a=B[i];
+    const Vec2& b=B[(i+1)%3];
+    R.clear();
+    size_t n=P.size();
+    double d0=s*cross(a,b,P[n-1]);
+    for(size_t j=0; j < n; ++j) {
+      const Vec2& p=P[(j+n-1)%n];
+      const Vec2& q=P[j];
+      double d1=s*cross(a,b,q);
+      if((d0 > 0.0 && d1 < 0.0) || (d0 < 0.0 && d1 > 0.0))
+        R.push_back(interp(p,q,d0/(d0-d1)));
+      if(d1 >= 0.0) R.push_back(q);
+      d0=d1;
+    }
+    P.swap(R);
+  }
+}
+
+static double area(const Polygon& P)
+{
+  double sum=0.0;
+  for(size_t i=2; i < P.size(); ++i)
+    sum += cross(P[0],P[i-1],P[i]);
+  return 0.5*fabs(sum);
+}
+
+static double perimeter(const Polygon& P)
+{
+  double sum=0.0;
+  size_t n=P.size();
+  for(size_t i=0; i < n; ++i)
+    sum += length(P[(i+1)%n]-P[i]);
+  return sum;
+}
+
+// Is the width of a polygon at most the given value?
+static bool thin(const Polygon& P, double width)
+{
+  return 2.0*area(P) <= width*perimeter(P);
+}
+
+vector<Grid::Box> VectorMesh::boxes() const
+{
+  size_t n=triangles.size();
+  vector<Grid::Box> box(n);
+  for(size_t i=0; i < n; ++i) {
+    Vec2 a=point(triangles[i],0).z;
+    Vec2 b=point(triangles[i],1).z;
+    Vec2 c=point(triangles[i],2).z;
+    Grid::Box B={std::min(a.x,std::min(b.x,c.x)),
+                 std::min(a.y,std::min(b.y,c.y)),
+                 std::max(a.x,std::max(b.x,c.x)),
+                 std::max(a.y,std::max(b.y,c.y))};
+    box[i]=B;
+  }
+  return box;
+}
+
+// Determines whether a point lies within some opaque triangle.
+struct Locator {
+  const VectorMesh& mesh;
+  Grid grid;
+  Locator(const VectorMesh& mesh) : mesh(mesh), grid(mesh.boxes()) {}
+  bool inside(const Vec2& z) const {
+    if(!grid.contains(z)) return false;
+    for(Index i : grid.cell(z)) {
+      const Triangle& t=mesh.triangles[i];
+      if(mesh.opacity(t) < 1.0) continue;
+      Vec2 a=mesh.point(t,0).z;
+      Vec2 b=mesh.point(t,1).z;
+      Vec2 c=mesh.point(t,2).z;
+      double A=cross(a,b,z);
+      double B=cross(b,c,z);
+      double C=cross(c,a,z);
+      if((A >= 0.0 && B >= 0.0 && C >= 0.0) ||
+         (A <= 0.0 && B <= 0.0 && C <= 0.0)) return true;
+    }
+    return false;
+  }
+};
+
+// Call f(i,j) for each pair of triangles i < j with overlapping bounding
+// boxes.
+template<class F>
+void VectorMesh::overlapping(F f) const
+{
+  Grid grid(boxes());
+  for(size_t y=0; y < grid.ny; ++y) {
+    for(size_t x=0; x < grid.nx; ++x) {
+      const vector<Index>& C=grid.cells[grid.nx*y+x];
+      for(size_t k=0; k < C.size(); ++k) {
+        const Grid::Box& a=grid.box[C[k]];
+        for(size_t l=k+1; l < C.size(); ++l) {
+          const Grid::Box& b=grid.box[C[l]];
+          double X0=std::max(a.x0,b.x0);
+          double Y0=std::max(a.y0,b.y0);
+          if(X0 > std::min(a.x1,b.x1) || Y0 > std::min(a.y1,b.y1)) continue;
+          // Report each pair only once.
+          if(grid.X(X0) != x || grid.Y(Y0) != y) continue;
+          f(C[k],C[l]);
+        }
+      }
+    }
+  }
+}
+
+// Areas (in square bp) and depths (in bp) smaller than these are attributed
+// to roundoff.
+static const double areaFuzz=1.0e-7;
+static const double depthFuzz=1.0e-3;
+
+// Ignore overlaps smaller than this (in square bp).
+static const double overlapFuzz=1.0e-4;
+
+// Is the separation (at most depth, in the direction of view) of triangles s
+// and t of distinct surfaces, contained in the planes a and b, small enough to
+// be attributed to the errors in approximating coincident surfaces?
+bool VectorMesh::coincident(const Triangle& s, const Triangle& t,
+                            const Plane& a, const Plane& b, double scale,
+                            double depth) const
+{
+  if(surface(s) == surface(t)) return false;
+  Vec3 m(-scale*a.gradient.x,-scale*a.gradient.y,1.0);
+  Vec3 n(-scale*b.gradient.x,-scale*b.gradient.y,1.0);
+  double cosine=1.0/std::max(length(m),length(n));
+  return depth*cosine <= 1.5*scene.surfaceTolerance &&
+    dot(unit(m),unit(n)) > 0.98;
+}
+
+// Divide triangles that pass through each other.
+void VectorMesh::cutIntersections()
+{
+  Cuts cuts;
+  Polygon P;
+  overlapping([&](Index i, Index j) {
+    const Triangle& s=triangles[i];
+    const Triangle& t=triangles[j];
+    Vec2 A[3],B[3];
+    Point p[3],q[3];
+    for(int k=0; k < 3; ++k) {
+      p[k]=point(s,k);
+      q[k]=point(t,k);
+      for(int l=0; l < 3; ++l)
+        if(corners[s.c[k]].vertex == corners[t.c[l]].vertex) return;
+      A[k]=p[k].z;
+      B[k]=q[k].z;
+    }
+    intersect(A,B,P);
+    if(P.size() < 3 || area(P) < areaFuzz) return;
+    Plane a(p[0],p[1],p[2]);
+    Plane b(q[0],q[1],q[2]);
+    double scale=vertices[corners[s.c[0]].vertex].depthscale;
+    double low=0.0,high=0.0;
+    vector<double> d(P.size());
+    for(size_t k=0; k < P.size(); ++k) {
+      d[k]=scale*(a(P[k])-b(P[k]));
+      low=std::min(low,d[k]);
+      high=std::max(high,d[k]);
+    }
+    if(low >= -depthFuzz || high <= depthFuzz) return;
+    // Surfaces that coincide shouldn't cut each other to pieces.
+    if(coincident(s,t,a,b,scale,std::max(-low,high))) return;
+    Vec2 e[2];
+    int n=0;
+    for(size_t k=0; k < P.size() && n < 2; ++k) {
+      size_t l=(k+1)%P.size();
+      if((d[k] > 0.0) != (d[l] > 0.0))
+        e[n++]=interp(P[k],P[l],d[k]/(d[k]-d[l]));
+    }
+    if(n < 2 || length(e[1]-e[0]) < 1.0e-5) return;
+    Cut c={e[0],e[1]};
+    cuts[i].push_back(c);
+    cuts[j].push_back(c);
+  });
+  cut(cuts);
+}
+
+// Divide triangles along the given segments, maintaining a conforming mesh.
+void VectorMesh::cut(const Cuts& cuts)
+{
+  if(cuts.empty()) return;
+
+  // Weld the points where cuts cross edges of the original mesh.
+  const double fuzz=1.0e-6;
+  struct EdgePoint {
+    double t;
+    Index vertex;
+  };
+  unordered_map<Key,vector<EdgePoint>,KeyHash> edgePoints;
+
+  // A vertex of a piece of a triangle: barycentric coordinates and, if it
+  // lies on an edge of the triangle, the index of that edge
+  struct Node {
+    Vec2 z;
+    int edge;    // Edge containing this node (3: interior, 4: a corner)
+    int corner;
+  };
+  typedef vector<Node> Piece;
+  unordered_map<Index,vector<Piece> > divided;
+
+  // Interior vertices, shared by the pieces of a triangle
+  for(const auto& c : cuts) {
+    const Triangle& t=triangles[c.first];
+    Vec2 z[3];
+    for(int k=0; k < 3; ++k) z[k]=point(t,k).z;
+    Piece whole;
+    for(int k=0; k < 3; ++k) {
+      Node N={z[k],4,k};
+      whole.push_back(N);
+    }
+    vector<Piece> pieces(1,whole);
+    for(const Cut& cut : c.second) {
+      Vec2 d=cut.b-cut.a;
+      double L=length(d);
+      Vec2 u=(1.0/L)*d;
+      vector<Piece> next;
+      for(const Piece& Q : pieces) {
+        size_t n=Q.size();
+        vector<double> h(n);
+        double low=0.0,high=0.0;
+        for(size_t k=0; k < n; ++k) {
+          h[k]=cross(u,Q[k].z-cut.a);
+          if(fabs(h[k]) < fuzz) h[k]=0.0;
+          low=std::min(low,h[k]);
+          high=std::max(high,h[k]);
+        }
+        // Does the cut pass through this piece?
+        bool through=low < 0.0 && high > 0.0;
+        if(through) {
+          double s0=DBL_MAX,s1=-DBL_MAX;
+          for(size_t k=0; k < n; ++k) {
+            size_t l=(k+1)%n;
+            if(h[k] == 0.0) {
+              double s=dot(u,Q[k].z-cut.a);
+              s0=std::min(s0,s);
+              s1=std::max(s1,s);
+            } else if(h[k]*h[l] < 0.0) {
+              double s=dot(u,interp(Q[k].z,Q[l].z,h[k]/(h[k]-h[l]))-cut.a);
+              s0=std::min(s0,s);
+              s1=std::max(s1,s);
+            }
+          }
+          through=std::min(s1,L)-std::max(s0,0.0) > 1.0e-5;
+        }
+        if(!through) {
+          next.push_back(Q);
+          continue;
+        }
+        Piece R[2];
+        for(size_t k=0; k < n; ++k) {
+          size_t l=(k+1)%n;
+          if(h[k] >= 0.0) R[0].push_back(Q[k]);
+          if(h[k] <= 0.0) R[1].push_back(Q[k]);
+          if(h[k]*h[l] < 0.0) {
+            Node N;
+            N.z=interp(Q[k].z,Q[l].z,h[k]/(h[k]-h[l]));
+            N.corner=0;
+            // Does this side lie along an edge of the original triangle?
+            const Node& a=Q[k];
+            const Node& b=Q[l];
+            N.edge=3;
+            for(int e=0; e < 3; ++e) {
+              bool onA=a.edge == e ||
+                (a.edge == 4 && (a.corner == e || a.corner == (e+1)%3));
+              bool onB=b.edge == e ||
+                (b.edge == 4 && (b.corner == e || b.corner == (e+1)%3));
+              if(onA && onB) N.edge=e;
+            }
+            R[0].push_back(N);
+            R[1].push_back(N);
+          }
+        }
+        for(int r=0; r < 2; ++r)
+          if(R[r].size() >= 3) next.push_back(R[r]);
+      }
+      pieces.swap(next);
+      if(pieces.size() > 256) break;
+    }
+    divided[c.first]=pieces;
+
+    // Register the points where cuts meet the edges of this triangle.
+    for(const Piece& Q : pieces) {
+      for(const Node& N : Q) {
+        if(N.edge > 2) continue;
+        Index a=corners[t.c[N.edge]].vertex;
+        Index b=corners[t.c[(N.edge+1)%3]].vertex;
+        if(a > b) std::swap(a,b);
+        Vec2 d=vertices[b].z-vertices[a].z;
+        double L=dot(d,d);
+        double s=L > 0.0 ? dot(N.z-vertices[a].z,d)/L : 0.0;
+        vector<EdgePoint>& E=edgePoints[Key(a,b)];
+        bool found=false;
+        for(const EdgePoint& e : E)
+          if(length(vertices[e.vertex].z-N.z) < 8.0*fuzz) found=true;
+        if(found) continue;
+        Vertex V=vertices[a];
+        const Vertex& B=vertices[b];
+        V.depth=interp(V.depth,B.depth,s);
+        V.z=interp(V.z,B.z,s);
+        V.v=interp(V.v,B.v,s);
+        EdgePoint e={s,(Index) vertices.size()};
+        vertices.push_back(V);
+        E.push_back(e);
+      }
+    }
+  }
+
+  // Construct the new triangles.
+  vector<Triangle> result;
+  size_t n=triangles.size();
+  for(size_t i=0; i < n; ++i) {
+    Triangle t=triangles[i];
+    Index v[3];
+    for(int k=0; k < 3; ++k) v[k]=corners[t.c[k]].vertex;
+    const vector<EdgePoint> *E[3];
+    bool any=false;
+    for(int k=0; k < 3; ++k) {
+      auto e=edgePoints.find(pairKey(v[k],v[(k+1)%3]));
+      E[k]=e == edgePoints.end() ? NULL : &e->second;
+      if(E[k]) any=true;
+    }
+    auto D=divided.find(i);
+    if(!any && D == divided.end()) {
+      result.push_back(t);
+      continue;
+    }
+    vector<Piece> pieces;
+    if(D != divided.end()) pieces=D->second;
+    else {
+      Piece whole;
+      for(int k=0; k < 3; ++k) {
+        Node N={vertices[v[k]].z,4,k};
+        whole.push_back(N);
+      }
+      pieces.push_back(whole);
+    }
+
+    Corner C[3]={corners[t.c[0]],corners[t.c[1]],corners[t.c[2]]};
+    Vec2 z[3]={vertices[v[0]].z,vertices[v[1]].z,vertices[v[2]].z};
+    double f=1.0/cross(z[0],z[1],z[2]);
+    vector<std::pair<Vec2,Index> > known; // Corners already created
+
+    // Return a corner at a given position; if vertex is none, create one.
+    auto corner=[&](const Vec2& q, Index vertex) {
+      for(const auto& K : known)
+        if(vertex != none ? corners[K.second].vertex == vertex :
+           length(K.first-q) < 8.0*fuzz) return K.second;
+      double b[3]={f*cross(q,z[1],z[2]),f*cross(z[0],q,z[2]),
+                   f*cross(z[0],z[1],q)};
+      Corner c=C[0];
+      c.u=c.v=0.0;
+      c.normal=Vec3();
+      c.color[0]=c.color[1]=Vec3();
+      Vec3 p;
+      for(int k=0; k < 3; ++k) {
+        c.u += b[k]*C[k].u;
+        c.v += b[k]*C[k].v;
+        c.normal=c.normal+b[k]*C[k].normal;
+        p=p+b[k]*vertices[v[k]].v;
+        for(int l=0; l < 2; ++l)
+          c.color[l]=c.color[l]+b[k]*C[k].color[l];
+      }
+      if(vertex == none) {
+        Vertex V=vertices[v[0]];
+        V.z=q;
+        V.v=p;
+        V.depth=b[0]*vertices[v[0]].depth+b[1]*vertices[v[1]].depth+
+          b[2]*vertices[v[2]].depth;
+        vertex=vertices.size();
+        vertices.push_back(V);
+      }
+      c.vertex=vertex;
+      corners.push_back(c);
+      Index k=corners.size()-1;
+      known.push_back(std::make_pair(q,k));
+      return k;
+    };
+
+    auto edgeVertex=[&](const Node& N) {
+      for(const EdgePoint& e : *E[N.edge])
+        if(length(vertices[e.vertex].z-N.z) < 8.0*fuzz) return e.vertex;
+      return none;
+    };
+
+    // All of the points that might lie on the side of some piece
+    vector<Index> candidates;
+    for(const Piece& Q : pieces)
+      for(const Node& N : Q)
+        if(N.edge != 4)
+          candidates.push_back(corner(N.z,N.edge < 3 ? edgeVertex(N) : none));
+    for(int e=0; e < 3; ++e)
+      if(E[e])
+        for(const EdgePoint& p : *E[e])
+          candidates.push_back(corner(vertices[p.vertex].z,p.vertex));
+    std::sort(candidates.begin(),candidates.end());
+    candidates.erase(std::unique(candidates.begin(),candidates.end()),
+                     candidates.end());
+
+    for(const Piece& Q : pieces) {
+      // Insert any additional points along the sides of this piece, so that
+      // it conforms to its neighbors.
+      vector<Index> ring;
+      size_t n=Q.size();
+      bool collinear=false;
+      auto push=[&](Index c) {
+        if(!ring.empty() &&
+           corners[ring.back()].vertex == corners[c].vertex) return;
+        ring.push_back(c);
+      };
+      for(size_t k=0; k < n; ++k) {
+        const Node& a=Q[k];
+        const Node& b=Q[(k+1)%n];
+        push(a.edge == 4 ? t.c[a.corner] :
+             corner(a.z,a.edge < 3 ? edgeVertex(a) : none));
+        Vec2 d=b.z-a.z;
+        double L=length(d);
+        if(L == 0.0) continue;
+        d=(1.0/L)*d;
+        vector<std::pair<double,Index> > between;
+        for(Index p : candidates) {
+          Vec2 e=vertices[corners[p].vertex].z-a.z;
+          double s=dot(e,d);
+          if(s > 8.0*fuzz && s < L-8.0*fuzz && fabs(cross(d,e)) < 4.0*fuzz)
+            between.push_back(std::make_pair(s,p));
+        }
+        std::sort(between.begin(),between.end());
+        for(const auto& p : between) {
+          push(p.second);
+          collinear=true;
+        }
+      }
+      while(ring.size() > 1 &&
+            corners[ring.back()].vertex == corners[ring[0]].vertex)
+        ring.pop_back();
+      size_t m=ring.size();
+      if(m < 3) continue;
+      auto add=[&](Index a, Index b, Index c) {
+        Triangle T=t;
+        T.c[0]=a;
+        T.c[1]=b;
+        T.c[2]=c;
+        if(cross(point(T,0).z,point(T,1).z,point(T,2).z) != 0.0)
+          result.push_back(T);
+      };
+      if(collinear && m > 3) {
+        Vec2 center;
+        for(Index r : ring)
+          center=center+(1.0/m)*vertices[corners[r].vertex].z;
+        Index c=corner(center,none);
+        for(size_t k=0; k < m; ++k)
+          add(ring[k],ring[(k+1)%m],c);
+      } else
+        for(size_t k=2; k < m; ++k)
+          add(ring[0],ring[k-1],ring[k]);
+    }
+  }
+  triangles.swap(result);
+}
+
+// Determine which of each pair of overlapping triangles is in front.
+void VectorMesh::compareDepths()
+{
+  Polygon P;
+  overlapping([&](Index i, Index j) {
+    const Triangle& s=triangles[i];
+    const Triangle& t=triangles[j];
+    Vec2 A[3],B[3];
+    Point p[3],q[3];
+    int shared=0;
+    for(int k=0; k < 3; ++k) {
+      p[k]=point(s,k);
+      q[k]=point(t,k);
+      for(int l=0; l < 3; ++l)
+        if(corners[s.c[k]].vertex == corners[t.c[l]].vertex) ++shared;
+      A[k]=p[k].z;
+      B[k]=q[k].z;
+    }
+    // Triangles that abut can overlap only because of roundoff error.
+    if(shared && s.region == t.region) return;
+    intersect(A,B,P);
+    if(P.size() < 3 || area(P) < overlapFuzz) return;
+    Plane a(p[0],p[1],p[2]);
+    Plane b(q[0],q[1],q[2]);
+    double scale=vertices[corners[s.c[0]].vertex].depthscale;
+    double extreme=0.0;
+    for(const Vec2& z : P) {
+      double d=scale*(a(z)-b(z));
+      if(fabs(d) > fabs(extreme)) extreme=d;
+    }
+    double slope=std::max(length(a.gradient),length(b.gradient))*scale;
+    Overlap o={i,j,fabs(extreme)/sqrt(1.0+slope*slope)};
+    if(fabs(extreme) <= depthFuzz ||
+       coincident(s,t,a,b,scale,fabs(extreme))) {
+      // Let later surfaces obscure earlier ones with which they coincide.
+      size_t S=surface(s);
+      size_t T=surface(t);
+      if(S == T) {
+        if(shared) return;
+        S=corners[s.c[0]].patch;
+        T=corners[t.c[0]].patch;
+        if(S == T) return;
+      }
+      if(S < T) std::swap(o.front,o.back);
+    } else if(extreme < 0.0) std::swap(o.front,o.back);
+    overlaps.push_back(o);
+  });
+}
+
+// Transparent surfaces are painted after opaque ones, clipped to their visible
+// portions. Among the remaining overlaps, discard those that arise only because
+// surfaces that touch are approximate.
+void VectorMesh::discardNoise()
+{
+  auto transparent=[&](Index i) {return opacity(triangles[i]) < 1.0;};
+  unordered_map<Key,double,KeyHash> depth;
+  for(const Overlap& o : overlaps)
+    if(transparent(o.front) && transparent(o.back)) {
+      double& d=depth[Key(triangles[o.front].region,
+                          triangles[o.back].region)];
+      d=std::max(d,o.depth);
+    }
+  const double tolerance=2.0*scene.surfaceTolerance;
+  size_t l=0;
+  for(size_t i=0; i < overlaps.size(); ++i) {
+    Overlap o=overlaps[i];
+    if(transparent(o.front) && transparent(o.back) && o.depth <= tolerance) {
+      Index f=triangles[o.front].region;
+      Index b=triangles[o.back].region;
+      if(f == b) continue;
+      auto p=depth.find(Key(b,f));
+      if(p != depth.end() && depth[Key(f,b)] <= tolerance &&
+         depth[Key(f,b)] < 0.5*p->second) continue;
+    }
+    overlaps[l++]=o;
+  }
+  overlaps.resize(l);
+}
+
+// A transparent layer can't be extended underneath another one, so divisions
+// between layers are visible unless they coincide with an edge in the image.
+// Where transparent regions (or a single one) can't be painted in any order
+// without dividing them, cut each triangle along the silhouettes of those in
+// front of it. Return true if there are any such regions.
+bool VectorMesh::findGroups()
+{
+  vector<vector<Index> > above(nregions);
+  vector<char> cyclic(nregions,0);
+  auto transparent=[&](Index i) {return opacity(triangles[i]) < 1.0;};
+  for(const Overlap& o : overlaps) {
+    if(!transparent(o.front) || !transparent(o.back)) continue;
+    Index f=triangles[o.front].region;
+    Index b=triangles[o.back].region;
+    if(f == b) cyclic[f]=1;
+    else above[b].push_back(f);
+  }
+  for(vector<Index>& a : above) {
+    std::sort(a.begin(),a.end());
+    a.erase(std::unique(a.begin(),a.end()),a.end());
+  }
+
+  // Find the strongly connected components (Tarjan's algorithm).
+  vector<Index> order(nregions,none),low(nregions,0),component(nregions,none);
+  vector<Index> open;
+  vector<std::pair<Index,size_t> > stack;
+  Index count=0,components=0;
+  for(size_t i=0; i < nregions; ++i) {
+    if(order[i] != none) continue;
+    order[i]=low[i]=count++;
+    open.push_back(i);
+    stack.push_back(std::make_pair((Index) i,(size_t) 0));
+    while(!stack.empty()) {
+      Index k=stack.back().first;
+      if(stack.back().second < above[k].size()) {
+        Index m=above[k][stack.back().second++];
+        if(order[m] == none) {
+          order[m]=low[m]=count++;
+          open.push_back(m);
+          stack.push_back(std::make_pair(m,(size_t) 0));
+        } else if(component[m] == none)
+          low[k]=std::min(low[k],order[m]);
+        continue;
+      }
+      stack.pop_back();
+      if(!stack.empty())
+        low[stack.back().first]=std::min(low[stack.back().first],low[k]);
+      if(low[k] != order[k]) continue;
+      bool several=open.back() != k;
+      Index m;
+      do {
+        m=open.back();
+        open.pop_back();
+        component[m]=components;
+        if(several) cyclic[m]=1;
+      } while(m != k);
+      ++components;
+    }
+  }
+
+  bool any=false;
+  for(Triangle& t : triangles)
+    if(t.region != none && cyclic[t.region]) {
+      t.group=component[t.region];
+      any=true;
+    }
+  if(!any) return false;
+
+  Cuts cuts;
+  Polygon P;
+  for(const Overlap& o : overlaps) {
+    const Triangle& f=triangles[o.front];
+    const Triangle& b=triangles[o.back];
+    if(f.group == none || f.group != b.group) continue;
+    for(int k=0; k < 3; ++k) {
+      const Neighbor& N=neighbors[3*(size_t) o.front+k];
+      if(N.triangle != none && N.smooth) continue;
+      Cut c={point(f,k).z,point(f,(k+1)%3).z};
+      if(length(c.b-c.a) > 1.0e-5) cuts[o.back].push_back(c);
+    }
+  }
+  cut(cuts);
+  return true;
+}
+
+// Determine how many triangles of its group lie in front of each triangle.
+void VectorMesh::findLevels()
+{
+  for(Triangle& t : triangles)
+    if(t.group != none) t.level=0;
+  size_t l=0;
+  auto together=[&](const Overlap& o) {
+    return triangles[o.front].group != none &&
+    triangles[o.front].group == triangles[o.back].group;
+  };
+  for(const Overlap& o : overlaps) {
+    if(!together(o)) continue;
+    const Triangle& f=triangles[o.front];
+    Triangle& b=triangles[o.back];
+    Vec2 z=(1.0/3.0)*(point(b,0).z+point(b,1).z+point(b,2).z);
+    double A=cross(point(f,0).z,point(f,1).z,z);
+    double B=cross(point(f,1).z,point(f,2).z,z);
+    double C=cross(point(f,2).z,point(f,0).z,z);
+    if((A >= 0.0 && B >= 0.0 && C >= 0.0) ||
+       (A < 0.0 && B < 0.0 && C < 0.0)) ++b.level;
+  }
+  // The levels determine the order in which to paint the triangles.
+  for(size_t i=0; i < overlaps.size(); ++i) {
+    Overlap o=overlaps[i];
+    if(together(o) &&
+       triangles[o.front].level >= triangles[o.back].level) continue;
+    overlaps[l++]=o;
+  }
+  overlaps.resize(l);
+}
+
+// Remove from the convex polygon P its intersection with a triangle,
+// appending the convex pieces that remain to R.
+static void subtract(Polygon P, const Vec2 *B, vector<Polygon>& R)
+{
+  double s=cross(B[0],B[1],B[2]) >= 0.0 ? 1.0 : -1.0;
+  size_t start=R.size();
+  Polygon whole=P;
+  Polygon in,out;
+  for(int i=0; i < 3; ++i) {
+    const Vec2& a=B[i];
+    const Vec2& b=B[(i+1)%3];
+    in.clear();
+    out.clear();
+    size_t n=P.size();
+    double d0=s*cross(a,b,P[n-1]);
+    for(size_t j=0; j < n; ++j) {
+      const Vec2& p=P[(j+n-1)%n];
+      const Vec2& q=P[j];
+      double d1=s*cross(a,b,q);
+      if((d0 > 0.0 && d1 < 0.0) || (d0 < 0.0 && d1 > 0.0)) {
+        Vec2 z=interp(p,q,d0/(d0-d1));
+        in.push_back(z);
+        out.push_back(z);
+      }
+      if(d1 >= 0.0) in.push_back(q);
+      if(d1 <= 0.0) out.push_back(q);
+      d0=d1;
+    }
+    if(out.size() >= 3 && area(out) > areaFuzz) R.push_back(out);
+    if(in.size() < 3 || area(in) <= areaFuzz) {
+      if(i > 0 || R.size() > start) {
+        // There is no significant intersection.
+        R.resize(start);
+        R.push_back(whole);
+      }
+      return;
+    }
+    P.swap(in);
+  }
+}
+
+// Remove the portion of a convex polygon on one side of the line through z.
+static void halfplane(Polygon& P, const Vec2& z, const Vec2& inward)
+{
+  size_t n=P.size();
+  if(n == 0) return;
+  Polygon R;
+  double d0=dot(P[n-1]-z,inward);
+  for(size_t j=0; j < n; ++j) {
+    const Vec2& p=P[(j+n-1)%n];
+    const Vec2& q=P[j];
+    double d1=dot(q-z,inward);
+    if((d0 > 0.0 && d1 < 0.0) || (d0 < 0.0 && d1 > 0.0))
+      R.push_back(interp(p,q,d0/(d0-d1)));
+    if(d1 >= 0.0) R.push_back(q);
+    d0=d1;
+  }
+  P.swap(R);
+}
+
+// Return true if two convex polygons lie within the given distance.
+static bool near(const Polygon& P, const Polygon& Q, double distance)
+{
+  const Polygon *R[]={&P,&Q};
+  // Does the line through some edge separate the polygons by this distance?
+  for(int r=0; r < 2; ++r) {
+    const Polygon& A=*R[r];
+    const Polygon& B=*R[1-r];
+    size_t n=A.size();
+    double orientation=0.0;
+    for(size_t i=2; i < n; ++i)
+      orientation += cross(A[0],A[i-1],A[i]);
+    double s=orientation > 0.0 ? 1.0 : -1.0;
+    for(size_t i=0; i < n; ++i) {
+      const Vec2& a=A[i];
+      Vec2 d=A[(i+1)%n]-a;
+      double L=length(d);
+      if(L == 0.0) continue;
+      double closest=DBL_MAX;
+      for(const Vec2& b : B)
+        closest=std::min(closest,-s*cross(d,b-a)/L);
+      if(closest > distance) return false;
+    }
+  }
+  return true;
+}
+
+static Polygon polygon(const Vec2 *A)
+{
+  return Polygon(A,A+3);
+}
+
+// Identify the triangles that are completely hidden, and discard overlaps that
+// have no visible consequence.
+void VectorMesh::removeHidden()
+{
+  size_t n=triangles.size();
+  covers.resize(n);
+  for(const Overlap& o : overlaps)
+    if(opacity(triangles[o.front]) >= 1.0)
+      covers[o.back].push_back(o.front);
+
+  visible.resize(n);
+  vector<Polygon> R;
+  auto corner=[&](size_t i, Vec2 *A) {
+    for(int k=0; k < 3; ++k) A[k]=point(triangles[i],k).z;
+  };
+  for(size_t i=0; i < n; ++i) {
+    vector<Polygon>& P=visible[i];
+    Vec2 A[3],B[3];
+    corner(i,A);
+    P.assign(1,polygon(A));
+    if(covers[i].empty()) continue;
+    double total=area(P[0]);
+    for(Index j : covers[i]) {
+      corner(j,B);
+      R.clear();
+      for(const Polygon& p : P) subtract(p,B,R);
+      P.swap(R);
+      if(P.empty()) break;
+      // Opaque triangles will be painted over anyway.
+      if(P.size() > 200 && opacity(triangles[i]) >= 1.0) {
+        P.assign(1,polygon(A));
+        break;
+      }
+    }
+    double remaining=0.0;
+    for(const Polygon& p : P) remaining += area(p);
+    // Disregard slivers that arise because the silhouette is approximate.
+    if(remaining <= std::min(0.25*scene.outlineTolerance*perimeter(polygon(A)),
+                             0.5*total)) {
+      bool negligible=true;
+      for(const Polygon& p : P)
+        if(!thin(p,scene.outlineTolerance)) negligible=false;
+      if(negligible && !P.empty()) {
+        P.clear();
+        slivers.push_back(i);
+      }
+    }
+  }
+
+  for(size_t i=0; i < n; ++i)
+    triangles[i].hidden=visible[i].empty();
+
+  // If the front triangle is hidden wherever it overlaps the back one, it
+  // doesn't matter which is painted first.
+  size_t l=0;
+  Polygon P;
+  for(const Overlap& o : overlaps) {
+    if(triangles[o.front].hidden || triangles[o.back].hidden) continue;
+    Vec2 A[3],B[3];
+    corner(o.front,A);
+    corner(o.back,B);
+    intersect(A,B,P);
+    if(P.size() < 3) continue;
+    bool matters=false;
+    for(const Polygon& p : visible[o.front])
+      if(near(p,P,0.5*scene.overlap)) {
+        matters=true;
+        break;
+      }
+    if(!matters) continue;
+    Overlap O=o;
+    overlaps[l++]=O;
+  }
+  overlaps.resize(l);
+
+  // Where the visible portion of the surface ends because it is hidden by
+  // some other triangle, paint the latter afterwards, so that the surface can
+  // be extended underneath it.
+  unordered_map<Key,Index,KeyHash> order; // Number of overlaps, by region
+  unordered_map<Key,char,KeyHash> known;
+  for(const Overlap& o : overlaps) {
+    ++order[Key(triangles[o.front].region,triangles[o.back].region)];
+    known[pairKey(o.front,o.back)]=1;
+  }
+
+  vector<Overlap> extra;
+  vector<Index> stack;
+  vector<Index> reached(n,none);
+  for(size_t i=0; i < n; ++i) {
+    if(triangles[i].hidden || opacity(triangles[i]) < 1.0) continue;
+    stack.push_back(i);
+    while(!stack.empty()) {
+      Index k=stack.back();
+      stack.pop_back();
+      for(int l=0; l < 3; ++l) {
+        Index N=neighbors[3*(size_t) k+l].triangle;
+        if(N == none || !triangles[N].hidden || reached[N] == i) continue;
+        reached[N]=i;
+        Vec2 A[3];
+        corner(N,A);
+        Polygon T=polygon(A);
+        bool close=false;
+        for(const Polygon& p : visible[i])
+          if(near(p,T,scene.overlap)) {
+            close=true;
+            break;
+          }
+        if(!close) continue;
+        stack.push_back(N);
+        for(Index j : covers[N]) {
+          if(triangles[j].hidden || j == i || known.count(pairKey(i,j)))
+            continue;
+          bool meets=false;
+          for(const Polygon& p : visible[i]) {
+            for(const Polygon& q : visible[j])
+              if(near(p,q,0.25*scene.overlap)) {
+                meets=true;
+                break;
+              }
+            if(meets) break;
+          }
+          if(!meets) continue;
+          known[pairKey(i,j)]=1;
+          Overlap o={j,(Index) i,0.0};
+          extra.push_back(o);
+        }
+      }
+    }
+  }
+
+  // Where two regions pass through each other, each hides the other, and
+  // either may be painted first; make a consistent choice.
+  unordered_map<Key,char,KeyHash> hides;
+  for(const Overlap& o : extra)
+    hides[Key(triangles[o.front].region,triangles[o.back].region)]=1;
+  for(const Overlap& o : extra) {
+    Index f=triangles[o.front].region;
+    Index b=triangles[o.back].region;
+    if(f != b && hides.count(Key(b,f))) {
+      auto p=order.find(Key(f,b));
+      auto q=order.find(Key(b,f));
+      Index P=p == order.end() ? 0 : p->second;
+      Index Q=q == order.end() ? 0 : q->second;
+      if(P < Q || (P == Q && f < b)) continue;
+    }
+    overlaps.push_back(o);
+  }
+}
+
+// Determine adjacency, and partition the triangles into regions within which
+// the color varies continuously and the surface doesn't fold over.
+void VectorMesh::findRegions()
+{
+  size_t n=triangles.size();
+  Neighbor empty={none,false};
+  neighbors.assign(3*n,empty);
+  unordered_map<Key,vector<Index>,KeyHash> edges;
+  edges.reserve(2*n);
+  for(size_t i=0; i < n; ++i)
+    for(int k=0; k < 3; ++k)
+      edges[pairKey(corners[triangles[i].c[k]].vertex,
+                    corners[triangles[i].c[(k+1)%3]].vertex)].
+        push_back(3*i+k);
+
+  for(const auto& e : edges) {
+    const vector<Index>& E=e.second;
+    // Find the pairs of triangles that lie on opposite sides of this edge.
+    for(size_t a=0; a < E.size(); ++a) {
+      const Triangle& s=triangles[E[a]/3];
+      int i=E[a]%3;
+      size_t matches=0;
+      Index match=none;
+      for(size_t b=0; b < E.size(); ++b) {
+        if(a == b) continue;
+        const Triangle& t=triangles[E[b]/3];
+        int j=E[b]%3;
+        bool same=corners[s.c[i]].vertex == corners[t.c[j]].vertex;
+        // The edge must be traversed in opposite directions once both
+        // triangles are oriented counterclockwise.
+        bool opposite=(ccw(s) == ccw(t)) != same;
+        if(!opposite) continue;
+        ++matches;
+        match=E[b];
+      }
+      if(matches != 1) continue;
+      const Triangle& t=triangles[match/3];
+      int j=match%3;
+      bool same=corners[s.c[i]].vertex == corners[t.c[j]].vertex;
+      int j0=same ? j : (j+1)%3;
+      int j1=same ? (j+1)%3 : j;
+      Neighbor& N=neighbors[E[a]];
+      N.triangle=match/3;
+      double tolerance=1.5*scene.colorTolerance;
+      // Don't divide transparent surfaces at creases, as this would leave a
+      // visible seam.
+      N.smooth=opacity(s) == opacity(t) && (opacity(s) < 1.0 ||
+        (maxdiff(color(s,i),color(t,j0)) <= tolerance &&
+         maxdiff(color(s,(i+1)%3),color(t,j1)) <= tolerance));
+    }
+  }
+
+  for(Triangle& t : triangles) t.region=none;
+  nregions=0;
+  std::map<std::pair<std::pair<Index,Index>,double>,Index> levels;
+  for(Triangle& t : triangles) {
+    if(t.level == none || t.hidden) continue;
+    auto p=levels.insert(std::make_pair(
+             std::make_pair(std::make_pair(t.group,t.level),opacity(t)),
+             nregions));
+    if(p.second) ++nregions;
+    t.region=p.first->second;
+  }
+  vector<Index> stack;
+  for(size_t i=0; i < n; ++i) {
+    if(triangles[i].region != none || triangles[i].hidden) continue;
+    triangles[i].region=nregions;
+    stack.push_back(i);
+    while(!stack.empty()) {
+      Index k=stack.back();
+      stack.pop_back();
+      for(int l=0; l < 3; ++l) {
+        const Neighbor& N=neighbors[3*(size_t) k+l];
+        if(N.triangle == none || !N.smooth) continue;
+        Triangle& t=triangles[N.triangle];
+        if(t.region != none || t.hidden) continue;
+        t.region=nregions;
+        stack.push_back(N.triangle);
+      }
+    }
+    ++nregions;
+  }
+}
+
+// Partition the triangles into layers, back to front.
+// If coarse is NULL, construct only the mesh of the base layer.
+void VectorMesh::layers(vector<VectorLayer>& L, const VectorLayer *coarse)
+{
+  size_t n=triangles.size();
+  vector<vector<Index> > above(n);
+  vector<Index> blockers(n,0);
+  // Paint opaque surfaces first; the transparent ones are clipped to their
+  // visible portions.
+  auto precedes=[&](const Overlap& o) {
+    return (opacity(triangles[o.front]) >= 1.0) ==
+    (opacity(triangles[o.back]) >= 1.0);
+  };
+  size_t opaques=0;
+  for(const Overlap& o : overlaps) {
+    if(!precedes(o)) continue;
+    above[o.back].push_back(o.front);
+    ++blockers[o.front];
+  }
+  size_t remaining=0;
+  vector<vector<Index> > regions(nregions);
+  vector<Index> ready(nregions,0);
+  vector<Index> left(nregions,0);
+  for(size_t i=0; i < n; ++i) {
+    Index r=triangles[i].region;
+    if(r == none) continue;
+    ++remaining;
+    if(opacity(triangles[i]) >= 1.0) ++opaques;
+    regions[r].push_back(i);
+    ++left[r];
+    if(blockers[i] == 0) ++ready[r];
+  }
+
+  // Regions that adjoin each other
+  vector<vector<Index> > adjacent(nregions);
+  for(size_t i=0; i < n; ++i)
+    for(int k=0; k < 3; ++k) {
+      Index N=neighbors[3*i+k].triangle;
+      if(N != none && !triangles[i].hidden && !triangles[N].hidden &&
+         triangles[N].region != triangles[i].region)
+        adjacent[triangles[i].region].push_back(triangles[N].region);
+    }
+
+  vector<Index> layerOf(n,none);
+  vector<vector<Index> > members;
+  vector<char> chosen(nregions,0);
+
+  while(remaining > 0) {
+    Index current=members.size();
+    vector<Index> layer;
+    double alpha=-1.0;
+
+    // Gather the regions that no longer obscure anything unpainted. Such
+    // regions don't overlap each other; they can share a layer unless they
+    // abut, as the division between them should be antialiased.
+    std::fill(chosen.begin(),chosen.end(),0);
+    for(size_t r=0; r < nregions; ++r) {
+      if(left[r] == 0 || ready[r] < left[r]) continue;
+      double a=opacity(triangles[regions[r][0]]);
+      if(alpha >= 0.0 && a != alpha) continue;
+      if((opaques > 0) != (a >= 1.0)) continue;
+      bool abuts=false;
+      if(opaques > 0)
+        for(Index s : adjacent[r])
+          if(chosen[s]) abuts=true;
+      if(abuts) continue;
+      alpha=a;
+      chosen[r]=1;
+      for(Index i : regions[r])
+        if(layerOf[i] == none) layer.push_back(i);
+    }
+
+    if(layer.empty()) {
+      // Paint what we can of some region: preferably, one that will free the
+      // most triangles of other regions to be painted without cutting them.
+      // Determine which region, if any, is solely responsible for obscuring
+      // each region.
+      vector<Index> cause(nregions,none);
+      vector<char> hopeless(nregions,0);
+      for(const Overlap& o : overlaps) {
+        if(!precedes(o) ||
+           layerOf[o.front] != none || layerOf[o.back] != none) continue;
+        Index r=triangles[o.front].region;
+        Index b=triangles[o.back].region;
+        if(blockers[o.back] > 0 || b == r || (cause[r] != none &&
+                                              cause[r] != b)) hopeless[r]=1;
+        cause[r]=b;
+      }
+      vector<size_t> gain(nregions,0);
+      for(size_t r=0; r < nregions; ++r)
+        if(left[r] > 0 && !hopeless[r] && cause[r] != none)
+          gain[cause[r]] += left[r];
+      size_t best=none;
+      for(size_t r=0; r < nregions; ++r) {
+        if(left[r] == 0 ||
+           (opaques > 0) != (opacity(triangles[regions[r][0]]) >= 1.0))
+          continue;
+        if(best == none || gain[r] > gain[best] ||
+           (gain[r] == gain[best] && ready[r] > ready[best])) best=r;
+      }
+      if(ready[best] > 0) {
+        for(Index i : regions[best])
+          if(layerOf[i] == none && blockers[i] == 0) layer.push_back(i);
+      } else {
+        // There is a cyclic overlap: break it at the most distant triangle.
+        double depth=DBL_MAX;
+        Index k=none;
+        for(size_t i=0; i < n; ++i) {
+          const Triangle& t=triangles[i];
+          if(t.hidden || layerOf[i] != none ||
+             (opaques > 0) != (opacity(t) >= 1.0)) continue;
+          double d=point(t,0).depth+point(t,1).depth+point(t,2).depth;
+          if(d < depth) {
+            depth=d;
+            k=i;
+          }
+        }
+        layer.push_back(k);
+        blockers[k]=0;
+        ++ready[triangles[k].region];
+      }
+    }
+
+    for(Index i : layer) {
+      layerOf[i]=current;
+      Index r=triangles[i].region;
+      --left[r];
+      --ready[r];
+    }
+    for(Index i : layer)
+      for(Index j : above[i])
+        if(layerOf[j] == none && blockers[j] > 0 && --blockers[j] == 0)
+          ++ready[triangles[j].region];
+
+    remaining -= layer.size();
+    if(opaques > 0) opaques -= layer.size();
+    members.push_back(layer);
+  }
+
+  bool opaque=false;
+  for(const vector<Index>& M : members)
+    if(opacity(triangles[M[0]]) >= 1.0) opaque=true;
+  Locator locate(*this);
+  if(opaque) {
+    L.push_back(VectorLayer());
+    if(coarse) {
+      L.back().vertices=coarse->vertices;
+      L.back().flags=coarse->flags;
+      L.back().colors=coarse->colors;
+    }
+    base(L.back(),members,locate);
+  }
+  if(!coarse) return;
+  // Curves might need to be painted before the first transparent layer.
+  if(!opaque && !scene.curves.empty()) L.push_back(VectorLayer());
+
+  const double overlap=scene.overlap;
+  vector<char> needed(n,0);
+  vector<size_t> position(members.size(),0);
+  for(size_t i=0; i < members.size(); ++i) {
+    bool transparent=opacity(triangles[members[i][0]]) < 1.0;
+    size_t skirted=0;
+    vector<Index> M=transparent ? members[i] :
+      repaint(members[i],layerOf,needed,locate,skirted);
+    if(M.empty()) continue;
+    for(Index k : M) {
+      for(Index j : above[k]) {
+        if(needed[j]) continue;
+        Vec2 A[3];
+        for(int l=0; l < 3; ++l) A[l]=point(triangles[j],l).z;
+        if(nearVisible(k,polygon(A),overlap)) needed[j]=1;
+      }
+    }
+    position[i]=L.size();
+    L.push_back(VectorLayer());
+    output(L.back(),members[i],M,skirted,layerOf,i,needed);
+  }
+
+  if(scene.curves.empty()) return;
+  // The index of the transparent layer containing each triangle
+  vector<size_t> layer(n,0);
+  for(size_t i=0; i < n; ++i)
+    if(opacity(triangles[i]) < 1.0 && layerOf[i] != none)
+      layer[i]=position[layerOf[i]];
+  Strokes result(L.size());
+  strokes(result,layer);
+  for(size_t i=0; i < L.size(); ++i) L[i].strokes.swap(result[i]);
+}
+
+// Remove superfluous vertices from a closed polygon.
+static void simplify(Polygon& P, double tolerance)
+{
+  size_t n=P.size();
+  if(n < 4) return;
+  vector<char> keep(n+1,0);
+  // Begin at the vertex furthest from the first one.
+  size_t start=0;
+  for(size_t i=1; i < n; ++i)
+    if(length(P[i]-P[0]) > length(P[start]-P[0])) start=i;
+  std::rotate(P.begin(),P.begin()+start,P.end());
+  size_t middle=0;
+  for(size_t i=1; i < n; ++i)
+    if(length(P[i]-P[0]) > length(P[middle]-P[0])) middle=i;
+  if(middle == 0) return;
+  P.push_back(P[0]);
+  keep[0]=keep[middle]=keep[n]=1;
+  vector<std::pair<size_t,size_t> > stack;
+  stack.push_back(std::make_pair((size_t) 0,middle));
+  stack.push_back(std::make_pair(middle,n));
+  while(!stack.empty()) {
+    std::pair<size_t,size_t> r=stack.back();
+    stack.pop_back();
+    Vec2 a=P[r.first];
+    Vec2 d=P[r.second]-a;
+    double L=dot(d,d);
+    double worst=tolerance;
+    size_t w=0;
+    for(size_t i=r.first+1; i < r.second; ++i) {
+      Vec2 e=P[i]-a;
+      double t=L > 0.0 ? clamp01(dot(e,d)/L) : 0.0;
+      double h=length(e-t*d);
+      if(h > worst) {
+        worst=h;
+        w=i;
+      }
+    }
+    if(w == 0) continue;
+    keep[w]=1;
+    stack.push_back(std::make_pair(r.first,w));
+    stack.push_back(std::make_pair(w,r.second));
+  }
+  size_t m=0;
+  for(size_t i=0; i < n; ++i)
+    if(keep[i]) P[m++]=P[i];
+  P.resize(m);
+}
+
+// Accumulates triangles, and then constructs a layer from them.
+struct LayerBuilder {
+  // A vertex of the output
+  struct Node {
+    Vec2 z;
+    Vec3 color;  // First color found at this vertex
+    Vec2 normal; // Sum of the outward normals to the outline at this vertex
+  };
+  vector<Node> nodes;
+  vector<Key> keys;
+
+  // Vertex v is identified by (v,none); the point where the extension of this
+  // layer ends along the edge from v to w is identified by (v,w).
+  unordered_map<Key,Index,KeyHash> nodeIndex;
+
+  // The directed edges of the polygons that aren't matched by an edge in the
+  // opposite direction, with the colors at their ends
+  struct Edge {
+    Index a,b;
+    Vec3 A,B;
+    int count;
+  };
+  vector<Edge> edges;
+  unordered_map<Key,Index,KeyHash> edgeIndex;
+
+  // The triangles to be painted
+  struct Tile {
+    Index node[3];
+    Vec3 color[3];
+  };
+  vector<Tile> tiles;
+
+  Index node(const Key& key, const Vec2& z, const Vec3& color) {
+    auto p=nodeIndex.find(key);
+    if(p != nodeIndex.end()) return p->second;
+    Index i=nodes.size();
+    nodeIndex[key]=i;
+    Node N;
+    N.z=z;
+    N.color=color;
+    nodes.push_back(N);
+    keys.push_back(key);
+    return i;
+  }
+
+  // Add a convex polygon, given in counterclockwise order.
+  void add(const vector<Index>& p, const vector<Vec3>& c) {
+    size_t n=p.size();
+    for(size_t k=2; k < n; ++k) {
+      Tile T={{p[0],p[k-1],p[k]},{c[0],c[k-1],c[k]}};
+      tiles.push_back(T);
+    }
+    for(size_t k=0; k < n; ++k) {
+      size_t l=(k+1)%n;
+      if(p[k] == p[l]) continue;
+      auto r=edgeIndex.find(Key(p[l],p[k]));
+      if(r != edgeIndex.end() && edges[r->second].count > 0) {
+        --edges[r->second].count;
+        continue;
+      }
+      Key key(p[k],p[l]);
+      r=edgeIndex.find(key);
+      if(r == edgeIndex.end()) {
+        Edge e={p[k],p[l],c[k],c[l],1};
+        edgeIndex[key]=edges.size();
+        edges.push_back(e);
+      } else {
+        Edge& e=edges[r->second];
+        if(e.count == 0) {
+          e.A=c[k];
+          e.B=c[l];
+        }
+        ++e.count;
+      }
+    }
+  }
+
+  static void put(VectorLayer& layer, int flag, const Vec2& z,
+                  const Vec3& color) {
+    layer.flags.push_back(flag);
+    layer.vertices.push_back(z);
+    layer.colors.push_back(color);
+  }
+
+  // Disregard the unmatched edges other than those in E.
+  void retain(const unordered_map<Key,char,KeyHash>& E) {
+    for(Edge& e : edges) {
+      const Key& a=keys[e.a];
+      const Key& b=keys[e.b];
+      if(a.b != none || b.b != none || !E.count(pairKey(a.a,b.a))) e.count=0;
+    }
+  }
+
+  void skirt(VectorLayer& layer, double width);
+  void mesh(VectorLayer& layer) const;
+  void outline(VectorLayer& layer, double tolerance) const;
+};
+
+// Overhang the outline, so that pixels which it only partially covers are
+// painted with the correct color.
+void LayerBuilder::skirt(VectorLayer& layer, double width)
+{
+  for(const Edge& e : edges) {
+    if(e.count == 0) continue;
+    Vec2 d=nodes[e.b].z-nodes[e.a].z;
+    double L=length(d);
+    if(L == 0.0) continue;
+    Vec2 normal((1.0/L)*d.y,(-1.0/L)*d.x);
+    nodes[e.a].normal=nodes[e.a].normal+normal;
+    nodes[e.b].normal=nodes[e.b].normal+normal;
+  }
+  for(Node& N : nodes) {
+    double L=length(N.normal);
+    if(L > 0.0) N.normal=(width/L)*N.normal;
+  }
+  for(const Edge& e : edges) {
+    if(e.count == 0) continue;
+    const Node& a=nodes[e.a];
+    const Node& b=nodes[e.b];
+    put(layer,0,a.z,e.A);
+    put(layer,0,b.z,e.B);
+    put(layer,0,b.z+b.normal,e.B);
+    put(layer,2,a.z+a.normal,e.A);
+  }
+}
+
+// Output the triangles, linked into strips.
+void LayerBuilder::mesh(VectorLayer& layer) const
+{
+  unordered_map<Key,vector<Index>,KeyHash> tileIndex;
+  tileIndex.reserve(2*tiles.size());
+  for(size_t i=0; i < tiles.size(); ++i)
+    for(int k=0; k < 3; ++k)
+      tileIndex[pairKey(tiles[i].node[k],tiles[i].node[(k+1)%3])].push_back(i);
+  vector<char> used(tiles.size(),0);
+
+  // Find an unused tile that contains the given edge, with the same colors.
+  // Return in k the remaining vertex.
+  auto find=[&](Index a, const Vec3& A, Index b, const Vec3& B, int& k) {
+    for(Index i : tileIndex[pairKey(a,b)]) {
+      if(used[i]) continue;
+      const Tile& T=tiles[i];
+      for(k=0; k < 3; ++k) {
+        int l=(k+1)%3,m=(k+2)%3;
+        if(T.node[l] == b && T.node[m] == a) std::swap(l,m);
+        if(T.node[l] == a && T.node[m] == b &&
+           maxdiff(T.color[l],A) < 1.0e-3 && maxdiff(T.color[m],B) < 1.0e-3)
+          return i;
+      }
+    }
+    return none;
+  };
+
+  for(size_t i=0; i < tiles.size(); ++i) {
+    if(used[i]) continue;
+    used[i]=1;
+    Tile T=tiles[i];
+    for(int k=0; k < 3; ++k)
+      put(layer,0,nodes[T.node[k]].z,T.color[k]);
+    for(int flag=1; true; flag=3-flag) {
+      // Alternate between the available edges.
+      Index next=none;
+      int k=0;
+      for(int trial=0; trial < 2; ++trial, flag=3-flag) {
+        int l=2-flag;
+        next=find(T.node[l],T.color[l],T.node[2],T.color[2],k);
+        if(next != none) break;
+      }
+      if(next == none) break;
+      used[next]=1;
+      const Tile& N=tiles[next];
+      put(layer,flag,nodes[N.node[k]].z,N.color[k]);
+      int l=2-flag;
+      Tile U={{T.node[l],T.node[2],N.node[k]},{T.color[l],T.color[2],
+                                               N.color[k]}};
+      T=U;
+    }
+  }
+}
+
+// Link the edges into closed polygons.
+void LayerBuilder::outline(VectorLayer& layer, double tolerance) const
+{
+  vector<vector<Index> > outgoing(nodes.size());
+  for(const Edge& e : edges)
+    for(int k=0; k < e.count; ++k)
+      outgoing[e.a].push_back(e.b);
+  for(size_t i=0; i < nodes.size(); ++i) {
+    while(!outgoing[i].empty()) {
+      Polygon P;
+      Index k=i;
+      do {
+        P.push_back(nodes[k].z);
+        Index next=outgoing[k].back();
+        outgoing[k].pop_back();
+        k=next;
+      } while(k != i && !outgoing[k].empty());
+      simplify(P,tolerance);
+      if(P.size() > 2) layer.outline.push_back(P);
+    }
+  }
+}
+
+// Add triangle i to a layer.
+void VectorMesh::addTriangle(LayerBuilder& builder, Index i) const
+{
+  const Triangle& t=triangles[i];
+  bool ccw=this->ccw(t);
+  vector<Index> p;
+  vector<Vec3> c;
+  for(int k=0; k < 3; ++k) {
+    int l=ccw ? k : 2-k;
+    p.push_back(builder.node(Key(corners[t.c[l]].vertex,none),point(t,l).z,
+                             color(t,l)));
+    c.push_back(color(t,l));
+  }
+  builder.add(p,c);
+}
+
+// Is the visible portion of triangle i within the given distance of p?
+bool VectorMesh::nearVisible(Index i, const Polygon& p, double distance) const
+{
+  for(const Polygon& v : visible[i])
+    if(near(v,p,distance)) return true;
+  return false;
+}
+
+// Add to a layer the visible portion of triangle i and its vicinity.
+void VectorMesh::addVisible(LayerBuilder& builder, Index i) const
+{
+  const double overlap=scene.overlap;
+  const Triangle& t=triangles[i];
+  Vec2 A[3];
+  for(int k=0; k < 3; ++k) A[k]=point(t,k).z;
+  Polygon T=polygon(A);
+  double total=area(T);
+  double sum=0.0;
+  for(const Polygon& v : visible[i]) sum += area(v);
+  bool all=sum >= (1.0-1.0e-6)*total;
+  // Only what is subsequently painted over may be enlarged.
+  bool enlarge=opacity(t) >= 1.0;
+  if(!all && enlarge) {
+    all=true;
+    for(int k=0; k < 3; ++k)
+      if(!nearVisible(i,Polygon(1,A[k]),overlap)) all=false;
+  }
+  if(all) {
+    addTriangle(builder,i);
+    return;
+  }
+
+  if(!ccw(t)) std::reverse(T.begin(),T.end());
+  double f=1.0/cross(A[0],A[1],A[2]);
+  vector<Index> p;
+  vector<Vec3> c;
+  for(const Polygon& v : visible[i]) {
+    // Enlarge this piece within the triangle.
+    Polygon Q=enlarge ? T : v;
+    if(!enlarge && !ccw(t)) std::reverse(Q.begin(),Q.end());
+    size_t n=enlarge ? v.size() : 0;
+    double s=0.0;
+    for(size_t k=2; k < n; ++k) s += cross(v[0],v[k-1],v[k]);
+    s=s > 0.0 ? 1.0 : -1.0;
+    for(size_t k=0; k < n; ++k) {
+      Vec2 d=v[(k+1)%n]-v[k];
+      double L=length(d);
+      if(L < 1.0e-6) continue;
+      Vec2 inward((-s/L)*d.y,(s/L)*d.x);
+      halfplane(Q,v[k]-overlap*inward,inward);
+    }
+    double x0=DBL_MAX,y0=DBL_MAX,x1=-DBL_MAX,y1=-DBL_MAX;
+    for(const Vec2& z : v) {
+      x0=std::min(x0,z.x);
+      y0=std::min(y0,z.y);
+      x1=std::max(x1,z.x);
+      y1=std::max(y1,z.y);
+    }
+    if(enlarge) {
+      halfplane(Q,Vec2(x0-overlap,y0),Vec2(1,0));
+      halfplane(Q,Vec2(x1+overlap,y0),Vec2(-1,0));
+      halfplane(Q,Vec2(x0,y0-overlap),Vec2(0,1));
+      halfplane(Q,Vec2(x0,y1+overlap),Vec2(0,-1));
+    }
+    if(Q.size() < 3) continue;
+    p.clear();
+    c.clear();
+    for(const Vec2& z : Q) {
+      double b[3]={f*cross(z,A[1],A[2]),f*cross(A[0],z,A[2]),
+                   f*cross(A[0],A[1],z)};
+      Index vertex=none;
+      Vec3 C;
+      for(int k=0; k < 3; ++k) {
+        C=C+b[k]*color(t,k);
+        if(z.x == A[k].x && z.y == A[k].y) vertex=corners[t.c[k]].vertex;
+      }
+      Key key(vertex,none);
+      if(vertex == none) {
+        const double scale=1.0e6;
+        key=Key((uint64_t) (int64_t) floor(scale*z.x+0.5),
+                (uint64_t) (int64_t) floor(scale*z.y+0.5),1);
+      }
+      p.push_back(builder.node(key,z,C));
+      c.push_back(C);
+    }
+    builder.add(p,c);
+  }
+}
+
+// Beginning with the given triangles, find all adjoining triangles allowed by
+// the function f that have a vertex within the given limit of the vertices for
+// which distance is initially specified, as measured along edges.
+template<class F>
+vector<Index> VectorMesh::nearby(vector<Index>& start,
+                                 unordered_map<Index,double>& distance,
+                                 double limit, F f) const
+{
+  vector<Index> found;
+  unordered_map<Index,char> reached;
+  while(!start.empty()) {
+    vector<Index> next;
+    for(Index i : start) {
+      const Triangle& t=triangles[i];
+      double d[3];
+      double closest=DBL_MAX;
+      for(int k=0; k < 3; ++k) {
+        auto q=distance.find(corners[t.c[k]].vertex);
+        d[k]=q == distance.end() ? DBL_MAX : q->second;
+        closest=std::min(closest,d[k]);
+      }
+      if(closest >= limit) continue;
+      bool improved=false;
+      for(int k=0; k < 3; ++k) {
+        for(int l=0; l < 3; ++l) {
+          if(k == l || d[l] == DBL_MAX) continue;
+          double e=d[l]+length(point(t,k).z-point(t,l).z);
+          if(e < d[k]-1.0e-9) {
+            d[k]=e;
+            distance[corners[t.c[k]].vertex]=e;
+            improved=true;
+          }
+        }
+      }
+      char& r=reached[i];
+      if(!r) found.push_back(i);
+      else if(!improved) continue;
+      r=1;
+      for(int k=0; k < 3; ++k) {
+        Index N=neighbors[3*(size_t) i+k].triangle;
+        if(N != none && f(N) && (improved || !reached.count(N)))
+          next.push_back(N);
+      }
+    }
+    start.swap(next);
+  }
+  return found;
+}
+
+// Construct a layer containing all of the opaque triangles that are visible.
+// As the triangles of a mesh fit together perfectly, no cracks can appear
+// between them, but the edges in its interior are not antialiased.
+void VectorMesh::base(VectorLayer& layer,
+                      const vector<vector<Index> >& members,
+                      const Locator& locate) const
+{
+  layer.opacity=1.0;
+
+  LayerBuilder all;
+  size_t n=triangles.size();
+  for(size_t i=0; i < n; ++i)
+    if(opacity(triangles[i]) >= 1.0) addTriangle(all,i);
+  all.outline(layer,0.1*scene.outlineTolerance);
+
+  vector<LayerBuilder> parts(1);
+  for(Index i : slivers)
+    if(opacity(triangles[i]) >= 1.0) addTriangle(parts[0],i);
+  for(const vector<Index>& M : members) {
+    if(opacity(triangles[M[0]]) < 1.0) continue;
+    parts.push_back(LayerBuilder());
+    LayerBuilder& b=parts.back();
+    unordered_map<Key,char,KeyHash> outer;
+    for(Index i : M) {
+      addTriangle(b,i);
+      if(scene.overlap > 0.0)
+        for(int k=0; k < 3; ++k)
+          if(neighbors[3*(size_t) i+k].triangle == none &&
+             exterior(i,k,locate))
+            outer[pairKey(corners[triangles[i].c[k]].vertex,
+                          corners[triangles[i].c[(k+1)%3]].vertex)]=1;
+    }
+    if(scene.overlap > 0.0) {
+      b.retain(outer);
+      b.skirt(layer,scene.overlap);
+    }
+  }
+  for(const LayerBuilder& b : parts) b.mesh(layer);
+}
+
+// Is there nothing opaque on the other side of edge k of triangle i?
+bool VectorMesh::exterior(Index i, int k, const Locator& locate) const
+{
+  const Triangle& t=triangles[i];
+  Vec2 a=point(t,k).z;
+  Vec2 b=point(t,(k+1)%3).z;
+  Vec2 d=b-a;
+  double L=length(d);
+  if(L == 0.0) return true;
+  double f=(ccw(t) ? 1.0 : -1.0)*2.0*scene.outlineTolerance/L;
+  Vec2 normal(f*d.y,-f*d.x);
+  for(int s=0; s < 3; ++s)
+    if(locate.inside(interp(a,b,0.5*s)+normal)) return false;
+  return true;
+}
+
+// Determine which triangles of an opaque layer need to be painted again on top
+// of the base layer: those near an edge that is to be antialiased, and those
+// that obscure something already painted. Only the first skirted of them are to
+// overhang their abrupt edges; the rest include any triangles that they
+// overhang.
+vector<Index> VectorMesh::repaint(const vector<Index>& members,
+                                  const vector<Index>& layerOf,
+                                  const vector<char>& needed,
+                                  const Locator& locate,
+                                  size_t& skirted) const
+{
+  vector<Index> start;
+  unordered_map<Index,double> distance;
+  for(Index i : members) {
+    const Triangle& t=triangles[i];
+    bool any=false;
+    for(int k=0; k < 3; ++k) {
+      const Neighbor& N=neighbors[3*(size_t) i+k];
+      if(N.triangle != none && N.smooth && !triangles[N.triangle].hidden)
+        continue;
+      if(N.triangle == none && exterior(i,k,locate)) continue;
+      if(!nearVisible(i,edge(i,k),0.5*scene.overlap)) continue;
+      any=true;
+      distance[corners[t.c[k]].vertex]=0.0;
+      distance[corners[t.c[(k+1)%3]].vertex]=0.0;
+    }
+    if(any) start.push_back(i);
+  }
+  Index current=layerOf[members[0]];
+  vector<Index> result=
+    nearby(start,distance,2.0*scene.overlap,
+           [&](Index i) {return layerOf[i] == current;});
+  unordered_map<Index,char> found;
+  for(Index i : result) found[i]=1;
+  for(Index i : members)
+    if(needed[i] && !found.count(i)) {
+      found[i]=1;
+      result.push_back(i);
+    }
+  skirted=result.size();
+  const double overlap=scene.overlap;
+  const Grid& grid=locate.grid;
+  for(size_t s=0; s < skirted; ++s) {
+    Index i=result[s];
+    for(int k=0; k < 3; ++k) {
+      if(!abrupt(i,k)) continue;
+      Polygon e=edge(i,k);
+      size_t X0=grid.X(std::max(std::min(e[0].x,e[1].x)-overlap,grid.x0));
+      size_t X1=grid.X(std::max(e[0].x,e[1].x)+overlap);
+      size_t Y0=grid.Y(std::max(std::min(e[0].y,e[1].y)-overlap,grid.y0));
+      size_t Y1=grid.Y(std::max(e[0].y,e[1].y)+overlap);
+      for(size_t x=X0; x <= X1; ++x)
+        for(size_t y=Y0; y <= Y1; ++y)
+          for(Index j : grid.cells[grid.nx*y+x])
+            if(layerOf[j] == current && !found.count(j) &&
+               nearVisible(j,e,overlap)) {
+              found[j]=1;
+              result.push_back(j);
+            }
+    }
+  }
+  return result;
+}
+
+// Construct the layer with index current from the given triangles, of which
+// only some need to be painted, marking as needed any triangles that must
+// subsequently be painted.
+void VectorMesh::output(VectorLayer& layer, const vector<Index>& members,
+                        const vector<Index>& painted, size_t skirted,
+                        const vector<Index>& layerOf, Index current,
+                        vector<char>& needed) const
+{
+  layer.opacity=opacity(triangles[members[0]]);
+  const double overlap=scene.overlap;
+  LayerBuilder builder; // Determines the outline of the entire layer
+  LayerBuilder part;    // The triangles that need to be painted
+  bool all=layer.opacity < 1.0;
+
+  // The edges where the color of the surface changes abruptly
+  unordered_map<Key,char,KeyHash> edges;
+  if(!all)
+    for(size_t s=0; s < painted.size(); ++s) {
+      Index i=painted[s];
+      addVisible(part,i);
+      if(s >= skirted) continue;
+      const Triangle& t=triangles[i];
+      for(int k=0; k < 3; ++k)
+        if(abrupt(i,k))
+          edges[pairKey(corners[t.c[k]].vertex,
+                        corners[t.c[(k+1)%3]].vertex)]=1;
+    }
+
+  // The distance (at most) to this layer of vertices that lie beyond a seam,
+  // where the layer meets either a subsequent layer or a hidden triangle
+  unordered_map<Index,double> distance;
+  vector<Index> beyond; // Triangles on the other side of the seam
+
+  // Can this layer be extended underneath triangle i?
+  auto extensible=[&](Index i) {
+    return layerOf[i] != current && opacity(triangles[i]) >= 1.0 &&
+    (triangles[i].hidden || layerOf[i] > current);
+  };
+
+  for(Index i : members) {
+    addVisible(builder,i);
+    if(layer.opacity < 1.0) continue;
+    const Triangle& t=triangles[i];
+    for(int k=0; k < 3; ++k) {
+      Index N=neighbors[3*(size_t) i+k].triangle;
+      if(N != none && extensible(N) &&
+         nearVisible(i,edge(i,k),0.5*overlap)) {
+        distance[corners[t.c[k]].vertex]=0.0;
+        distance[corners[t.c[(k+1)%3]].vertex]=0.0;
+        beyond.push_back(N);
+      }
+    }
+  }
+
+  // Extend this layer underneath the triangles near the seam.
+  vector<Index> extension=nearby(beyond,distance,overlap,extensible);
+  vector<Polygon> uncovered,R;
+  vector<Index> P;
+  vector<Vec3> c;
+  for(Index i : extension) {
+    const Triangle& t=triangles[i];
+    bool ccw=this->ccw(t);
+    int order[3];
+    double d[3];
+    for(int k=0; k < 3; ++k) {
+      order[k]=ccw ? k : 2-k;
+      auto q=distance.find(corners[t.c[order[k]]].vertex);
+      d[k]=q == distance.end() ? overlap : q->second;
+    }
+
+    Polygon q;
+    vector<Key> keys;
+    c.clear();
+    // The color of this layer near vertex k: if the color of the surface isn't
+    // continuous across the seam, extend that of the layer.
+    auto shade=[&](int k) {
+      auto p=builder.nodeIndex.find(Key(corners[t.c[order[k]]].vertex,none));
+      return p != builder.nodeIndex.end() ? builder.nodes[p->second].color :
+      color(t,order[k]);
+    };
+    // Add the point where the extension ends on the edge from k to l.
+    auto end=[&](int k, int l) {
+      Index v=corners[t.c[order[k]]].vertex;
+      Index w=corners[t.c[order[l]]].vertex;
+      double f=std::min((overlap-d[k])/(d[l]-d[k]),1.0);
+      q.push_back(interp(vertices[v].z,vertices[w].z,f));
+      keys.push_back(f < 1.0 ? Key(v,w) : Key(w,none));
+      c.push_back(interp(shade(k),shade(l),f));
+    };
+    for(int k=0; k < 3; ++k) {
+      int l=(k+1)%3;
+      if(d[k] < overlap) {
+        q.push_back(point(t,order[k]).z);
+        keys.push_back(Key(corners[t.c[order[k]]].vertex,none));
+        c.push_back(shade(k));
+        if(d[l] >= overlap) end(k,l);
+      } else if(d[l] < overlap) end(l,k);
+    }
+    if(q.size() < 3) continue;
+
+    if(t.hidden) {
+      // Will the extension be completely covered by subsequent layers?
+      uncovered.assign(1,q);
+      for(Index j : covers[i]) {
+        if(layerOf[j] == none || layerOf[j] <= current) continue;
+        Vec2 B[3];
+        for(int k=0; k < 3; ++k) B[k]=point(triangles[j],k).z;
+        R.clear();
+        for(const Polygon& u : uncovered) subtract(u,B,R);
+        uncovered.swap(R);
+        if(uncovered.empty()) break;
+      }
+      bool covered=true;
+      for(const Polygon& u : uncovered)
+        if(!thin(u,0.5*scene.outlineTolerance)) covered=false;
+      if(!covered) continue;
+      for(Index j : covers[i])
+        if(layerOf[j] != none && layerOf[j] > current) needed[j]=1;
+    } else needed[i]=1;
+
+    P.clear();
+    for(size_t k=0; k < q.size(); ++k)
+      P.push_back(builder.node(keys[k],q[k],c[k]));
+    builder.add(P,c);
+    if(!all) {
+      P.clear();
+      for(size_t k=0; k < q.size(); ++k)
+        P.push_back(part.node(keys[k],q[k],c[k]));
+      part.add(P,c);
+    }
+  }
+
+  if(all) {
+    builder.skirt(layer,scene.overlap);
+    builder.mesh(layer);
+  } else {
+    // Elsewhere, the base layer already provides the correct color.
+    part.retain(edges);
+    part.skirt(layer,scene.overlap);
+    part.mesh(layer);
+  }
+  builder.outline(layer,0.1*scene.outlineTolerance);
+}
+
+// Determine whether a dot is visible, and the layer upon which it should be
+// painted.
+void VectorMesh::dots(Strokes& result, const vector<size_t>& layer,
+                      const Grid& grid, const VectorCurve& dot) const
+{
+  const double *M=scene.modelview;
+  const Vec3& v=dot.P[0];
+  Vertex V=project(Vec3(M[0]*v.x+M[1]*v.y+M[2]*v.z+M[3],
+                        M[4]*v.x+M[5]*v.y+M[6]*v.z+M[7],
+                        M[8]*v.x+M[9]*v.y+M[10]*v.z+M[11]));
+  double margin=4.0*scene.surfaceTolerance+0.5*dot.width;
+  size_t slot=result.size();
+  if(grid.contains(V.z))
+    for(Index i : grid.cell(V.z)) {
+      const Triangle& t=triangles[i];
+      bool opaque=opacity(t) >= 1.0;
+      if(!opaque && (layer[i] == 0 || layer[i] >= slot)) continue;
+      Point q[3]={point(t,0),point(t,1),point(t,2)};
+      double A=cross(q[0].z,q[1].z,V.z);
+      double B=cross(q[1].z,q[2].z,V.z);
+      double C=cross(q[2].z,q[0].z,V.z);
+      if(!((A >= 0.0 && B >= 0.0 && C >= 0.0) ||
+           (A <= 0.0 && B <= 0.0 && C <= 0.0))) continue;
+      Plane plane(q[0],q[1],q[2]);
+      double scale=vertices[corners[t.c[0]].vertex].depthscale;
+      double slope=length(plane.gradient)*scale;
+      if(scale*(plane(V.z)-V.depth) <= margin*sqrt(1.0+slope*slope)) continue;
+      if(opaque) return;
+      slot=layer[i];
+    }
+  VectorStroke S;
+  S.P.push_back(V.z);
+  S.cyclic=false;
+  S.style=dot.style;
+  result[slot-1].push_back(S);
+}
+
+// Determine which portions of the curves are visible, and the layer upon which
+// each is to be painted. The argument layer specifies the index of the
+// transparent layer (if any) that contains each triangle.
+void VectorMesh::strokes(Strokes& result, const vector<size_t>& layer) const
+{
+  const size_t last=result.size()-1;
+  const size_t invisible=SIZE_MAX;
+  // Disregard intervals shorter than this, in bp.
+  const double shortest=0.25;
+
+  Grid grid(boxes());
+
+  struct Run {
+    double a,b;    // Parameters
+    double length;
+    size_t layer;
+  };
+  unordered_map<Key,vector<size_t>,KeyHash> previous;
+
+  for(size_t index=0; index < scene.curves.size(); ++index) {
+    const VectorCurve& curve=scene.curves[index];
+    size_t n=curve.P.size()/3;
+    if(n == 0) {
+      if(!curve.P.empty()) dots(result,layer,grid,curve);
+      continue;
+    }
+    const double *M=scene.modelview;
+    vector<Vec3> P;
+    for(const Vec3& v : curve.P)
+      P.push_back(Vec3(M[0]*v.x+M[1]*v.y+M[2]*v.z+M[3],
+                       M[4]*v.x+M[5]*v.y+M[6]*v.z+M[7],
+                       M[8]*v.x+M[9]*v.y+M[10]*v.z+M[11]));
+
+    // Abutting patches share mesh lines, which should be painted only once.
+    double tolerance=64.0*fuzz;
+    auto round=[&](double x) {
+      return (uint64_t) (int64_t) floor(x/(16.0*tolerance)+0.5);
+    };
+    Vec3 middle=n % 2 ? bezier(P[3*(n/2)],P[3*(n/2)+1],P[3*(n/2)+2],
+                               P[3*(n/2)+3],0.5) : P[3*(n/2)];
+    vector<size_t>& Q=previous[Key(round(middle.x),round(middle.y),
+                                   round(middle.z))];
+    bool redundant=false;
+    for(size_t q : Q) {
+      const VectorCurve& C=scene.curves[q];
+      if(C.style != curve.style || C.cyclic != curve.cyclic ||
+         C.P.size() != P.size()) continue;
+      bool same=true,opposite=true;
+      for(size_t k=0; k < P.size(); ++k) {
+        const Vec3& v=curve.P[k];
+        if(length(C.P[k]-v) > tolerance) same=false;
+        if(length(C.P[P.size()-1-k]-v) > tolerance) opposite=false;
+      }
+      if(same || opposite) redundant=true;
+    }
+    if(redundant) continue;
+    Q.push_back(index);
+
+    vector<Run> runs;
+    auto append=[&](double a, double b, double length, size_t layer) {
+      if(!runs.empty() && runs.back().layer == layer) {
+        runs.back().b=b;
+        runs.back().length += length;
+      } else {
+        Run r={a,b,length,layer};
+        runs.push_back(r);
+      }
+    };
+
+    // A curve is hidden by a triangle that lies at least this far in front of
+    // it, as measured, in bp, along the normal to the triangle.
+    double margin=4.0*scene.surfaceTolerance+0.5*curve.width;
+
+    vector<Index> candidates;
+    struct Interval {
+      double a,b;
+      size_t layer; // invisible if the triangle is opaque
+    };
+    vector<Interval> intervals;
+    vector<double> breaks;
+
+    for(size_t i=0; i < n; ++i) {
+      const Vec3 *p=&P[3*i];
+      double scale=std::max(project(p[0]).scale,project(p[3]).scale);
+      double bend=scale*std::max(length(p[0]-2.0*p[1]+p[2]),
+                                 length(p[1]-2.0*p[2]+p[3]));
+      size_t m=(size_t) std::min(std::max(ceil(sqrt(0.75*bend/
+                                     (0.5*scene.surfaceTolerance))),1.0),
+                                 1000.0);
+      Vertex A=project(p[0]);
+      for(size_t j=0; j < m; ++j) {
+        double t0=i+(double) j/m;
+        double t1=i+(double) (j+1)/m;
+        Vertex B=project(bezier(p[0],p[1],p[2],p[3],(double) (j+1)/m));
+        Vec2 d=B.z-A.z;
+        double L=length(d);
+
+        // Find the triangles that this segment meets.
+        candidates.clear();
+        double x0=std::min(A.z.x,B.z.x);
+        double y0=std::min(A.z.y,B.z.y);
+        double x1=std::max(A.z.x,B.z.x);
+        double y1=std::max(A.z.y,B.z.y);
+        if(grid.nx > 0 && x0 <= grid.x1 && x1 >= grid.x0 &&
+           y0 <= grid.y1 && y1 >= grid.y0) {
+          size_t X1=grid.X(x1);
+          size_t Y1=grid.Y(y1);
+          for(size_t x=grid.X(std::max(x0,grid.x0)); x <= X1; ++x)
+            for(size_t y=grid.Y(std::max(y0,grid.y0)); y <= Y1; ++y)
+              for(Index k : grid.cells[grid.nx*y+x]) {
+                const Grid::Box& b=grid.box[k];
+                if(b.x0 <= x1 && b.x1 >= x0 && b.y0 <= y1 && b.y1 >= y0)
+                  candidates.push_back(k);
+              }
+          std::sort(candidates.begin(),candidates.end());
+          candidates.erase(std::unique(candidates.begin(),candidates.end()),
+                           candidates.end());
+        }
+
+        // Find the portion of the segment that each triangle obscures.
+        intervals.clear();
+        breaks.assign(1,0.0);
+        for(Index k : candidates) {
+          const Triangle& t=triangles[k];
+          size_t slot=opacity(t) >= 1.0 ? invisible : layer[k];
+          if(slot == 0) continue;
+          Point q[3]={point(t,0),point(t,1),point(t,2)};
+          double s=cross(q[0].z,q[1].z,q[2].z) >= 0.0 ? 1.0 : -1.0;
+          double a=0.0,b=1.0;
+          auto restrict=[&](double f, double g) {
+            // Restrict to where the function that is f at 0 and g at 1 is
+            // positive.
+            if(f <= 0.0 && g <= 0.0) b=-1.0;
+            else if(f < 0.0) a=std::max(a,f/(f-g));
+            else if(g < 0.0) b=std::min(b,f/(f-g));
+          };
+          for(int l=0; l < 3; ++l) {
+            const Vec2& u=q[l].z;
+            const Vec2& v=q[(l+1)%3].z;
+            // Close any gaps due to roundoff error.
+            double e=1.0e-6*length(v-u);
+            restrict(s*cross(u,v,A.z)+e,s*cross(u,v,B.z)+e);
+          }
+          if(a > b) continue;
+          Plane plane(q[0],q[1],q[2]);
+          double depthscale=vertices[corners[t.c[0]].vertex].depthscale;
+          double slope=length(plane.gradient)*depthscale;
+          double cosine=1.0/sqrt(1.0+slope*slope);
+          double f=depthscale*cosine;
+          restrict(f*(plane(A.z)-A.depth)-margin,f*(plane(B.z)-B.depth)-margin);
+          if(a > b) continue;
+          Interval I={a,b,slot};
+          intervals.push_back(I);
+          breaks.push_back(a);
+          breaks.push_back(b);
+        }
+        breaks.push_back(1.0);
+        std::sort(breaks.begin(),breaks.end());
+        for(size_t k=1; k < breaks.size(); ++k) {
+          double a=breaks[k-1];
+          double b=breaks[k];
+          if(b-a < 1.0e-9) continue;
+          double c=0.5*(a+b);
+          size_t slot=last+1;
+          for(const Interval& I : intervals) {
+            if(c < I.a || c > I.b) continue;
+            if(I.layer == invisible) {
+              slot=invisible;
+              break;
+            }
+            slot=std::min(slot,I.layer);
+          }
+          if(slot != invisible) --slot; // Paint on top of the preceding layer.
+          append(interp(t0,t1,a),interp(t0,t1,b),(b-a)*L,slot);
+        }
+        A=B;
+      }
+    }
+
+    // Disregard curves that are reduced to a point, such as a mesh line at the
+    // pole of a sphere.
+    double total=0.0;
+    for(const Run& r : runs) total += r.length;
+    if(total == 0.0) continue;
+
+    // Remove short runs.
+    if(runs.size() > 1) {
+      vector<Run> R;
+      R.swap(runs);
+      double carry=0.0;   // Total length of the runs that have been removed
+      double start=R[0].a;
+      for(const Run& r : R) {
+        if(r.length < shortest) {
+          if(runs.empty()) carry += r.length;
+          else append(r.a,r.b,r.length,runs.back().layer);
+        } else if(runs.empty()) append(start,r.b,carry+r.length,r.layer);
+        else append(r.a,r.b,r.length,r.layer);
+      }
+    }
+
+    // Leave room for the line cap where a curve disappears behind a surface.
+    for(size_t k=0; k < runs.size(); ++k) {
+      Run& r=runs[k];
+      if(r.layer == invisible || r.length == 0.0) continue;
+      double trim=std::min(0.5*curve.cap/r.length,0.25)*(r.b-r.a);
+      if(k+1 < runs.size() && runs[k+1].layer == invisible) r.b -= trim;
+      if(k > 0 && runs[k-1].layer == invisible) r.a += trim;
+    }
+
+    // Join the ends of a closed curve.
+    bool whole=runs.size() == 1;
+    double offset=n;
+    if(curve.cyclic && runs.size() > 1 &&
+       runs[0].layer == runs.back().layer) {
+      runs.back().b=offset+runs[0].b;
+      runs.erase(runs.begin());
+    }
+
+    for(const Run& r : runs) {
+      if(r.layer == invisible || r.b <= r.a) continue;
+      VectorStroke S;
+      S.style=curve.style;
+      S.cyclic=curve.cyclic && whole;
+      // Approximate the projection of each piece by a cubic.
+      size_t pieces=scene.infinity ? 1 : 4;
+      size_t k=(size_t) (r.a*pieces);
+      double a=r.a;
+      while(a < r.b-1.0e-9) {
+        ++k;
+        double b=std::min((double) k/pieces,r.b);
+        if(b <= a+1.0e-9 && b < r.b) continue;
+        size_t i=std::min((size_t) floor(0.5*(a+b)),2*n-1);
+        const Vec3 *p=&P[3*(i % n)];
+        double h=b-a;
+        Vec2 z[2],D[2];
+        for(int e=0; e < 2; ++e) {
+          double t=clamp01((e ? b : a)-i);
+          Vec3 v=bezier(p[0],p[1],p[2],p[3],t);
+          Vec3 d=h*bezierP(p[0],p[1],p[2],p[3],t);
+          z[e]=project(v).z;
+          // Differentiate the projection.
+          double size=length(d);
+          if(size > 0.0) {
+            double f=scene.infinity ? 1.0 : 1.0e-4*length(v)/size;
+            D[e]=(0.5/f)*(project(v+f*d).z-project(v-f*d).z);
+          }
+        }
+        if(S.P.empty()) S.P.push_back(z[0]);
+        S.P.push_back(z[0]+D[0]);
+        S.P.push_back(z[1]-D[1]);
+        S.P.push_back(z[1]);
+        a=b;
+      }
+      if(S.P.size() > 1)
+        result[std::min(r.layer,last)].push_back(S);
+    }
+  }
+}
+
+void VectorMesh::construct(vector<VectorLayer>& L, const VectorLayer *coarse)
+{
+  tessellate();
+  cutIntersections();
+  for(Triangle& t : triangles) t.group=t.level=none;
+  findRegions();
+  compareDepths();
+  discardNoise();
+  if(findGroups()) {
+    findRegions();
+    overlaps.clear();
+    compareDepths();
+    discardNoise();
+    findLevels();
+  }
+  removeHidden();
+  findRegions();
+  layers(L,coarse);
+}
+
+vector<VectorLayer> VectorScene::layers() const
+{
+  vector<VectorLayer> L;
+  if(patches.empty() && curves.empty()) return L;
+
+  // Some renderers omit an occasional row of pixels from a triangle, so begin
+  // with a rough approximation of the opaque surfaces.
+  VectorScene rough(*this);
+  rough.curves.clear();
+  rough.outlineTolerance *= 10.0;
+  rough.surfaceTolerance *= 6.0;
+  rough.colorTolerance *= 5.0;
+  rough.overlap=0.0;
+  vector<VectorLayer> C;
+  VectorMesh(rough).construct(C,NULL);
+  VectorLayer coarse;
+  if(!C.empty()) coarse=C[0];
+
+  VectorMesh(*this).construct(L,&coarse);
+  return L;
+}
+
+} // namespace camp

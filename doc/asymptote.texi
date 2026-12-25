@@ -9723,9 +9723,13 @@ importv3d("file.v3d");
 @end verbatim
 
 @item Project the scene to a two-dimensional vector (@acronym{EPS} or
-@acronym{PDF}) format with @code{render=0}. Only limited support for
-hidden surface removal, lighting, and transparency is available with
-this approach (@pxref{PostScript3D}).
+@acronym{PDF}) format with @code{render=0}. Surfaces are converted to
+smoothly shaded, resolution-independent triangle meshes, with
+hidden surface removal, lighting, and (for @acronym{PDF} output)
+transparency. Paths and dots are hidden by any surfaces in front of them, but
+labels and arrows are not. Since @code{PostScript} cannot shade opacity,
+a surface with vertex-dependent opacities is drawn with their mean
+(@pxref{PostScript3D}).
 
 @end enumerate
 
@@ -10271,13 +10275,11 @@ subdirectory) @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/cube.
 
 @anchor{PostScript3D}
 @cindex 3D @code{PostScript}
-Limited support for projected vector graphics (effectively three-dimensional
+Support for projected vector graphics (effectively three-dimensional
 nonrendered @code{PostScript}) is available with the setting
-@code{render=0}. This currently only works for piecewise planar
-surfaces, such as those produced by the parametric @code{surface}
-routines in the @code{graph3} module. Surfaces produced by the
-@code{solids} module will also be properly rendered if the parameter
-@code{nslices} is sufficiently large.
+@code{render=0}. Intersecting and self-overlapping surfaces are supported,
+but surfaces specified directly as groups of triangles are only sorted by
+depth.
 
 @cindex hidden surface removal
 @cindex @code{face}

@@ -1570,7 +1570,8 @@ surface implicitsurface(real f(triple) = null, real ff(real,real,real) = null,
   gridwithzeros grid = gridwithzeros(nx, ny, nz, f, a, b, maxdepth=maxdepth,
                                      usetriangles=usetriangles);
   patch[] patches = grid.draw();
-  if (overlapedges) {
+  // Vector graphics output compensates for this artifact itself.
+  if (overlapedges && is3D()) {
     for (int i = 0; i < patches.length; ++i) {
       triple center = (patches[i].triangular ?
                        patches[i].point(1/3, 1/3) : patches[i].point(1/2,1/2));

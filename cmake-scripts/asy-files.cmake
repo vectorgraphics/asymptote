@@ -7,7 +7,7 @@ set(ASYMPTOTE_INCLUDES ${ASY_INCLUDE_DIR})
 set(CAMP_BUILD_FILES
         camperror path bound drawpath drawlabel picture psfile texfile util
         guide flatguide knot drawfill path3 drawpath3 drawsurface
-        beziercurve bezierpatch pen pipestream
+        beziercurve bezierpatch pen pipestream vectorsurface
 )
 
 set(RUNTIME_BUILD_FILES
