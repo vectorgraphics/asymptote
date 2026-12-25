@@ -11,6 +11,7 @@ triple   => primTriple()
 path     => primPath()
 path3     => primPath3()
 picture* => primPicture()
+picturearray* => pictureArray()
 Intarray*  => IntArray()
 Intarray2*  => IntArray2()
 realarray* => realArray()
@@ -66,6 +67,7 @@ typedef array patharray;
 typedef array path3array;
 typedef array penarray;
 typedef array penarray2;
+typedef array picturearray;
 
 typedef callable callablePen;
 
@@ -83,6 +85,7 @@ using types::pathArray;
 using types::path3Array;
 using types::penArray;
 using types::penArray2;
+using types::pictureArray;
 
 static transform ZeroTransform=transform(0.0,0.0,0.0,0.0,0.0,0.0);
 
@@ -114,6 +117,17 @@ function *jsTransform()
 function *penFunction()
 {
   return new function(primPen(),primInt(),primInt());
+}
+
+static path polygon(const std::vector<Vec2>& p)
+{
+  size_t N=p.size();
+  mem::vector<solvedKnot> nodes(N);
+  for(size_t i=0; i < N; ++i) {
+    nodes[i].pre=nodes[i].point=nodes[i].post=pair(p[i].x,p[i].y);
+    nodes[i].straight=true;
+  }
+  return path(nodes,(Int) N,true);
 }
 
 static Vec3 rgbColor(pen p)
@@ -271,12 +285,14 @@ void tensorshade(picture *f, patharray *g, bool stroke=false,
 // Each material is specified by the pens {diffuse,emissive,specular}, the
 // parameters {opacity,shininess,metallic,fresnel0,lightOn}, and an index into
 // the sets of lights.
+// The array matrices contains the modelview and projection matrices.
 void _drawpatches(picture *f, triplearray3 *P, penarray2 *colors,
                   Intarray *material, Intarray *surface,
                   penarray2 *pens, realarray2 *parameters, Intarray *light,
                   triplearray2 *lightposition, realarray3 *lightcolor,
                   path3array *curves, penarray *curvepens,
-                  realarray2 *modelview, realarray2 *projection,
+                  picturearray *figures, triplearray2 *figureplanes,
+                  penarray *figurepens, realarray3 *matrices,
                   bool infinity, transform t=identity)
 {
   VectorScene scene;
@@ -374,11 +390,31 @@ void _drawpatches(picture *f, triplearray3 *P, penarray2 *colors,
     scene.curves.push_back(c);
   }
 
+  size_t nfigures=checkArrays(figures,figureplanes);
+  checkEqual(nfigures,checkArray(figurepens));
+  for(size_t i=0; i < nfigures; ++i) {
+    bbox b=read<picture *>(figures,i)->bounds();
+    array *plane=read<array *>(figureplanes,i);
+    pen p=read<pen>(figurepens,i);
+    if(checkArray(plane) != 3) error(mismatch);
+    VectorFigure F;
+    F.min=Vec2(b.left,b.bottom);
+    F.max=Vec2(b.right,b.top);
+    for(size_t j=0; j < 3; ++j) {
+      triple v=read<triple>(plane,j);
+      F.plane[j]=Vec3(v.getx(),v.gety(),v.getz());
+    }
+    F.width=p.width();
+    F.once=p.opacity() < 1.0;
+    scene.figures.push_back(F);
+  }
+
+  if(checkArray(matrices) != 2) error(mismatch);
   real *M;
-  copyArray2C(M,modelview,true,4);
+  copyArray2C(M,read<array *>(matrices,0),true,4);
   std::copy(M,M+16,scene.modelview);
   delete[] M;
-  copyArray2C(M,projection,true,4);
+  copyArray2C(M,read<array *>(matrices,1),true,4);
   std::copy(M,M+16,scene.projection);
   delete[] M;
   scene.infinity=infinity;
@@ -390,15 +426,7 @@ void _drawpatches(picture *f, triplearray3 *P, penarray2 *colors,
   for(const VectorLayer& L : layers) {
     if(!L.vertices.empty()) {
       array *g=new array(0);
-      for(const std::vector<Vec2>& p : L.outline) {
-        size_t N=p.size();
-        mem::vector<solvedKnot> nodes(N);
-        for(size_t i=0; i < N; ++i) {
-          nodes[i].pre=nodes[i].point=nodes[i].post=pair(p[i].x,p[i].y);
-          nodes[i].straight=true;
-        }
-        g->push(path(nodes,(Int) N,true));
-      }
+      for(const std::vector<Vec2>& p : L.outline) g->push(polygon(p));
       size_t N=L.vertices.size();
       array *p=new array(N);
       array *z=new array(N);
@@ -416,7 +444,7 @@ void _drawpatches(picture *f, triplearray3 *P, penarray2 *colors,
       }
       D->add(new drawGouraudShade(*g,false,fillrule,*p,*z,*edges));
     }
-    if(!D->empty() && !L.strokes.empty()) {
+    if(!D->empty() && !(L.strokes.empty() && L.fragments.empty())) {
       f->append(D);
       D=new drawLayers();
     }
@@ -433,6 +461,20 @@ void _drawpatches(picture *f, triplearray3 *P, penarray2 *colors,
         nodes[i].straight=false;
       }
       f->append(new drawPath(path(nodes,(Int) M,S.cyclic),styles[S.style]));
+    }
+    for(const VectorFragment& F : L.fragments) {
+      picture *g=read<picture *>(figures,F.figure);
+      if(!F.whole) {
+        array *clip=new array(0);
+        for(const std::vector<Vec2>& p : F.clip) clip->push(polygon(p));
+        picture *h=new picture();
+        h->add(*g);
+        drawClipBegin *begin=new drawClipBegin(*clip,false,pen(ZEROWINDING),
+                                               true);
+        h->enclose(begin,new drawClipEnd(true,begin));
+        g=h;
+      }
+      f->add(*g);
     }
   }
   if(!D->empty()) f->append(D);

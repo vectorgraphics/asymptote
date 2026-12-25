@@ -478,6 +478,153 @@ picture arrow2(arrowhead3 arrowhead=DefaultHead3,
   return pic;
 }
 
+// Return the time in segment i of g at which its projection is closest to z.
+private real nearesttime(path3 g, int i, pair z, projection P)
+{
+  static int n=8;
+  static real golden=0.5*(sqrt(5)-1);
+  real f(real t) {return abs(project(point(g,t),P)-z);}
+  real t=i;
+  real min=f(t);
+  for(int j=1; j <= n; ++j) {
+    real s=i+j/n;
+    real d=f(s);
+    if(d < min) {
+      min=d;
+      t=s;
+    }
+  }
+  real a=max(t-1/n,i);
+  real b=min(t+1/n,i+1);
+  while(b-a > 1e-7) {
+    real c=b-golden*(b-a);
+    real d=a+golden*(b-a);
+    if(f(c) < f(d)) b=d;
+    else a=c;
+  }
+  return 0.5*(a+b);
+}
+
+// Add to S, upon applying T to its projection, a path3 g with two-dimensional
+// arrowheads at the given positions. This corresponds to the routines
+// drawarrow and drawarrow2 for paths, except that surfaces in S obscure
+// whatever is behind them.
+private void addarrow(vectorscene S, transform T, arrowhead arrowhead,
+                      path3 g, pen p, real size, real angle, filltype filltype,
+                      position[] positions, bool[] forwards, margin margin,
+                      bool center, projection P)
+{
+  path h=T*project(g,P);
+  int n=length(g);
+  if(n <= 0) return;
+  // The projection may have more segments than g.
+  int m=quotient(length(h),n);
+
+  // Return the time on g corresponding to arclength l along h.
+  real time(real l) {
+    real t=arctime(h,l);
+    return nearesttime(g,min(floor(t/m),n-1),inverse(T)*point(h,t),P);
+  }
+
+  marginT M=margin(h,p);
+  path H=M.g;
+  int L=length(H);
+  real length=arclength(H);
+  bool both=positions.length > 1;
+
+  if(size == 0) size=arrowhead.size(p);
+  size=min((both ? arrow2sizelimit : arrowsizelimit)*length,size);
+
+  // Omit the portion of the path (in terms of arclength along H) under each
+  // arrowhead.
+  real[] begin={0};
+  real[] end;
+
+  for(int i=0; i < positions.length; ++i) {
+    bool forwards=forwards[i];
+    path r=forwards ? H : reverse(H);
+    real position=both ? L : position(positions[i],size,path3(h),center);
+    if(!both && !forwards) position=L-position;
+    real l=arclength(subpath(r,0,position));
+    real size=both ? size : min(arrowsizelimit*l,size);
+    if(size <= 0) continue;
+    path head=arrowhead.head(r,position,p,size,angle);
+    bool endpoint=position > L-sqrtEpsilon;
+    real tip=forwards ? l : length-l;
+    real base=forwards ? tip-size : tip+size;
+
+    if(cyclic(head) && (both || filltype == NoFill || endpoint)) {
+      begin.push(max(tip,base));
+      end.push(min(tip,base));
+    }
+
+    frame f;
+    filltype.fill(f,head,p+solid);
+    if(size(f) == 0) continue;
+
+    // The arrowhead lies in the plane that contains the end of the path and
+    // is otherwise as close as possible to facing the viewer.
+    triple v=point(g,time(M.begin+tip));
+    triple w=v-point(g,time(M.begin+base));
+    triple view=P.infinity ? P.normal : P.camera-v;
+    real scale=abs(w);
+    if(scale == 0) scale=sqrtEpsilon*abs(view);
+    view=unit(view);
+    w=unit(w);
+    triple u=cross(view,w);
+    if(abs(u) < 0.001) {
+      w=perp(view);
+      u=cross(view,w);
+    }
+    S.add(f,new triple[] {v,v-scale*w,v+scale*unit(u)},p);
+  }
+
+  begin=sort(begin);
+  end.push(length);
+  end=sort(end);
+  for(int i=0; i < begin.length; ++i)
+    if(end[i] > begin[i])
+      S.add(subpath(g,time(M.begin+begin[i]),time(M.begin+end[i])),p);
+}
+
+private void add2D(picture pic, arrowhead3 arrowhead, real size, real angle,
+                   filltype filltype, position[] positions, bool[] forwards,
+                   material arrowheadpen, path3 g, material p, margin3 margin,
+                   bool center=false)
+{
+  if(is3D()) return;
+  pic.add(new void(frame f, transform3 t, picture pic, projection P) {
+      if(pic != null) {
+        pen q=(pen) p;
+        path3 G=t*g;
+        marginT3 m=margin(G,q);
+        margin margin=TrueMargin(m.begin,m.end);
+        arrowhead arrowhead=arrowhead.arrowhead2;
+        filltype filltype=filltype == null ?
+          arrowhead.defaultfilltype((pen) arrowheadpen) : filltype;
+        path g=project(G,P);
+        picture arrow=positions.length > 1 ?
+          arrow2(arrowhead,g,q,size,angle,filltype,margin) :
+          arrow(arrowhead,g,q,size,angle,filltype,positions[0],forwards[0],
+                margin,center);
+        vectorscene S=vectorscene(pic,P);
+        S.adders.push(new void(transform T) {
+            addarrow(S,T,arrowhead,G,q,size,angle,filltype,positions,forwards,
+                     margin,center,P);
+          });
+        // Any surfaces determine which portion of this arrow is visible.
+        for(node n : arrow.nodes) {
+          drawerBound d=n.d;
+          n.d=new void(frame f, transform t, transform T, pair lb, pair rt) {
+            if(S.nsurfaces == 0)
+              d(f,t,T,lb,rt);
+          };
+        }
+        add(pic,arrow);
+      }
+    },true);
+}
+
 void add(picture pic, arrowhead3 arrowhead, real size, real angle,
          filltype filltype, position position, material arrowheadpen,
          path3 g, material p, bool forwards=true, margin3 margin,
@@ -486,20 +633,8 @@ void add(picture pic, arrowhead3 arrowhead, real size, real angle,
 {
   add(pic,arrow(arrowhead,g,p,arrowheadpen,size,angle,filltype,position,
                 forwards,margin,center,light,arrowheadlight,render));
-  if(!is3D()) {
-    pic.add(new void(frame f, transform3 t, picture pic, projection P) {
-        if(pic != null) {
-          pen q=(pen) p;
-          path3 G=t*g;
-          marginT3 m=margin(G,q);
-          add(pic,arrow(arrowhead.arrowhead2,project(G,P),q,size,angle,
-                        filltype == null ?
-                        arrowhead.arrowhead2.defaultfilltype
-                        ((pen) arrowheadpen) : filltype,position,
-                        forwards,TrueMargin(m.begin,m.end),center));
-        }
-      },true);
-  }
+  add2D(pic,arrowhead,size,angle,filltype,new position[] {position},
+        new bool[] {forwards},arrowheadpen,g,p,margin,center);
 }
 
 void add2(picture pic, arrowhead3 arrowhead, real size, real angle,
@@ -509,20 +644,8 @@ void add2(picture pic, arrowhead3 arrowhead, real size, real angle,
 {
   add(pic,arrow2(arrowhead,g,p,arrowheadpen,size,angle,filltype,margin,light,
                  arrowheadlight,render));
-  if(!is3D()) {
-    pic.add(new void(frame f, transform3 t, picture pic, projection P) {
-        if(pic != null) {
-          pen q=(pen) p;
-          path3 G=t*g;
-          marginT3 m=margin(G,q);
-          add(pic,arrow2(arrowhead.arrowhead2,project(G,P),q,size,angle,
-                         filltype == null ?
-                         arrowhead.arrowhead2.defaultfilltype
-                         ((pen) arrowheadpen) : filltype,
-                         TrueMargin(m.begin,m.end)));
-        }
-      },true);
-  }
+  add2D(pic,arrowhead,size,angle,filltype,new position[] {EndPoint,BeginPoint},
+        new bool[] {true,false},arrowheadpen,g,p,margin);
 }
 
 void bar(picture pic, triple a, triple d, triple perp=O,

@@ -9726,8 +9726,8 @@ importv3d("file.v3d");
 @acronym{PDF}) format with @code{render=0}. Surfaces are converted to
 smoothly shaded, resolution-independent triangle meshes, with
 hidden surface removal, lighting, and (for @acronym{PDF} output)
-transparency. Paths and dots are hidden by any surfaces in front of them, but
-labels and arrows are not. Since @code{PostScript} cannot shade opacity,
+transparency. Paths, arrows, and dots are hidden by any surfaces in front of
+them, but labels are not. Since @code{PostScript} cannot shade opacity,
 a surface with vertex-dependent opacities is drawn with their mean
 (@pxref{PostScript3D}).
 

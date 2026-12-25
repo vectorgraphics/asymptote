@@ -228,6 +228,23 @@ struct Grid {
   const vector<Index>& cell(const Vec2& z) const {
     return cells[nx*Y(z.y)+X(z.x)];
   }
+  // Find, in increasing order, the boxes that meet the given one.
+  void find(vector<Index>& found, double X0, double Y0, double X1,
+            double Y1) const {
+    found.clear();
+    if(nx == 0 || X0 > x1 || X1 < x0 || Y0 > y1 || Y1 < y0) return;
+    size_t cx=X(X1);
+    size_t cy=Y(Y1);
+    for(size_t x=X(std::max(X0,x0)); x <= cx; ++x)
+      for(size_t y=Y(std::max(Y0,y0)); y <= cy; ++y)
+        for(Index k : cells[nx*y+x]) {
+          const Box& b=box[k];
+          if(b.x0 <= X1 && b.x1 >= X0 && b.y0 <= Y1 && b.y1 >= Y0)
+            found.push_back(k);
+        }
+    std::sort(found.begin(),found.end());
+    found.erase(std::unique(found.begin(),found.end()),found.end());
+  }
 };
 
 } // namespace
@@ -419,6 +436,7 @@ public:
   void strokes(Strokes& result, const vector<size_t>& layer) const;
   void dots(Strokes& result, const vector<size_t>& layer, const Grid& grid,
             const VectorCurve& dot) const;
+  void fragments(vector<VectorLayer>& L, const vector<size_t>& layer) const;
 
   struct Neighbor {
     Index triangle; // Adjacent triangle that lies on the same side, or none
@@ -2477,7 +2495,7 @@ void VectorMesh::layers(vector<VectorLayer>& L, const VectorLayer *coarse)
     output(L.back(),members[i],M,skirted,layerOf,i,needed);
   }
 
-  if(scene.curves.empty()) return;
+  if(scene.curves.empty() && scene.figures.empty()) return;
   // The index of the transparent layer containing each triangle
   vector<size_t> layer(n,0);
   for(size_t i=0; i < n; ++i)
@@ -2486,6 +2504,7 @@ void VectorMesh::layers(vector<VectorLayer>& L, const VectorLayer *coarse)
   Strokes result(L.size());
   strokes(result,layer);
   for(size_t i=0; i < L.size(); ++i) L[i].strokes.swap(result[i]);
+  fragments(L,layer);
 }
 
 // Remove superfluous vertices from a closed polygon.
@@ -3292,26 +3311,11 @@ void VectorMesh::strokes(Strokes& result, const vector<size_t>& layer) const
         double L=length(d);
 
         // Find the triangles that this segment meets.
-        candidates.clear();
         double x0=std::min(A.z.x,B.z.x);
         double y0=std::min(A.z.y,B.z.y);
         double x1=std::max(A.z.x,B.z.x);
         double y1=std::max(A.z.y,B.z.y);
-        if(grid.nx > 0 && x0 <= grid.x1 && x1 >= grid.x0 &&
-           y0 <= grid.y1 && y1 >= grid.y0) {
-          size_t X1=grid.X(x1);
-          size_t Y1=grid.Y(y1);
-          for(size_t x=grid.X(std::max(x0,grid.x0)); x <= X1; ++x)
-            for(size_t y=grid.Y(std::max(y0,grid.y0)); y <= Y1; ++y)
-              for(Index k : grid.cells[grid.nx*y+x]) {
-                const Grid::Box& b=grid.box[k];
-                if(b.x0 <= x1 && b.x1 >= x0 && b.y0 <= y1 && b.y1 >= y0)
-                  candidates.push_back(k);
-              }
-          std::sort(candidates.begin(),candidates.end());
-          candidates.erase(std::unique(candidates.begin(),candidates.end()),
-                           candidates.end());
-        }
+        grid.find(candidates,x0,y0,x1,y1);
 
         // Find the portion of the segment that each triangle obscures.
         intervals.clear();
@@ -3462,6 +3466,187 @@ void VectorMesh::strokes(Strokes& result, const vector<size_t>& layer) const
   }
 }
 
+// Split a convex polygon according to the sign of an affine function.
+template<class F>
+static void splitPolygon(const Polygon& P, F f, Polygon& positive,
+                         Polygon& negative)
+{
+  positive.clear();
+  negative.clear();
+  size_t n=P.size();
+  for(size_t i=0; i < n; ++i) {
+    const Vec2& p=P[i];
+    const Vec2& q=P[(i+1) % n];
+    double a=f(p);
+    double b=f(q);
+    if(a >= 0.0) positive.push_back(p);
+    if(a <= 0.0) negative.push_back(p);
+    if((a > 0.0 && b < 0.0) || (a < 0.0 && b > 0.0)) {
+      Vec2 z=interp(p,q,a/(a-b));
+      positive.push_back(z);
+      negative.push_back(z);
+    }
+  }
+}
+
+static double polygonArea(const Polygon& P)
+{
+  double sum=0.0;
+  for(size_t i=2; i < P.size(); ++i) sum += cross(P[0],P[i-1],P[i]);
+  return 0.5*fabs(sum);
+}
+
+// Determine which portions of the figures are visible, and the layers upon
+// which they are to be painted. The argument layer is as for strokes.
+void VectorMesh::fragments(vector<VectorLayer>& L,
+                           const vector<size_t>& layer) const
+{
+  if(scene.figures.empty()) return;
+  // Disregard polygons with a smaller area than this, in square bp.
+  const double smallest=1.0e-4;
+  // Enlarge triangles by this distance, in bp, to close any gaps.
+  const double enlarge=1.0e-4;
+
+  Grid grid(boxes());
+  vector<Index> candidates;
+  Polygon inside,outside,rest;
+
+  for(size_t index=0; index < scene.figures.size(); ++index) {
+    const VectorFigure& figure=scene.figures[index];
+    const double *M=scene.modelview;
+    Vertex V[3];
+    for(int k=0; k < 3; ++k) {
+      const Vec3& v=figure.plane[k];
+      V[k]=project(Vec3(M[0]*v.x+M[1]*v.y+M[2]*v.z+M[3],
+                        M[4]*v.x+M[5]*v.y+M[6]*v.z+M[7],
+                        M[8]*v.x+M[9]*v.y+M[10]*v.z+M[11]));
+    }
+    Plane plane(V[0],V[1],V[2]);
+    if(!std::isfinite(plane.gradient.x) || !std::isfinite(plane.gradient.y))
+      plane.gradient=Vec2();
+    double margin=4.0*scene.surfaceTolerance+0.5*figure.width;
+
+    // If the first two points lie on a surface, so does the figure.
+    Vec2 middle=0.5*(V[0].z+V[1].z);
+    if(grid.contains(middle)) {
+      double depth=plane(middle);
+      double closest=margin;
+      for(Index k : grid.cell(middle)) {
+        const Triangle& t=triangles[k];
+        Point q[3]={point(t,0),point(t,1),point(t,2)};
+        double A=cross(q[0].z,q[1].z,middle);
+        double B=cross(q[1].z,q[2].z,middle);
+        double C=cross(q[2].z,q[0].z,middle);
+        if(!((A >= 0.0 && B >= 0.0 && C >= 0.0) ||
+             (A <= 0.0 && B <= 0.0 && C <= 0.0))) continue;
+        Plane surface(q[0],q[1],q[2]);
+        double depthscale=vertices[corners[t.c[0]].vertex].depthscale;
+        double slope=length(surface.gradient)*depthscale;
+        double f=depthscale/sqrt(1.0+slope*slope);
+        double distance=std::max(fabs(f*(surface(V[0].z)-V[0].depth)),
+                                 fabs(f*(surface(V[1].z)-V[1].depth)));
+        if(!(distance < closest)) continue;
+        closest=distance;
+        plane.o=middle;
+        plane.depth=depth;
+        plane.gradient=surface.gradient;
+      }
+    }
+
+    const Vec2& m=figure.min;
+    const Vec2& M1=figure.max;
+    vector<Polygon> visible(1);
+    visible[0].push_back(m);
+    visible[0].push_back(Vec2(M1.x,m.y));
+    visible[0].push_back(M1);
+    visible[0].push_back(Vec2(m.x,M1.y));
+
+    // Remove whatever triangle k obscures; return true if there is any.
+    auto obscure=[&](Index k) {
+      const Triangle& t=triangles[k];
+      Point q[3]={point(t,0),point(t,1),point(t,2)};
+      double s=cross(q[0].z,q[1].z,q[2].z) >= 0.0 ? 1.0 : -1.0;
+      Plane front(q[0],q[1],q[2]);
+      double depthscale=vertices[corners[t.c[0]].vertex].depthscale;
+      Vec2 g=depthscale*front.gradient;
+      Vec2 h=depthscale*plane.gradient;
+      double G=1.0+dot(g,g);
+      double f=depthscale/sqrt(G);
+      // The margin allows a figure to lie on a surface. It doesn't apply to one
+      // that meets the surface at a right angle.
+      double cosine=(1.0+dot(g,h))/sqrt(G*(1.0+dot(h,h)));
+      double offset=margin*cosine*cosine;
+      auto side=[&](int l, const Vec2& z) {
+        if(l == 3) return f*(front(z)-plane(z))-offset;
+        const Vec2& u=q[l].z;
+        const Vec2& v=q[(l+1) % 3].z;
+        return s*cross(u,v,z)+enlarge*length(v-u);
+      };
+      bool obscured=false;
+      vector<Polygon> remaining;
+      for(const Polygon& P : visible) {
+        rest=P;
+        for(int l=0; l < 4 && !rest.empty(); ++l) {
+          splitPolygon(rest,[&](const Vec2& z) {return side(l,z);},inside,
+                       outside);
+          rest.swap(inside);
+        }
+        if(rest.size() < 3 || polygonArea(rest) == 0.0) {
+          remaining.push_back(P);
+          continue;
+        }
+        obscured=true;
+        rest=P;
+        for(int l=0; l < 4; ++l) {
+          splitPolygon(rest,[&](const Vec2& z) {return side(l,z);},inside,
+                       outside);
+          if(polygonArea(outside) > smallest) remaining.push_back(outside);
+          rest.swap(inside);
+        }
+      }
+      visible.swap(remaining);
+      return obscured;
+    };
+
+    grid.find(candidates,m.x,m.y,M1.x,M1.y);
+    bool whole=true;
+    vector<std::pair<size_t,Index> > transparent;
+    for(Index k : candidates) {
+      if(opacity(triangles[k]) < 1.0) {
+        if(layer[k] > 0) transparent.push_back(std::make_pair(layer[k],k));
+      } else if(obscure(k)) whole=false;
+      if(visible.empty()) break;
+    }
+
+    auto paint=[&](size_t slot) {
+      VectorFragment F;
+      F.figure=index;
+      F.whole=whole;
+      if(!whole) F.clip=visible;
+      L[slot].fragments.push_back(F);
+    };
+
+    // Paint the figure beneath each transparent layer that obscures part of it,
+    // and then repaint whatever is in front of that layer.
+    std::sort(transparent.begin(),transparent.end());
+    for(size_t i=0; i < transparent.size() && !visible.empty();) {
+      size_t slot=transparent[i].first;
+      vector<Polygon> before=visible;
+      bool obscured=false;
+      for(; i < transparent.size() && transparent[i].first == slot; ++i)
+        if(obscure(transparent[i].second)) obscured=true;
+      if(obscured) {
+        visible.swap(before);
+        paint(slot-1);
+        visible.swap(before);
+        if(figure.once) visible.clear();
+        whole=false;
+      }
+    }
+    if(!visible.empty()) paint(L.size()-1);
+  }
+}
+
 void VectorMesh::construct(vector<VectorLayer>& L, const VectorLayer *coarse)
 {
   tessellate();
@@ -3491,6 +3676,7 @@ vector<VectorLayer> VectorScene::layers() const
   // with a rough approximation of the opaque surfaces.
   VectorScene rough(*this);
   rough.curves.clear();
+  rough.figures.clear();
   rough.outlineTolerance *= 10.0;
   rough.surfaceTolerance *= 6.0;
   rough.colorTolerance *= 5.0;

@@ -66,6 +66,24 @@ struct VectorStroke {
   size_t style;
 };
 
+// A small planar drawing, such as an arrowhead, that surfaces may obscure
+struct VectorFigure {
+  Vec2 min,max;        // Bounding box of its image, in bp
+  Vec3 plane[3];       // Points, in world coordinates, that determine its
+                       // plane; the first two are the ends of its axis.
+  double width;        // Line width, in bp
+  bool once;           // Don't paint any part of this more than once.
+};
+
+// The visible portion of a figure
+struct VectorFragment {
+  size_t figure;       // Index of the figure
+  bool whole;          // Is the entire figure visible?
+  // Otherwise, clip it to these abutting polygons, which have the same
+  // orientation.
+  std::vector<std::vector<Vec2> > clip;
+};
+
 // A set of triangles that do not overlap each other when projected, to be
 // painted over the preceding layers.
 struct VectorLayer {
@@ -83,10 +101,13 @@ struct VectorLayer {
   std::vector<Vec3> colors;
   // Curves to be painted on top of this layer
   std::vector<VectorStroke> strokes;
+  // Figures to be painted on top of these curves
+  std::vector<VectorFragment> fragments;
 };
 
 struct VectorScene {
   std::vector<VectorCurve> curves;
+  std::vector<VectorFigure> figures;
   std::vector<VectorPatch> patches;
   std::vector<VectorMaterial> materials;
   std::vector<std::vector<VectorLight> > lights;

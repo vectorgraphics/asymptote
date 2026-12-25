@@ -1847,6 +1847,17 @@ struct vectorscene {
   path3[] curves;
   pen[] curvepens;
 
+  // Planar drawings, each with three points that determine its plane, the first
+  // two of which are the ends of its axis
+  frame[] figures;
+  triple[][] figureplanes;
+  pen[] figurepens;
+
+  // Functions that, given the transform to be applied to the projected scene,
+  // add whatever depends on its size
+  typedef void adder(transform);
+  adder[] adders;
+
   int nsurfaces;
 
   void add(surface s, int nu=1, int nv=1, material[] surfacepen,
@@ -1915,12 +1926,30 @@ struct vectorscene {
     curvepens.push(p);
   }
 
+  // Add a drawing f (in PostScript coordinates).
+  void add(frame f, triple[] plane, pen p) {
+    figures.push(f);
+    figureplanes.push(plane);
+    figurepens.push(p);
+  }
+
   void draw(transform t=identity(), frame f, projection P) {
+    path3[] fixedcurves=copy(curves);
+    pen[] fixedpens=copy(curvepens);
+    for(adder add : adders) add(t);
+
     begingroup(f);
     _drawpatches(f,this.P,this.colors,patchmaterial,patchsurface,pens,parameters,
                  materiallight,lightposition,lightcolor,curves,curvepens,
-                 P.T.modelview,P.T.projection,P.infinity,t);
+                 figures,figureplanes,figurepens,
+                 new real[][][] {P.T.modelview,P.T.projection},P.infinity,t);
     endgroup(f);
+
+    curves=fixedcurves;
+    curvepens=fixedpens;
+    figures.delete();
+    figureplanes.delete();
+    figurepens.delete();
   }
 }
 
