@@ -75,7 +75,8 @@ void AsyRender::copyRenderArgs(RenderFunctionArgs const& args)
   // Camera parameters
   Angle = args.angle * radians;
   lastzoom = 0;
-  Zoom0 = std::fpclassify(args.zoom) == FP_NORMAL ? args.zoom : 1.0;
+  Zoom0 = (std::fpclassify(args.zoom) == FP_NORMAL && args.zoom > 0.0) ?
+    args.zoom : 1.0;
   Shift = args.shift / Zoom0;
   Margin = args.margin;
 
@@ -387,10 +388,9 @@ void AsyRender::pan(double dx, double dy)
 
 void AsyRender::capzoom()
 {
-  static double maxzoom = sqrt(DBL_MAX);
-  static double minzoom = 1.0 / maxzoom;
-  if(Zoom <= minzoom) Zoom = minzoom;
-  if(Zoom >= maxzoom) Zoom = maxzoom;
+  double MinZoom = 1.0 / MaxZoom;
+  if(Zoom <= MinZoom) Zoom = MinZoom;
+  if(Zoom >= MaxZoom) Zoom = MaxZoom;
 
   if(fabs(Zoom - lastzoom) > settings::getSetting<double>("zoomThreshold")) {
     remesh = true;
@@ -401,14 +401,10 @@ void AsyRender::capzoom()
 void AsyRender::zoom(double dx, double dy)
 {
   double zoomFactor = settings::getSetting<double>("zoomfactor");
-  // log(zoomFactor) below is 0 at 1 and negative under it, so only a factor
-  // above 1 can zoom here; just above 1 the limit is about 3e18, finite.
-  // onScroll still honors any positive factor.
-  if (zoomFactor > 1.0) {
+  if (zoomFactor > 0.0) {
     double zoomStep = settings::getSetting<double>("zoomstep");
-    const double limit = log(0.1*DBL_MAX) / log(zoomFactor);
     double stepPower = zoomStep * dy;
-    if(fabs(stepPower) < limit) {
+    if(fabs(stepPower * log(zoomFactor)) < log(MaxZoom)) {
       Zoom *= std::pow(zoomFactor, -stepPower);
       update();
     }

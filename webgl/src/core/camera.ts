@@ -412,11 +412,13 @@ export function setZoom() {
   drawScene();
 }
 
+// Mirrors AsyRender::MaxZoom in renderBase.h.
+export const MaxZoom = Math.sqrt(Number.MAX_VALUE);
+
 export function capzoom() {
-  let maxzoom = Math.sqrt(Number.MAX_VALUE);
-  let minzoom = 1 / maxzoom;
-  if (Zoom <= minzoom) Zoom = minzoom;
-  if (Zoom >= maxzoom) Zoom = maxzoom;
+  let MinZoom = 1 / MaxZoom;
+  if (Zoom <= MinZoom) Zoom = MinZoom;
+  if (Zoom >= MaxZoom) Zoom = MaxZoom;
 
   if (1.5 * Zoom < lastZoom || Zoom > 1.5 * lastZoom) {
     remesh = true;
@@ -546,4 +548,3 @@ export function redrawScene() {
   remesh = true; // local module, direct assignment OK
   drawScene();
 }
-

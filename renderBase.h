@@ -2,6 +2,7 @@
 
 #include "common.h"
 
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <utility>
@@ -364,6 +365,8 @@ public:
   double lastzoom;
   int Fitscreen=1;
   double zoomFactor = 1.0;  // Extra multiplicative zoom factor for fullscreen aspect compensation
+  // capzoom() clamps Zoom into [1/MaxZoom, MaxZoom].
+  static constexpr double MaxZoom=sqrt(DBL_MAX);
 
   bool readyForExport=false;
   bool readyAfterExport=false;
