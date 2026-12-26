@@ -17,17 +17,14 @@ void exitHandler(int);
 namespace camp
 {
 
-// Whether FPU exceptions trapped just before the last call to
-// glfwProcessEvents().  The callbacks below run inside GLFW, where traps are
-// masked, so they restore this state for Asymptote's own code.
-static bool handlersTrap=false;
-
-// Static GLFW callback wrappers that delegate to RenderCallbacks interface
+// Static GLFW callback wrappers that delegate to RenderCallbacks interface.
+// These run inside GLFW, which masks traps around them; Asymptote's own code
+// should follow the current mask policy instead (#667).
 static void onMouseButton(GLFWwindow* window, int button, int action, int mods)
 {
   auto callbacks = glfwGetCallbacks(window);
   if (callbacks) {
-    fpu_scope scope(handlersTrap);
+    fpu_scope scope(settings::trap());
     callbacks->onMouseButton(button, action, mods);
   }
 }
@@ -36,7 +33,7 @@ static void onFramebufferResize(GLFWwindow* window, int width, int height)
 {
   auto callbacks = glfwGetCallbacks(window);
   if (callbacks) {
-    fpu_scope scope(handlersTrap);
+    fpu_scope scope(settings::trap());
     callbacks->onFramebufferResize(width, height);
   }
 }
@@ -45,7 +42,7 @@ static void onScroll(GLFWwindow* window, double xoffset, double yoffset)
 {
   auto callbacks = glfwGetCallbacks(window);
   if (callbacks) {
-    fpu_scope scope(handlersTrap);
+    fpu_scope scope(settings::trap());
     callbacks->onScroll(xoffset, yoffset);
   }
 }
@@ -54,7 +51,7 @@ static void onCursorPos(GLFWwindow* window, double xpos, double ypos)
 {
   auto callbacks = glfwGetCallbacks(window);
   if (callbacks) {
-    fpu_scope scope(handlersTrap);
+    fpu_scope scope(settings::trap());
     callbacks->onCursorPos(xpos, ypos);
   }
 }
@@ -63,7 +60,7 @@ static void onKey(GLFWwindow* window, int key, int scancode, int action, int mod
 {
   auto callbacks = glfwGetCallbacks(window);
   if (callbacks) {
-    fpu_scope scope(handlersTrap);
+    fpu_scope scope(settings::trap());
     callbacks->onKey(key, scancode, action, mods);
   }
 }
@@ -72,7 +69,7 @@ static void onWindowFocus(GLFWwindow* window, int focused)
 {
   auto callbacks = glfwGetCallbacks(window);
   if (callbacks) {
-    fpu_scope scope(handlersTrap);
+    fpu_scope scope(settings::trap());
     callbacks->onWindowFocus(focused);
   }
 }
@@ -81,7 +78,7 @@ static void onClose(GLFWwindow* window)
 {
   auto callbacks = glfwGetCallbacks(window);
   if (callbacks) {
-    fpu_scope scope(handlersTrap);
+    fpu_scope scope(settings::trap());
     callbacks->onClose();
   }
 }
@@ -144,7 +141,6 @@ void glfwDestroyWindow(GLFWwindow* window)
 void glfwProcessEvents(bool wait)
 {
   fpu_scope scope(false);
-  handlersTrap=scope.wasTrapping();
   if (wait)
     glfwWaitEvents();
   else
