@@ -194,6 +194,7 @@ void glfwRendererSetWindowPos(GLFWwindow* window, int xpos, int ypos)
  */
 void glfwRendererSwapInterval(int interval)
 {
+  fpu_scope scope(false);
   glfwSwapInterval(interval);
 }
 

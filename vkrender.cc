@@ -833,6 +833,7 @@ void AsyVkRender::createDebugMessenger()
 
 void AsyVkRender::createSurface()
 {
+  fpu_scope scope(false); // Work around FE_INVALID
 #if defined(_WIN32)
   vk::Win32SurfaceCreateInfoKHR createInfo = {};
   createInfo.hwnd = glfwGetWin32Window(getGLFWWindow());

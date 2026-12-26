@@ -21,14 +21,14 @@ double pixelsPerBp()
     {
       fpu_scope scope(false);
       glfwInit();
-    }
-    GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-    if(monitor) {
-      int wmm, hmm;
-      glfwGetMonitorPhysicalSize(monitor, &wmm, &hmm);
-      const GLFWvidmode* vm = glfwGetVideoMode(monitor);
-      if(wmm > 0 && vm != nullptr && vm->width > 0) {
-        ppi=(double) vm->width/(wmm/25.4);  // pixels per inch
+      GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+      if(monitor) {
+        int wmm, hmm;
+        glfwGetMonitorPhysicalSize(monitor, &wmm, &hmm);
+        const GLFWvidmode* vm = glfwGetVideoMode(monitor);
+        if(wmm > 0 && vm != nullptr && vm->width > 0) {
+          ppi=(double) vm->width/(wmm/25.4);  // pixels per inch
+        }
       }
     }
 #endif
@@ -992,14 +992,14 @@ void AsyRender::initDisplay(int contentWidth, int contentHeight)
   {
     fpu_scope scope(false);
     glfwInit();
-  }
-  GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-  if (monitor) {
-    int mx, my;
-    glfwGetMonitorWorkarea(monitor, &mx, &my, &screenWidth, &screenHeight);
-  } else {
-    screenWidth = fullWidth;
-    screenHeight = fullHeight;
+    GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+    if (monitor) {
+      int mx, my;
+      glfwGetMonitorWorkarea(monitor, &mx, &my, &screenWidth, &screenHeight);
+    } else {
+      screenWidth = fullWidth;
+      screenHeight = fullHeight;
+    }
   }
 
   double pixelsperbp=pixelsPerBp();
@@ -1130,7 +1130,10 @@ void AsyRender::onMouseButton(int button, int action, int mods)
     if (action == GLFW_PRESS) {
         lastAction = currentActionStr;
         double xpos, ypos;
-        glfwGetCursorPos(glfwWindow, &xpos, &ypos);
+        {
+          fpu_scope scope(false);
+          glfwGetCursorPos(glfwWindow, &xpos, &ypos);
+        }
         xprev = xpos;
         yprev = ypos;
     } else if (action == GLFW_RELEASE) {

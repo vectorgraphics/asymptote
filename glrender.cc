@@ -1833,6 +1833,7 @@ void AsyGLRender::onClose()
  */
 void AsyGLRender::swapBuffers()
 {
+  fpu_scope scope(false); // Work around FE_INVALID
   glfwSwapBuffers(getRenderWindow());
 }
 
