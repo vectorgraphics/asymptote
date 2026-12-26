@@ -500,7 +500,11 @@ void AsyGLRender::bindCaptureFramebuffer()
 
 void AsyGLRender::initShaders()
 {
-  fpu_scope scope(false); // Work around FE_INVALID in Mesa/libgallium during shader compilation
+  // Work around FE_INVALID in Mesa/libgallium during shader compilation.
+  // Traps stay masked for the rest of initialization: everything below is shader
+  // and driver code, and the only Asymptote arithmetic is integer bookkeeping
+  // that cannot raise (#667).
+  fpu_scope scope(false);
   Nlights = nlights == 0 ? 0 : std::max(Nlights, nlights);
   nmaterials = materials.size();
 
@@ -1684,7 +1688,11 @@ void AsyGLRender::render(RenderFunctionArgs const& args)
         glfwWindowHint(GLFW_SAMPLES, multisample);
     }
 
-    fpu_scope scope(false); // Work around FE_INVALID in Mesa/libgallium during GL initialization
+    // Work around FE_INVALID in Mesa/libgallium during GL initialization.
+    // Traps stay masked for the rest of window creation: everything below is
+    // window system and driver code, and the only Asymptote arithmetic scales a
+    // driver-reported version string (#667).
+    fpu_scope scope(false);
     GLFWwindow* newWindow = glfwCreateRenderWindow(Width, Height, title.empty() ? Prefix.c_str() : title.c_str(), this);
     if(newWindow == nullptr) {
       cerr << "Failed to create GLFW window" << endl;

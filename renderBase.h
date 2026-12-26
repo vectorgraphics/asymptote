@@ -365,8 +365,10 @@ public:
   double lastzoom;
   int Fitscreen=1;
   double zoomFactor = 1.0;  // Extra multiplicative zoom factor for fullscreen aspect compensation
-  // capzoom() clamps Zoom into [1/MaxZoom, MaxZoom].
-  static constexpr double MaxZoom=sqrt(DBL_MAX);
+  // Upper bound for Zoom; capzoom() clamps into [1/maxZoom(), maxZoom()].
+  // A function, not a constant: sqrt() is not a constant expression under the
+  // project's C++17, which clang rejects in an in-class initializer.
+  static double maxZoom() { return sqrt(DBL_MAX); }
 
   bool readyForExport=false;
   bool readyAfterExport=false;

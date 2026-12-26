@@ -55,7 +55,10 @@ class fpu_scope {
 #ifdef HAVE_FEENABLEEXCEPT
   int saved;
 public:
-  explicit fpu_scope(bool trap) : saved(fedisableexcept(fpu_exceptions())) {
+  // Read the mask separately rather than relying on what fedisableexcept()
+  // returns, so every exception enabled on entry is restored on exit.
+  explicit fpu_scope(bool trap) : saved(fegetexcept()) {
+    fedisableexcept(fpu_exceptions());
     if(trap) {
       feclearexcept(fpu_exceptions()); // Don't trap on stale exceptions.
       fpu_trap(true);

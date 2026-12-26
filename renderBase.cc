@@ -388,6 +388,7 @@ void AsyRender::pan(double dx, double dy)
 
 void AsyRender::capzoom()
 {
+  double MaxZoom=maxZoom();
   double MinZoom = 1.0 / MaxZoom;
   if(Zoom <= MinZoom) Zoom = MinZoom;
   if(Zoom >= MaxZoom) Zoom = MaxZoom;
@@ -404,7 +405,7 @@ void AsyRender::zoom(double dx, double dy)
   if (zoomFactor > 0.0) {
     double zoomStep = settings::getSetting<double>("zoomstep");
     double stepPower = zoomStep * dy;
-    if(fabs(stepPower * log(zoomFactor)) < log(MaxZoom)) {
+    if(fabs(stepPower * log(zoomFactor)) < log(maxZoom())) {
       Zoom *= std::pow(zoomFactor, -stepPower);
       update();
     }

@@ -28,14 +28,15 @@ list(APPEND ASY_MACROS
         _USE_MATH_DEFINES
 )
 
-# feenableexcept()/fedisableexcept() are glibc extensions to <fenv.h>, not
-# standard C, so feature-test them rather than checking the platform, as the
-# autotools build does with AC_CHECK_FUNCS([feenableexcept]).
+# fegetexcept()/fedisableexcept()/feenableexcept() are glibc extensions to
+# <fenv.h>, not standard C, so feature-test them rather than checking the
+# platform, as the autotools build does with AC_CHECK_FUNCS([feenableexcept]).
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles("
     #include <fenv.h>
     int main() {
         feclearexcept(FE_INVALID);
+        (void)fegetexcept();
         fedisableexcept(FE_INVALID);
         feenableexcept(FE_INVALID);
         return 0;
