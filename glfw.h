@@ -5,10 +5,30 @@
 #include <GLFW/glfw3.h>
 #include <string>
 
+#include "fpu.h"
+
 void *postEmptyEvent(void *);
 
 namespace camp
 {
+
+/**
+ * Calls fn with the primary monitor while FPU traps are masked (#667), because
+ * GLFW enters the window system here.  Returns false, with fn uncalled, when
+ * there is no primary monitor.  Keep Asymptote's own arithmetic outside fn so
+ * that it still traps.
+ */
+template <typename F>
+bool glfwRendererPrimaryMonitor(F fn)
+{
+  fpu_scope scope(false);
+  glfwInit();
+  GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+  if(monitor == nullptr)
+    return false;
+  fn(monitor);
+  return true;
+}
 
 /**
  * Virtual interface for renderer callbacks.
@@ -39,14 +59,16 @@ GLFWwindow* glfwCreateRenderWindow(int width, int height, const std::string& tit
                                     RenderCallbacks* callbacks);
 
 /**
- * Terminate GLFW resources associated with the window.
+ * Destroy a window, masking FPU traps around GLFW.  Named apart from GLFW's
+ * own glfwDestroyWindow so that calls inside camp are not ambiguous.
  */
-void glfwDestroyWindow(GLFWwindow* window);
+void glfwRendererDestroyWindow(GLFWwindow* window);
 
 /**
- * Post an empty event to wake up the main loop.
+ * Process pending events, first waiting for one if wait is true.
+ * FPU traps are masked in GLFW but not in the RenderCallbacks it invokes.
  */
-void glfwPostEmptyEventWrapper();
+void glfwProcessEvents(bool wait);
 
 /**
  * Get RenderCallbacks from GLFW window user pointer.
@@ -79,24 +101,49 @@ void glfwRunLoop(GLFWwindow* window,
                  std::function<bool()> shouldWait = nullptr);
 
 /**
- * Set window size and optionally reposition.
+ * Set window size, masking FPU traps around GLFW.
  */
-void glfwSetRenderWindow(GLFWwindow* window, int width, int height, bool reposition=true);
+void glfwSetRenderWindow(GLFWwindow* window, int width, int height);
 
 /**
- * Hide a GLFW window (wrapper to avoid namespace conflicts).
+ * Hide a GLFW window, masking FPU traps around GLFW.
  */
 void glfwRendererHideWindow(GLFWwindow* window);
 
 /**
- * Show a GLFW window (wrapper to avoid namespace conflicts).
+ * Show a GLFW window, masking FPU traps around GLFW.
  */
 void glfwRendererShowWindow(GLFWwindow* window);
 
 /**
- * Set window position (wrapper to avoid namespace conflicts).
+ * Set window position, masking FPU traps around GLFW.
  */
 void glfwRendererSetWindowPos(GLFWwindow* window, int xpos, int ypos);
+
+/**
+ * Read the cursor position, masking FPU traps around GLFW.
+ */
+void glfwRendererCursorPos(GLFWwindow* window, double& xpos, double& ypos);
+
+/**
+ * Report whether a window is mapped on screen, masking FPU traps around GLFW.
+ * False when there is no window.
+ */
+bool glfwRendererWindowVisible(GLFWwindow* window);
+
+/**
+ * Report whether the close flag is set for a window.  GLFW answers from a
+ * cached flag rather than the window system, so no traps are avoided here; it
+ * is wrapped so that mainLoop() makes no direct GLFW calls (#667).
+ * False when there is no window.
+ */
+bool glfwRendererWindowShouldClose(GLFWwindow* window);
+
+/**
+ * Shut GLFW down.  Termination reaches the same window system code as the
+ * calls above, so FPU traps are masked around it too.
+ */
+void glfwRendererTerminate();
 
 /**
  * Set the swap interval (vsync).  interval=0 disables vsync.

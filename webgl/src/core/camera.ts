@@ -332,12 +332,19 @@ export function showCamera() {
     );
 }
 
+// A zoom that is not positive and finite defaults to 1, mirroring the
+// Zoom0 rule in AsyRender::copyRenderArgs (renderBase.cc), which
+// additionally rejects subnormals via FP_NORMAL.
+function saneZoom(z: number) {
+  return Number.isFinite(z) && z > 0 ? z : 1;
+}
+
 export function initProjection() {
   H = -Math.tan(0.5 * W.angleOfView) * W.maxBound[2];
 
   center.x = center.y = 0;
   center.z = 0.5 * (W.minBound[2] + W.maxBound[2]);
-  lastZoom = Zoom = W.zoom0;
+  lastZoom = Zoom = saneZoom(W.zoom0);
 
   viewParam.zmin = W.minBound[2];
   viewParam.zmax = W.maxBound[2];
@@ -382,6 +389,10 @@ export function resize() {
       W.zoom0 *= W.canvasWidth / (W.canvasHeight * Aspect);
   }
 
+  // Neither initialZoom nor the aspect adjustment above is guaranteed to leave a
+  // usable zoom, and the reciprocal below turns a bad one into zero or NaN.
+  W.zoom0 = saneZoom(W.zoom0);
+
   W.canvas.width = W.canvasWidth;
   W.canvas.height = W.canvasHeight;
 
@@ -412,11 +423,13 @@ export function setZoom() {
   drawScene();
 }
 
+// Mirrors AsyRender::maxZoom() in renderBase.h.
+export const MaxZoom = Math.sqrt(Number.MAX_VALUE);
+
 export function capzoom() {
-  let maxzoom = Math.sqrt(Number.MAX_VALUE);
-  let minzoom = 1 / maxzoom;
-  if (Zoom <= minzoom) Zoom = minzoom;
-  if (Zoom >= maxzoom) Zoom = maxzoom;
+  let MinZoom = 1 / MaxZoom;
+  if (Zoom <= MinZoom) Zoom = MinZoom;
+  if (Zoom >= MaxZoom) Zoom = MaxZoom;
 
   if (1.5 * Zoom < lastZoom || Zoom > 1.5 * lastZoom) {
     remesh = true;
@@ -546,4 +559,3 @@ export function redrawScene() {
   remesh = true; // local module, direct assignment OK
   drawScene();
 }
-

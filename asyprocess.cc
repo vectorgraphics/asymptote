@@ -13,6 +13,7 @@
 #include "coenv.h"
 #include "stm.h"
 #include "settings.h"
+#include "fpu.h"
 #include "vm.h"
 #include "program.h"
 #include "interact.h"
@@ -320,6 +321,9 @@ void itree::run(coenv &e, istack &s, transMode tm) {
   if (tree) {
     for(mem::list<runnable *>::iterator r=tree->stms.begin();
         r != tree->stms.end(); ++r) {
+      // The mask policy can change while code runs, and renderers restore the
+      // trap state they found, so reassert it before each statement.
+      fpu_trap(trap());
       processData().fileName=(*r)->getPos().filename();
       if(!em.errors() || debug)
         runRunnable(*r,e,s,tm);

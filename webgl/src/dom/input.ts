@@ -4,6 +4,7 @@
 import { mat4 } from "gl-matrix";
 import {
   Zoom,
+  MaxZoom,
   setZoom,
   setZoomValue,
   ArcballFactor,
@@ -291,10 +292,12 @@ export function zoomScene(lastX, lastY, rawX, rawY) {
 }
 
 export function zoomImage(diff) {
+  // Mirrors AsyRender::zoom() in renderBase.cc, which skips a non-positive
+  // factor: it has no logarithm to bound the step by, so let the guard decide
+  // rather than a NaN comparison.
+  if (!(W.zoomFactor > 0)) return;
   let stepPower = W.zoomStep * halfCanvasHeight * diff;
-  const limit = Math.log(0.1 * Number.MAX_VALUE) / Math.log(W.zoomFactor);
-
-  if (Math.abs(stepPower) < limit) {
+  if (Math.abs(stepPower * Math.log(W.zoomFactor)) < Math.log(MaxZoom)) {
     setZoomValue(Zoom * W.zoomFactor ** stepPower);
     capzoom();
   }
@@ -358,4 +361,3 @@ export function stopAnimation(event) {
   setActiveAnimation(false);
   setPlaybackDirection(null);
 }
-

@@ -2,6 +2,7 @@
 
 #include "common.h"
 
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <utility>
@@ -364,6 +365,20 @@ public:
   double lastzoom;
   int Fitscreen=1;
   double zoomFactor = 1.0;  // Extra multiplicative zoom factor for fullscreen aspect compensation
+  // Upper bound for Zoom; capzoom() clamps into [1/maxZoom(), maxZoom()].
+  // A function, not a constant: sqrt() is not a constant expression under the
+  // project's C++17, which clang rejects in an in-class initializer.
+  static double maxZoom() { return sqrt(DBL_MAX); }
+
+  // Clamps a zoom into that range.  copyRenderArgs() applies it to the zoom a
+  // scene asks for, since home() installs Zoom0 into Zoom before update() can
+  // call capzoom().
+  static double clampZoom(double z) {
+    double bound = maxZoom(), low = 1.0/bound;
+    if(z <= low) return low;
+    if(z >= bound) return bound;
+    return z;
+  }
 
   bool readyForExport=false;
   bool readyAfterExport=false;

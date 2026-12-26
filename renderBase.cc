@@ -17,16 +17,14 @@ double pixelsPerBp()
   if(ppb == 0) {
     double ppi = 96.0;
 #ifdef HAVE_LIBGLFW
-    glfwInit();
-    GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-    if(monitor) {
-      int wmm, hmm;
+    int wmm = 0, hmm = 0, modeWidth = 0;
+    glfwRendererPrimaryMonitor([&](GLFWmonitor* monitor) {
       glfwGetMonitorPhysicalSize(monitor, &wmm, &hmm);
-      const GLFWvidmode* vm = glfwGetVideoMode(monitor);
-      if(wmm > 0 && vm != nullptr && vm->width > 0) {
-        ppi=(double) vm->width/(wmm/25.4);  // pixels per inch
-      }
-    }
+      if(const GLFWvidmode* vm = glfwGetVideoMode(monitor))
+        modeWidth = vm->width;
+    });
+    if(wmm > 0 && modeWidth > 0)
+      ppi=(double) modeWidth/(wmm/25.4);       // pixels per inch
 #endif
     ppb=ppi/72.0;                              // pixels per bp
   }
@@ -71,7 +69,11 @@ void AsyRender::copyRenderArgs(RenderFunctionArgs const& args)
   // Camera parameters
   Angle = args.angle * radians;
   lastzoom = 0;
-  Zoom0 = std::fpclassify(args.zoom) == FP_NORMAL ? args.zoom : 1.0;
+  // Bound the zoom a scene asks for as capzoom() would: home() installs Zoom0
+  // into Zoom before update() clamps it, and zoom()'s step guard assumes Zoom
+  // stays inside that range (#667).
+  Zoom0 = clampZoom((std::fpclassify(args.zoom) == FP_NORMAL && args.zoom > 0.0) ?
+                    args.zoom : 1.0);
   Shift = args.shift / Zoom0;
   Margin = args.margin;
 
@@ -383,10 +385,7 @@ void AsyRender::pan(double dx, double dy)
 
 void AsyRender::capzoom()
 {
-  static double maxzoom = sqrt(DBL_MAX);
-  static double minzoom = 1.0 / maxzoom;
-  if(Zoom <= minzoom) Zoom = minzoom;
-  if(Zoom >= maxzoom) Zoom = maxzoom;
+  Zoom = clampZoom(Zoom);
 
   if(fabs(Zoom - lastzoom) > settings::getSetting<double>("zoomThreshold")) {
     remesh = true;
@@ -399,9 +398,8 @@ void AsyRender::zoom(double dx, double dy)
   double zoomFactor = settings::getSetting<double>("zoomfactor");
   if (zoomFactor > 0.0) {
     double zoomStep = settings::getSetting<double>("zoomstep");
-    const double limit = log(0.1*DBL_MAX) / log(zoomFactor);
     double stepPower = zoomStep * dy;
-    if(fabs(stepPower) < limit) {
+    if(fabs(stepPower * log(zoomFactor)) < log(maxZoom())) {
       Zoom *= std::pow(zoomFactor, -stepPower);
       update();
     }
@@ -751,8 +749,8 @@ void AsyRender::swapBuffers()
 void AsyRender::showWindow()
 {
   GLFWwindow* win = glfwWindow;
-  if(View && !hideWindow && !glfwGetWindowAttrib(win, GLFW_VISIBLE))
-    ::glfwShowWindow(win);
+  if(View && !hideWindow && !glfwRendererWindowVisible(win))
+    glfwRendererShowWindow(win);
 }
 #else
 // Stub for when GLFW is unavailable (satisfies vtable)
@@ -884,7 +882,7 @@ void AsyRender::mainLoop()
     GLFWwindow* win = glfwWindow;
     glfwRunLoop(win,
       // shouldContinue: continue while window is open
-      [win](){ return !glfwWindowShouldClose(win); },
+      [win](){ return !glfwRendererWindowShouldClose(win); },
 
       // shouldDisplay: display when needed
       [this](){ return redraw || redisplay || queueExport; },
@@ -982,12 +980,13 @@ void AsyRender::initDisplay(int contentWidth, int contentHeight)
   oWidth = contentWidth;
   oHeight = contentHeight;
 
-  glfwInit();
-  GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-  if (monitor) {
-    int mx, my;
+  // The monitor's work area bounds the window; with no monitor to ask, use the
+  // whole picture.
+  int mx, my;
+  bool haveMonitor = glfwRendererPrimaryMonitor([&](GLFWmonitor* monitor) {
     glfwGetMonitorWorkarea(monitor, &mx, &my, &screenWidth, &screenHeight);
-  } else {
+  });
+  if(!haveMonitor) {
     screenWidth = fullWidth;
     screenHeight = fullHeight;
   }
@@ -1058,11 +1057,11 @@ void AsyRender::setsize(int w, int h, bool reposition)
   capsize(w, h);
   if (View && glfwWindow != nullptr) {
     GLFWwindow* win = glfwWindow;
-    ::glfwSetWindowSize(win, w, h);
+    glfwSetRenderWindow(win, w, h);
     if (reposition) {
       int x, y;
       windowposition(x, y, w, h);
-      ::glfwSetWindowPos(win, x, y);
+      glfwRendererSetWindowPos(win, x, y);
     }
   }
   update();
@@ -1071,7 +1070,7 @@ void AsyRender::setsize(int w, int h, bool reposition)
 void AsyRender::updateHandler(int)
 {
   if (View && !interact::interactive) {
-    ::glfwHideWindow(glfwWindow);
+    glfwRendererHideWindow(glfwWindow);
     if (!getSetting<bool>("fitscreen"))
       Fitscreen = 0;
   }
@@ -1096,16 +1095,16 @@ void AsyRender::quit()
     }
 #endif
     if (View && glfwWindow) {
-      ::glfwHideWindow(glfwWindow);
+      glfwRendererHideWindow(glfwWindow);
       hideWindow = true;
     }
   } else {
     finalizeProcess();
     if (View && glfwWindow) {
-      ::glfwDestroyWindow(glfwWindow);
+      glfwRendererDestroyWindow(glfwWindow);
       glfwWindow = nullptr;
     }
-    glfwTerminate();
+    glfwRendererTerminate();
     exit(0);
   }
 }
@@ -1117,7 +1116,7 @@ void AsyRender::onMouseButton(int button, int action, int mods)
     if (action == GLFW_PRESS) {
         lastAction = currentActionStr;
         double xpos, ypos;
-        glfwGetCursorPos(glfwWindow, &xpos, &ypos);
+        glfwRendererCursorPos(glfwWindow, xpos, ypos);
         xprev = xpos;
         yprev = ypos;
     } else if (action == GLFW_RELEASE) {
