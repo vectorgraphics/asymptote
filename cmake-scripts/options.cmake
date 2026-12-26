@@ -125,6 +125,8 @@ this option should be turned off."
 # exclusion was a red herring and LTO is now applied uniformly.
 option(OPTIMIZE_LINK_TIME "Enable link-time optimization" true)
 
+# Packaging scripts configure this to OFF: a released binary must run on the
+# oldest machine a user has, not just on one like the build host's.
 set(TARGET_X86_64_V3_OR_HIGHER "AUTO" CACHE STRING
     "x86-64-v3 CPU targeting. AUTO: detect AVX2 on build CPU and enable if supported (default). ON: force x86-64-v3. OFF: use baseline x86-64. Inert on non-x86 architectures.")
 set_property(CACHE TARGET_X86_64_V3_OR_HIGHER PROPERTY STRINGS AUTO ON OFF)

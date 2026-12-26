@@ -31,7 +31,7 @@ chown -R root:root asymptote-$VERSION
 cd asymptote-$VERSION
 find . -name ".[^.]*" -exec rm -rf {} \;
 ./autogen.sh
-./configure
+./configure --with-x86-64-v3-targeting=no
 make $MAKEFLAGS check || exit
 make uninstall
 build-scripts/build-asygl

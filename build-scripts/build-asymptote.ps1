@@ -270,7 +270,7 @@ function buildAsy($preset, $cfgDir) {
     # ------------------------------------
     # configure
     Push-Location $asymptoteRoot
-    cmake --preset $preset
+    cmake --preset $preset -DTARGET_X86_64_V3_OR_HIGHER=OFF
     Pop-Location
 
     # ------------------------------------

@@ -149,7 +149,7 @@ public:
 
   virtual ~drawSurface() {}
 
-  bool is3D() {return true;}
+  bool is3D() override {return true;}
 };
 
 class drawBezierPatch : public drawSurface {
@@ -837,12 +837,12 @@ public:
   virtual ~drawTriangles() {}
 
   void render(double size2, const triple& b, const triple& B,
-              double perspective, bool remesh);
+              double perspective, bool remesh) override;
 
-  bool write(prcfile *out, unsigned int *, double, groupsmap&);
-  bool write(abs3Doutfile *out);
+  bool write(prcfile *out, unsigned int *, double, groupsmap&) override;
+  bool write(abs3Doutfile *out) override;
 
-  drawElement *transformed(const double* t) {
+  drawElement *transformed(const double* t) override {
     return new drawTriangles(t,this);
   }
 };

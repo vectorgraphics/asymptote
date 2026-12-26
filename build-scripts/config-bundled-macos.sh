@@ -71,6 +71,7 @@ STAGE=${HOME}/asy_vulkan/tmp/staging
    --disable-curl \
    --disable-xdr \
    --disable-eigen \
+   --with-x86-64-v3-targeting=no \
    --prefix=${STAGE} \
    --with-latex=${STAGE}/texmf/tex/latex \
    --with-context=${STAGE}/texmf/tex/context
