@@ -28,6 +28,26 @@ list(APPEND ASY_MACROS
         _USE_MATH_DEFINES
 )
 
+# feenableexcept()/fedisableexcept() are glibc extensions to <fenv.h>, not
+# standard C, so feature-test them rather than checking the platform, as the
+# autotools build does with AC_CHECK_FUNCS([feenableexcept]).
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("
+    #include <fenv.h>
+    int main() {
+        feclearexcept(FE_INVALID);
+        fedisableexcept(FE_INVALID);
+        feenableexcept(FE_INVALID);
+        return 0;
+    }
+" HAVE_FEENABLEEXCEPT)
+
+if (HAVE_FEENABLEEXCEPT)
+    list(APPEND ASY_MACROS HAVE_FEENABLEEXCEPT)
+else()
+    message(STATUS "feenableexcept() unavailable: floating point exceptions will not trap")
+endif()
+
 if (DEBUG_GC_ENABLE)
     list(APPEND ASY_MACROS GC_DEBUG)
 endif()
