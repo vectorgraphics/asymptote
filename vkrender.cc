@@ -3809,7 +3809,7 @@ void AsyVkRender::createShaderModules()
   // need to capture.  The vertex stage is unchanged: OPAQUECAPTURE adds a
   // fragment output and nothing else, so the two stages' interfaces still
   // match.
-  auto const withCapture = [this, &optionsFor](std::vector<std::string> const& base, PipelineType type) {
+  auto const withCapture = [&optionsFor](std::vector<std::string> const& base, PipelineType type) {
     std::vector<std::string> options = optionsFor(base, type);
     options.emplace_back("OPAQUECAPTURE");
     return options;
