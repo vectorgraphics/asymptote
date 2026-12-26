@@ -39,14 +39,15 @@ GLFWwindow* glfwCreateRenderWindow(int width, int height, const std::string& tit
                                     RenderCallbacks* callbacks);
 
 /**
- * Terminate GLFW resources associated with the window.
+ * Destroy a window, masking FPU traps around GLFW.
  */
 void glfwDestroyWindow(GLFWwindow* window);
 
 /**
- * Post an empty event to wake up the main loop.
+ * Process pending events, first waiting for one if wait is true.
+ * FPU traps are masked in GLFW but not in the RenderCallbacks it invokes.
  */
-void glfwPostEmptyEventWrapper();
+void glfwProcessEvents(bool wait);
 
 /**
  * Get RenderCallbacks from GLFW window user pointer.
@@ -79,22 +80,22 @@ void glfwRunLoop(GLFWwindow* window,
                  std::function<bool()> shouldWait = nullptr);
 
 /**
- * Set window size and optionally reposition.
+ * Set window size, masking FPU traps around GLFW.
  */
-void glfwSetRenderWindow(GLFWwindow* window, int width, int height, bool reposition=true);
+void glfwSetRenderWindow(GLFWwindow* window, int width, int height);
 
 /**
- * Hide a GLFW window (wrapper to avoid namespace conflicts).
+ * Hide a GLFW window, masking FPU traps around GLFW.
  */
 void glfwRendererHideWindow(GLFWwindow* window);
 
 /**
- * Show a GLFW window (wrapper to avoid namespace conflicts).
+ * Show a GLFW window, masking FPU traps around GLFW.
  */
 void glfwRendererShowWindow(GLFWwindow* window);
 
 /**
- * Set window position (wrapper to avoid namespace conflicts).
+ * Set window position, masking FPU traps around GLFW.
  */
 void glfwRendererSetWindowPos(GLFWwindow* window, int xpos, int ypos);
 

@@ -1,6 +1,7 @@
 #include "renderBase.h"
 #include "glfw.h"
 #include "settings.h"
+#include "fpu.h"
 #include "drawelement.h"
 #include "interact.h"
 #include "picture.h"
@@ -17,14 +18,17 @@ double pixelsPerBp()
   if(ppb == 0) {
     double ppi = 96.0;
 #ifdef HAVE_LIBGLFW
-    glfwInit();
-    GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-    if(monitor) {
-      int wmm, hmm;
-      glfwGetMonitorPhysicalSize(monitor, &wmm, &hmm);
-      const GLFWvidmode* vm = glfwGetVideoMode(monitor);
-      if(wmm > 0 && vm != nullptr && vm->width > 0) {
-        ppi=(double) vm->width/(wmm/25.4);  // pixels per inch
+    {
+      fpu_scope scope(false);
+      glfwInit();
+      GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+      if(monitor) {
+        int wmm, hmm;
+        glfwGetMonitorPhysicalSize(monitor, &wmm, &hmm);
+        const GLFWvidmode* vm = glfwGetVideoMode(monitor);
+        if(wmm > 0 && vm != nullptr && vm->width > 0) {
+          ppi=(double) vm->width/(wmm/25.4);  // pixels per inch
+        }
       }
     }
 #endif
@@ -397,7 +401,10 @@ void AsyRender::capzoom()
 void AsyRender::zoom(double dx, double dy)
 {
   double zoomFactor = settings::getSetting<double>("zoomfactor");
-  if (zoomFactor > 0.0) {
+  // log(zoomFactor) below is 0 at 1 and negative under it, so only a factor
+  // above 1 can zoom here; just above 1 the limit is about 3e18, finite.
+  // onScroll still honors any positive factor.
+  if (zoomFactor > 1.0) {
     double zoomStep = settings::getSetting<double>("zoomstep");
     const double limit = log(0.1*DBL_MAX) / log(zoomFactor);
     double stepPower = zoomStep * dy;
@@ -752,7 +759,7 @@ void AsyRender::showWindow()
 {
   GLFWwindow* win = glfwWindow;
   if(View && !hideWindow && !glfwGetWindowAttrib(win, GLFW_VISIBLE))
-    ::glfwShowWindow(win);
+    glfwRendererShowWindow(win);
 }
 #else
 // Stub for when GLFW is unavailable (satisfies vtable)
@@ -982,14 +989,17 @@ void AsyRender::initDisplay(int contentWidth, int contentHeight)
   oWidth = contentWidth;
   oHeight = contentHeight;
 
-  glfwInit();
-  GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-  if (monitor) {
-    int mx, my;
-    glfwGetMonitorWorkarea(monitor, &mx, &my, &screenWidth, &screenHeight);
-  } else {
-    screenWidth = fullWidth;
-    screenHeight = fullHeight;
+  {
+    fpu_scope scope(false);
+    glfwInit();
+    GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+    if (monitor) {
+      int mx, my;
+      glfwGetMonitorWorkarea(monitor, &mx, &my, &screenWidth, &screenHeight);
+    } else {
+      screenWidth = fullWidth;
+      screenHeight = fullHeight;
+    }
   }
 
   double pixelsperbp=pixelsPerBp();
@@ -1058,11 +1068,11 @@ void AsyRender::setsize(int w, int h, bool reposition)
   capsize(w, h);
   if (View && glfwWindow != nullptr) {
     GLFWwindow* win = glfwWindow;
-    ::glfwSetWindowSize(win, w, h);
+    glfwSetRenderWindow(win, w, h);
     if (reposition) {
       int x, y;
       windowposition(x, y, w, h);
-      ::glfwSetWindowPos(win, x, y);
+      glfwRendererSetWindowPos(win, x, y);
     }
   }
   update();
@@ -1071,7 +1081,7 @@ void AsyRender::setsize(int w, int h, bool reposition)
 void AsyRender::updateHandler(int)
 {
   if (View && !interact::interactive) {
-    ::glfwHideWindow(glfwWindow);
+    glfwRendererHideWindow(glfwWindow);
     if (!getSetting<bool>("fitscreen"))
       Fitscreen = 0;
   }
@@ -1096,16 +1106,19 @@ void AsyRender::quit()
     }
 #endif
     if (View && glfwWindow) {
-      ::glfwHideWindow(glfwWindow);
+      glfwRendererHideWindow(glfwWindow);
       hideWindow = true;
     }
   } else {
     finalizeProcess();
     if (View && glfwWindow) {
-      ::glfwDestroyWindow(glfwWindow);
+      camp::glfwDestroyWindow(glfwWindow);
       glfwWindow = nullptr;
     }
-    glfwTerminate();
+    {
+      fpu_scope scope(false); // Termination reaches the same window system code.
+      ::glfwTerminate();
+    }
     exit(0);
   }
 }
@@ -1117,7 +1130,10 @@ void AsyRender::onMouseButton(int button, int action, int mods)
     if (action == GLFW_PRESS) {
         lastAction = currentActionStr;
         double xpos, ypos;
-        glfwGetCursorPos(glfwWindow, &xpos, &ypos);
+        {
+          fpu_scope scope(false);
+          glfwGetCursorPos(glfwWindow, &xpos, &ypos);
+        }
         xprev = xpos;
         yprev = ypos;
     } else if (action == GLFW_RELEASE) {

@@ -44,4 +44,48 @@ inline void fpu_trap(bool trap = true)
 inline void fpu_trap(bool=true) {}
 #endif
 
+// Sets whether FPU exceptions trap for the lifetime of the object, then
+// restores the previous trap state.  Use fpu_scope(false) around calls into
+// third-party code (GLFW, the graphics driver), which can raise these without
+// checking.  The first trapped exception becomes a runtime error here, so one
+// raised inside such a call ends the run (#667).  The object must be named: a
+// temporary is destroyed immediately.  Opening one with true traps all three
+// exceptions; nothing in Asymptote ever enables just a subset.
+class fpu_scope {
+#ifdef HAVE_FEENABLEEXCEPT
+  int saved;
+public:
+  explicit fpu_scope(bool trap) : saved(fedisableexcept(fpu_exceptions())) {
+    if(trap) {
+      feclearexcept(fpu_exceptions()); // Don't trap on stale exceptions.
+      fpu_trap(true);
+    }
+  }
+  ~fpu_scope() {
+    feclearexcept(fpu_exceptions());
+    fpu_trap(false);
+    if(saved > 0) feenableexcept(saved);
+  }
+#elif defined(_WIN32)
+  unsigned int saved;
+public:
+  explicit fpu_scope(bool trap) : saved(0) {
+    _controlfp_s(&saved,0,0);
+    if(trap) _clearfp(); // Don't trap on stale exceptions.
+    fpu_trap(trap);
+  }
+  ~fpu_scope() {
+    unsigned int mask=_EM_INVALID | _EM_ZERODIVIDE | _EM_OVERFLOW;
+    unsigned int current=0;
+    _clearfp();
+    _controlfp_s(&current,saved & mask,mask);
+  }
+#else
+public:
+  explicit fpu_scope(bool) {}
+#endif
+  fpu_scope(const fpu_scope&)=delete;
+  fpu_scope& operator=(const fpu_scope&)=delete;
+};
+
 #endif

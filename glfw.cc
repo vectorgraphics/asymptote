@@ -7,6 +7,7 @@
 #include "renderBase.h"
 #include "glfw.h"
 #include "settings.h"
+#include "fpu.h"
 
 using settings::getSetting;
 using vm::read;
@@ -16,54 +17,70 @@ void exitHandler(int);
 namespace camp
 {
 
-// Static GLFW callback wrappers that delegate to RenderCallbacks interface
+// Static GLFW callback wrappers that delegate to RenderCallbacks interface.
+// These run inside GLFW, which masks traps around them; Asymptote's own code
+// should follow the current mask policy instead (#667).
 static void onMouseButton(GLFWwindow* window, int button, int action, int mods)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(settings::trap());
     callbacks->onMouseButton(button, action, mods);
+  }
 }
 
 static void onFramebufferResize(GLFWwindow* window, int width, int height)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(settings::trap());
     callbacks->onFramebufferResize(width, height);
+  }
 }
 
 static void onScroll(GLFWwindow* window, double xoffset, double yoffset)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(settings::trap());
     callbacks->onScroll(xoffset, yoffset);
+  }
 }
 
 static void onCursorPos(GLFWwindow* window, double xpos, double ypos)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(settings::trap());
     callbacks->onCursorPos(xpos, ypos);
+  }
 }
 
 static void onKey(GLFWwindow* window, int key, int scancode, int action, int mods)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(settings::trap());
     callbacks->onKey(key, scancode, action, mods);
+  }
 }
 
 static void onWindowFocus(GLFWwindow* window, int focused)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(settings::trap());
     callbacks->onWindowFocus(focused);
+  }
 }
 
 static void onClose(GLFWwindow* window)
 {
   auto callbacks = glfwGetCallbacks(window);
-  if (callbacks)
+  if (callbacks) {
+    fpu_scope scope(settings::trap());
     callbacks->onClose();
+  }
 }
 
 GLFWwindow* glfwCreateRenderWindow(int width, int height, const std::string& title,
@@ -88,6 +105,7 @@ GLFWwindow* glfwCreateRenderWindow(int width, int height, const std::string& tit
   glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
   glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
 
+  fpu_scope scope(false);
   auto window = glfwCreateWindow(width, height, title.c_str(), nullptr, nullptr);
 
   if (window == nullptr)
@@ -115,53 +133,58 @@ GLFWwindow* glfwCreateRenderWindow(int width, int height, const std::string& tit
 void glfwDestroyWindow(GLFWwindow* window)
 {
   if (window != nullptr) {
+    fpu_scope scope(false);
     ::glfwDestroyWindow(window);  // Use global namespace to call GLFW's function
   }
-  glfwTerminate();
 }
 
-void glfwPostEmptyEventWrapper()
+void glfwProcessEvents(bool wait)
 {
-  glfwPostEmptyEvent();
+  fpu_scope scope(false);
+  if (wait)
+    glfwWaitEvents();
+  else
+    glfwPollEvents();
 }
 
 /**
- * Set window size and optionally reposition.
+ * Set window size.
  */
-void glfwSetRenderWindow(GLFWwindow* window, int width, int height, bool reposition)
+void glfwSetRenderWindow(GLFWwindow* window, int width, int height)
 {
+  fpu_scope scope(false);
   ::glfwSetWindowSize(window, width, height);
-  if (reposition) {
-    // Position will be calculated by the caller using windowposition()
-  }
 }
 
 /**
- * Hide a GLFW window (wrapper to avoid namespace conflicts).
+ * Hide a GLFW window.
  */
 void glfwRendererHideWindow(GLFWwindow* window)
 {
   if (window != nullptr) {
+    fpu_scope scope(false);
     ::glfwHideWindow(window);
   }
 }
 
 /**
- * Show a GLFW window (wrapper to avoid namespace conflicts).
+ * Show a GLFW window.
  */
 void glfwRendererShowWindow(GLFWwindow* window)
 {
   if (window != nullptr) {
+    fpu_scope scope(false);
     ::glfwShowWindow(window);
   }
 }
 
 /**
- * Set window position (wrapper to avoid namespace conflicts).
+ * Set window position.
  */
 void glfwRendererSetWindowPos(GLFWwindow* window, int xpos, int ypos)
 {
   if (window != nullptr) {
+    fpu_scope scope(false);
     ::glfwSetWindowPos(window, xpos, ypos);
   }
 }
@@ -171,6 +194,7 @@ void glfwRendererSetWindowPos(GLFWwindow* window, int xpos, int ypos)
  */
 void glfwRendererSwapInterval(int interval)
 {
+  fpu_scope scope(false);
   glfwSwapInterval(interval);
 }
 
@@ -284,17 +308,13 @@ void glfwRunLoop(GLFWwindow* window,
       auto idleFunc = getIdleFunc();
       if (idleFunc != nullptr) {
         idleFunc();
-        glfwPollEvents();
+        glfwProcessEvents(false);
       } else {
         // Use shouldWait to decide between wait and poll
-        if (shouldWait && shouldWait()) {
-          glfwWaitEvents();
-        } else {
-          glfwPollEvents();
-        }
+        glfwProcessEvents(shouldWait && shouldWait());
       }
     } else {
-      glfwPollEvents();
+      glfwProcessEvents(false);
     }
   }
 }
@@ -303,6 +323,7 @@ void glfwRunLoop(GLFWwindow* window,
 
 void *postEmptyEvent(void *)
 {
+  fpu_scope scope(false); // A new thread inherits its creator's trap state.
   glfwPostEmptyEvent();
   return NULL;
 }

@@ -305,7 +305,7 @@ void AsyVkRender::updateHandler(int) {
 AsyVkRender::~AsyVkRender()
 {
   if (View) {
-    ::glfwDestroyWindow(getGLFWWindow());
+    camp::glfwDestroyWindow(getGLFWWindow());
     glfwWindow = nullptr;
   }
 
@@ -477,7 +477,9 @@ void AsyVkRender::initVulkan()
   if (View) createSurface();
   pickPhysicalDevice();
 
-  fpu_trap(false); // Work around FE_INVALID.
+  // Traps stay masked for the rest of initialization: everything below is
+  // driver code, and no Asymptote arithmetic runs here (#667).
+  fpu_scope scope(false);
 
   createLogicalDevice();
   createAllocator();
@@ -524,8 +526,6 @@ void AsyVkRender::initVulkan()
 
   createComputePipelines(); // gpu indexing + post processing
 
-  fpu_trap(settings::trap());
-
   createAttachments();
   // Must run after createAttachments(), which creates the captureImageView
   // this descriptor points at.
@@ -538,7 +538,7 @@ void AsyVkRender::recreateSwapChain()
 {
   device->waitIdle();
 
-  fpu_trap(false); // Work around FE_INVALID
+  fpu_scope scope(false); // Work around FE_INVALID
   try {
     // Reset timeline semaphore values to avoid timeout issues
     currentTimelineValue = 0;
@@ -596,7 +596,6 @@ void AsyVkRender::recreateSwapChain()
     outOfMemory();
   }
 
-  fpu_trap(settings::trap());
   redisplay=true;
   waitEvent=false;
 }
@@ -834,6 +833,7 @@ void AsyVkRender::createDebugMessenger()
 
 void AsyVkRender::createSurface()
 {
+  fpu_scope scope(false); // Work around FE_INVALID
 #if defined(_WIN32)
   vk::Win32SurfaceCreateInfoKHR createInfo = {};
   createInfo.hwnd = glfwGetWin32Window(getGLFWWindow());
@@ -3871,7 +3871,7 @@ void AsyVkRender::createShaderModules()
 
 void AsyVkRender::createGraphicsPipelines()
 {
-  fpu_trap(false); // Work around FE_INVALID
+  fpu_scope scope(false); // Work around FE_INVALID
   auto const drawMode =
     (mode == DRAWMODE_WIREFRAME || mode == DRAWMODE_OUTLINE)
     ? vk::PolygonMode::eLine
@@ -3953,7 +3953,6 @@ void AsyVkRender::createGraphicsPipelines()
   createGraphicsPipeline<ColorVertex>(PIPELINE_COMPRESS, compressPipeline, compressConfig);
 
   createBlendPipeline();
-  fpu_trap(settings::trap());
 }
 
 void AsyVkRender::setupPostProcessingComputeParameters()
@@ -4349,8 +4348,18 @@ void AsyVkRender::drawBuffer(FrameBufferPair& bufpair, VertexBuffer * data, vk::
   currentCommandBuffer.drawIndexed(data->indices.size(), 1, 0, 0, 0);
 }
 
+// Ending a subpass or render pass can resolve a multisample attachment.
+// Some drivers build the resolve pipeline on first use and divide by zero
+// doing so, so mask FPU traps around these calls (#667).
+static void nextSubpass(vk::CommandBuffer& commandBuffer)
+{
+  fpu_scope scope(false);
+  commandBuffer.nextSubpass(vk::SubpassContents::eInline);
+}
+
 void AsyVkRender::endFrameRender()
 {
+  fpu_scope scope(false);
   currentCommandBuffer.endRenderPass();
 }
 
@@ -4543,13 +4552,13 @@ void AsyVkRender::refreshBuffers(FrameObject & object, int imageIndex) {
   // space that is never filled and inflate every pixel's list extent.
   // Transparent fragments are counted below, unconditionally.
 
-  currentCommandBuffer.nextSubpass(vk::SubpassContents::eInline);
+  nextSubpass(currentCommandBuffer);
 
   // draw transparent
   drawBuffer(object.transparentBuffers, &transparentData,
              *transparentPipelines[PIPELINE_COUNT]);
 
-  currentCommandBuffer.nextSubpass(vk::SubpassContents::eInline);
+  nextSubpass(currentCommandBuffer);
 
   if (GPUcompress) {
     std::uint32_t* p = elemBfMappedMem->getCopyPtr();
@@ -4786,9 +4795,9 @@ void AsyVkRender::drawBuffers(FrameObject & object, int imageIndex)
     // path synchronously waited on the transfer fence) before preDrawBuffers
     // returned.
     copied=true;
-    currentCommandBuffer.nextSubpass(vk::SubpassContents::eInline);
+    nextSubpass(currentCommandBuffer);
     drawTransparent(object);
-    currentCommandBuffer.nextSubpass(vk::SubpassContents::eInline);
+    nextSubpass(currentCommandBuffer);
     blendFrame(imageIndex);
   }
 
@@ -4850,13 +4859,16 @@ void AsyVkRender::copyToSwapchainImg(vk::CommandBuffer& cmdBuffer, uint32_t cons
     vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1)
   );
 
-  cmdBuffer.blitImage(
-    prePresentationImages[frameIndex].getImage(),
-    vk::ImageLayout::eTransferSrcOptimal,
-    backbufferImages[frameIndex],
-    vk::ImageLayout::eTransferDstOptimal,
-    1, &blit, vk::Filter::eNearest
-    );
+  {
+    fpu_scope scope(false); // NVK builds its blit pipeline on first use (#667).
+    cmdBuffer.blitImage(
+      prePresentationImages[frameIndex].getImage(),
+      vk::ImageLayout::eTransferSrcOptimal,
+      backbufferImages[frameIndex],
+      vk::ImageLayout::eTransferDstOptimal,
+      1, &blit, vk::Filter::eNearest
+      );
+  }
 
   transitionImageLayout(
     cmdBuffer,

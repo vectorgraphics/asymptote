@@ -500,7 +500,7 @@ void AsyGLRender::bindCaptureFramebuffer()
 
 void AsyGLRender::initShaders()
 {
-  fpu_trap(false); // Work around FE_INVALID in Mesa/libgallium during shader compilation
+  fpu_scope scope(false); // Work around FE_INVALID in Mesa/libgallium during shader compilation
   Nlights = nlights == 0 ? 0 : std::max(Nlights, nlights);
   nmaterials = materials.size();
 
@@ -664,7 +664,6 @@ void AsyGLRender::initShaders()
 
   if(vao == 0)
     setBuffers();
-  fpu_trap(settings::trap());
 }
 
 void AsyGLRender::deleteComputeShaders()
@@ -970,9 +969,10 @@ void AsyGLRender::clearCount()
   glUseProgram(zeroShader);
   lastshader=zeroShader;
   glUniform1ui(glGetUniformLocation(zeroShader,"width"),Width);
-  fpu_trap(false); // Work around FE_INVALID
-  glDrawArrays(GL_TRIANGLES, 0, 3);
-  fpu_trap(settings::trap());
+  {
+    fpu_scope scope(false); // Work around FE_INVALID
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+  }
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 }
 
@@ -982,9 +982,10 @@ void AsyGLRender::compressCount()
   glUseProgram(compressShader);
   lastshader=compressShader;
   glUniform1ui(glGetUniformLocation(compressShader,"width"),Width);
-  fpu_trap(false); // Work around FE_INVALID
-  glDrawArrays(GL_TRIANGLES, 0, 3);
-  fpu_trap(settings::trap());
+  {
+    fpu_scope scope(false); // Work around FE_INVALID
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+  }
   glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 }
 
@@ -1369,9 +1370,10 @@ void AsyGLRender::drawBuffer(VertexBuffer& data, GLint shader, bool color, unsig
     glEnableVertexAttribArray(colorAttrib);
   }
 
-  fpu_trap(false); // Work around FE_INVALID
-  glDrawElements(drawType, data.indices.size(), GL_UNSIGNED_INT, (void *) 0);
-  fpu_trap(settings::trap());
+  {
+    fpu_scope scope(false); // Work around FE_INVALID
+    glDrawElements(drawType, data.indices.size(), GL_UNSIGNED_INT, (void *) 0);
+  }
 
   // Disable attribute arrays but keep VAO bound for next draw call
   glDisableVertexAttribArray(positionAttrib);
@@ -1453,10 +1455,11 @@ void AsyGLRender::aBufferTransparency()
     glBindTexture(GL_TEXTURE_2D,captureTex);
     glUniform1i(glGetUniformLocation(program,"capTex"),0);
   }
-  fpu_trap(false); // Work around FE_INVALID
-  glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-  glDrawArrays(GL_TRIANGLES,0,3);
-  fpu_trap(settings::trap());
+  {
+    fpu_scope scope(false); // Work around FE_INVALID
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    glDrawArrays(GL_TRIANGLES,0,3);
+  }
   glEnable(GL_DEPTH_TEST);
 }
 
@@ -1553,7 +1556,7 @@ void AsyGLRender::drawBuffers()
 AsyGLRender::~AsyGLRender()
 {
   if (this->View) {
-    ::glfwDestroyWindow(getRenderWindow());
+    camp::glfwDestroyWindow(getRenderWindow());
     glfwWindow = nullptr;
   }
 
@@ -1681,7 +1684,7 @@ void AsyGLRender::render(RenderFunctionArgs const& args)
         glfwWindowHint(GLFW_SAMPLES, multisample);
     }
 
-    fpu_trap(false); // Work around FE_INVALID in Mesa/libgallium during GL initialization
+    fpu_scope scope(false); // Work around FE_INVALID in Mesa/libgallium during GL initialization
     GLFWwindow* newWindow = glfwCreateRenderWindow(Width, Height, title.empty() ? Prefix.c_str() : title.c_str(), this);
     if(newWindow == nullptr) {
       cerr << "Failed to create GLFW window" << endl;
@@ -1719,7 +1722,6 @@ void AsyGLRender::render(RenderFunctionArgs const& args)
       if(settings::verbose > 1 && samples > 1)
         cout << "Multisampling enabled with sample width " << samples << endl;
     }
-    fpu_trap(settings::trap());
   }
 
   // These values are baked into the shader #defines (GPUINDEXING,
@@ -1775,7 +1777,7 @@ void AsyGLRender::render(RenderFunctionArgs const& args)
   if(View) {
     // Process pending resize events from fitscreen() before entering the main loop,
     // so the framebuffer has reached its target size before the first frame renders.
-    glfwPollEvents();
+    glfwProcessEvents(false);
     mainLoop();
   } else {
     update();
@@ -1831,6 +1833,7 @@ void AsyGLRender::onClose()
  */
 void AsyGLRender::swapBuffers()
 {
+  fpu_scope scope(false); // Work around FE_INVALID
   glfwSwapBuffers(getRenderWindow());
 }
 
