@@ -5,10 +5,30 @@
 #include <GLFW/glfw3.h>
 #include <string>
 
+#include "fpu.h"
+
 void *postEmptyEvent(void *);
 
 namespace camp
 {
+
+/**
+ * Calls fn with the primary monitor while FPU traps are masked (#667), because
+ * GLFW enters the window system here.  Returns false, with fn uncalled, when
+ * there is no primary monitor.  Keep Asymptote's own arithmetic outside fn so
+ * that it still traps.
+ */
+template <typename F>
+bool glfwRendererPrimaryMonitor(F fn)
+{
+  fpu_scope scope(false);
+  glfwInit();
+  GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+  if(monitor == nullptr)
+    return false;
+  fn(monitor);
+  return true;
+}
 
 /**
  * Virtual interface for renderer callbacks.
@@ -39,9 +59,10 @@ GLFWwindow* glfwCreateRenderWindow(int width, int height, const std::string& tit
                                     RenderCallbacks* callbacks);
 
 /**
- * Destroy a window, masking FPU traps around GLFW.
+ * Destroy a window, masking FPU traps around GLFW.  Named apart from GLFW's
+ * own glfwDestroyWindow so that calls inside camp are not ambiguous.
  */
-void glfwDestroyWindow(GLFWwindow* window);
+void glfwRendererDestroyWindow(GLFWwindow* window);
 
 /**
  * Process pending events, first waiting for one if wait is true.
@@ -98,6 +119,17 @@ void glfwRendererShowWindow(GLFWwindow* window);
  * Set window position, masking FPU traps around GLFW.
  */
 void glfwRendererSetWindowPos(GLFWwindow* window, int xpos, int ypos);
+
+/**
+ * Read the cursor position, masking FPU traps around GLFW.
+ */
+void glfwRendererCursorPos(GLFWwindow* window, double& xpos, double& ypos);
+
+/**
+ * Shut GLFW down.  Termination reaches the same window system code as the
+ * calls above, so FPU traps are masked around it too.
+ */
+void glfwRendererTerminate();
 
 /**
  * Set the swap interval (vsync).  interval=0 disables vsync.

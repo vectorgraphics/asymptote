@@ -1560,7 +1560,7 @@ void AsyGLRender::drawBuffers()
 AsyGLRender::~AsyGLRender()
 {
   if (this->View) {
-    camp::glfwDestroyWindow(getRenderWindow());
+    glfwRendererDestroyWindow(getRenderWindow());
     glfwWindow = nullptr;
   }
 

@@ -292,6 +292,10 @@ export function zoomScene(lastX, lastY, rawX, rawY) {
 }
 
 export function zoomImage(diff) {
+  // Mirrors AsyRender::zoom() in renderBase.cc, which skips a non-positive
+  // factor: it has no logarithm to bound the step by, so let the guard decide
+  // rather than a NaN comparison.
+  if (!(W.zoomFactor > 0)) return;
   let stepPower = W.zoomStep * halfCanvasHeight * diff;
   if (Math.abs(stepPower * Math.log(W.zoomFactor)) < Math.log(MaxZoom)) {
     setZoomValue(Zoom * W.zoomFactor ** stepPower);

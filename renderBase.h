@@ -370,6 +370,16 @@ public:
   // project's C++17, which clang rejects in an in-class initializer.
   static double maxZoom() { return sqrt(DBL_MAX); }
 
+  // Clamps a zoom into that range.  copyRenderArgs() applies it to the zoom a
+  // scene asks for, since home() installs Zoom0 into Zoom before update() can
+  // call capzoom().
+  static double clampZoom(double z) {
+    double bound = maxZoom();
+    if(z <= 1.0/bound) return 1.0/bound;
+    if(z >= bound) return bound;
+    return z;
+  }
+
   bool readyForExport=false;
   bool readyAfterExport=false;
 

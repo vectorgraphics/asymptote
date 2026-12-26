@@ -130,7 +130,7 @@ GLFWwindow* glfwCreateRenderWindow(int width, int height, const std::string& tit
   return window;
 }
 
-void glfwDestroyWindow(GLFWwindow* window)
+void glfwRendererDestroyWindow(GLFWwindow* window)
 {
   if (window != nullptr) {
     fpu_scope scope(false);
@@ -187,6 +187,26 @@ void glfwRendererSetWindowPos(GLFWwindow* window, int xpos, int ypos)
     fpu_scope scope(false);
     ::glfwSetWindowPos(window, xpos, ypos);
   }
+}
+
+/**
+ * Read the cursor position.
+ */
+void glfwRendererCursorPos(GLFWwindow* window, double& xpos, double& ypos)
+{
+  if (window != nullptr) {
+    fpu_scope scope(false);
+    ::glfwGetCursorPos(window, &xpos, &ypos);
+  }
+}
+
+/**
+ * Terminate GLFW.
+ */
+void glfwRendererTerminate()
+{
+  fpu_scope scope(false); // Termination reaches the same window system code.
+  ::glfwTerminate();
 }
 
 /**
@@ -323,7 +343,8 @@ void glfwRunLoop(GLFWwindow* window,
 
 void *postEmptyEvent(void *)
 {
-  fpu_scope scope(false); // A new thread inherits its creator's trap state.
+  // Only wakes the event loop a redisplay waits in, so it enters no driver and
+  // does no floating point work: the session's trap policy stands (#667).
   glfwPostEmptyEvent();
   return NULL;
 }

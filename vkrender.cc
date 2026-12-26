@@ -305,7 +305,7 @@ void AsyVkRender::updateHandler(int) {
 AsyVkRender::~AsyVkRender()
 {
   if (View) {
-    camp::glfwDestroyWindow(getGLFWWindow());
+    glfwRendererDestroyWindow(getGLFWWindow());
     glfwWindow = nullptr;
   }
 

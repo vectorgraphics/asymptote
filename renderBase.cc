@@ -1,7 +1,6 @@
 #include "renderBase.h"
 #include "glfw.h"
 #include "settings.h"
-#include "fpu.h"
 #include "drawelement.h"
 #include "interact.h"
 #include "picture.h"
@@ -18,19 +17,14 @@ double pixelsPerBp()
   if(ppb == 0) {
     double ppi = 96.0;
 #ifdef HAVE_LIBGLFW
-    {
-      fpu_scope scope(false);
-      glfwInit();
-      GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-      if(monitor) {
-        int wmm, hmm;
-        glfwGetMonitorPhysicalSize(monitor, &wmm, &hmm);
-        const GLFWvidmode* vm = glfwGetVideoMode(monitor);
-        if(wmm > 0 && vm != nullptr && vm->width > 0) {
-          ppi=(double) vm->width/(wmm/25.4);  // pixels per inch
-        }
-      }
-    }
+    int wmm = 0, hmm = 0, modeWidth = 0;
+    glfwRendererPrimaryMonitor([&](GLFWmonitor* monitor) {
+      glfwGetMonitorPhysicalSize(monitor, &wmm, &hmm);
+      if(const GLFWvidmode* vm = glfwGetVideoMode(monitor))
+        modeWidth = vm->width;
+    });
+    if(wmm > 0 && modeWidth > 0)
+      ppi=(double) modeWidth/(wmm/25.4);       // pixels per inch
 #endif
     ppb=ppi/72.0;                              // pixels per bp
   }
@@ -75,8 +69,11 @@ void AsyRender::copyRenderArgs(RenderFunctionArgs const& args)
   // Camera parameters
   Angle = args.angle * radians;
   lastzoom = 0;
-  Zoom0 = (std::fpclassify(args.zoom) == FP_NORMAL && args.zoom > 0.0) ?
-    args.zoom : 1.0;
+  // Bound the zoom a scene asks for as capzoom() would: home() installs Zoom0
+  // into Zoom before update() clamps it, and zoom()'s step guard assumes Zoom
+  // stays inside that range (#667).
+  Zoom0 = clampZoom((std::fpclassify(args.zoom) == FP_NORMAL && args.zoom > 0.0) ?
+                    args.zoom : 1.0);
   Shift = args.shift / Zoom0;
   Margin = args.margin;
 
@@ -388,10 +385,7 @@ void AsyRender::pan(double dx, double dy)
 
 void AsyRender::capzoom()
 {
-  double MaxZoom=maxZoom();
-  double MinZoom = 1.0 / MaxZoom;
-  if(Zoom <= MinZoom) Zoom = MinZoom;
-  if(Zoom >= MaxZoom) Zoom = MaxZoom;
+  Zoom = clampZoom(Zoom);
 
   if(fabs(Zoom - lastzoom) > settings::getSetting<double>("zoomThreshold")) {
     remesh = true;
@@ -986,17 +980,15 @@ void AsyRender::initDisplay(int contentWidth, int contentHeight)
   oWidth = contentWidth;
   oHeight = contentHeight;
 
-  {
-    fpu_scope scope(false);
-    glfwInit();
-    GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-    if (monitor) {
-      int mx, my;
-      glfwGetMonitorWorkarea(monitor, &mx, &my, &screenWidth, &screenHeight);
-    } else {
-      screenWidth = fullWidth;
-      screenHeight = fullHeight;
-    }
+  // The monitor's work area bounds the window; with no monitor to ask, use the
+  // whole picture.
+  int mx, my;
+  bool haveMonitor = glfwRendererPrimaryMonitor([&](GLFWmonitor* monitor) {
+    glfwGetMonitorWorkarea(monitor, &mx, &my, &screenWidth, &screenHeight);
+  });
+  if(!haveMonitor) {
+    screenWidth = fullWidth;
+    screenHeight = fullHeight;
   }
 
   double pixelsperbp=pixelsPerBp();
@@ -1109,13 +1101,10 @@ void AsyRender::quit()
   } else {
     finalizeProcess();
     if (View && glfwWindow) {
-      camp::glfwDestroyWindow(glfwWindow);
+      glfwRendererDestroyWindow(glfwWindow);
       glfwWindow = nullptr;
     }
-    {
-      fpu_scope scope(false); // Termination reaches the same window system code.
-      ::glfwTerminate();
-    }
+    glfwRendererTerminate();
     exit(0);
   }
 }
@@ -1127,10 +1116,7 @@ void AsyRender::onMouseButton(int button, int action, int mods)
     if (action == GLFW_PRESS) {
         lastAction = currentActionStr;
         double xpos, ypos;
-        {
-          fpu_scope scope(false);
-          glfwGetCursorPos(glfwWindow, &xpos, &ypos);
-        }
+        glfwRendererCursorPos(glfwWindow, xpos, ypos);
         xprev = xpos;
         yprev = ypos;
     } else if (action == GLFW_RELEASE) {
