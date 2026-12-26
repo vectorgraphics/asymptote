@@ -126,6 +126,20 @@ void glfwRendererSetWindowPos(GLFWwindow* window, int xpos, int ypos);
 void glfwRendererCursorPos(GLFWwindow* window, double& xpos, double& ypos);
 
 /**
+ * Report whether a window is mapped on screen, masking FPU traps around GLFW.
+ * False when there is no window.
+ */
+bool glfwRendererWindowVisible(GLFWwindow* window);
+
+/**
+ * Report whether the close flag is set for a window.  GLFW answers from a
+ * cached flag rather than the window system, so no traps are avoided here; it
+ * is wrapped so that mainLoop() makes no direct GLFW calls (#667).
+ * False when there is no window.
+ */
+bool glfwRendererWindowShouldClose(GLFWwindow* window);
+
+/**
  * Shut GLFW down.  Termination reaches the same window system code as the
  * calls above, so FPU traps are masked around it too.
  */

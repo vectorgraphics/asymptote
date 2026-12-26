@@ -201,6 +201,30 @@ void glfwRendererCursorPos(GLFWwindow* window, double& xpos, double& ypos)
 }
 
 /**
+ * Report whether the window is visible.
+ */
+bool glfwRendererWindowVisible(GLFWwindow* window)
+{
+  if (window != nullptr) {
+    fpu_scope scope(false);
+    return ::glfwGetWindowAttrib(window, GLFW_VISIBLE) == GLFW_TRUE;
+  }
+  return false;
+}
+
+/**
+ * Report whether the window's close flag is set.
+ */
+bool glfwRendererWindowShouldClose(GLFWwindow* window)
+{
+  if (window != nullptr) {
+    fpu_scope scope(false);
+    return ::glfwWindowShouldClose(window) == GLFW_TRUE;
+  }
+  return false;
+}
+
+/**
  * Terminate GLFW.
  */
 void glfwRendererTerminate()

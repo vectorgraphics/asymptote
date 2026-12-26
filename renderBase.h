@@ -374,8 +374,8 @@ public:
   // scene asks for, since home() installs Zoom0 into Zoom before update() can
   // call capzoom().
   static double clampZoom(double z) {
-    double bound = maxZoom();
-    if(z <= 1.0/bound) return 1.0/bound;
+    double bound = maxZoom(), low = 1.0/bound;
+    if(z <= low) return low;
     if(z >= bound) return bound;
     return z;
   }

@@ -749,7 +749,7 @@ void AsyRender::swapBuffers()
 void AsyRender::showWindow()
 {
   GLFWwindow* win = glfwWindow;
-  if(View && !hideWindow && !glfwGetWindowAttrib(win, GLFW_VISIBLE))
+  if(View && !hideWindow && !glfwRendererWindowVisible(win))
     glfwRendererShowWindow(win);
 }
 #else
@@ -882,7 +882,7 @@ void AsyRender::mainLoop()
     GLFWwindow* win = glfwWindow;
     glfwRunLoop(win,
       // shouldContinue: continue while window is open
-      [win](){ return !glfwWindowShouldClose(win); },
+      [win](){ return !glfwRendererWindowShouldClose(win); },
 
       // shouldDisplay: display when needed
       [this](){ return redraw || redisplay || queueExport; },
