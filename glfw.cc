@@ -136,9 +136,9 @@ GLFWwindow* glfwCreateRenderWindow(int width, int height, const std::string& tit
 void glfwDestroyWindow(GLFWwindow* window)
 {
   if (window != nullptr) {
+    fpu_scope scope(false);
     ::glfwDestroyWindow(window);  // Use global namespace to call GLFW's function
   }
-  glfwTerminate();
 }
 
 void glfwProcessEvents(bool wait)
@@ -151,35 +151,28 @@ void glfwProcessEvents(bool wait)
     glfwPollEvents();
 }
 
-void glfwPostEmptyEventWrapper()
-{
-  glfwPostEmptyEvent();
-}
-
 /**
- * Set window size and optionally reposition.
+ * Set window size.
  */
-void glfwSetRenderWindow(GLFWwindow* window, int width, int height, bool reposition)
+void glfwSetRenderWindow(GLFWwindow* window, int width, int height)
 {
   fpu_scope scope(false);
   ::glfwSetWindowSize(window, width, height);
-  if (reposition) {
-    // Position will be calculated by the caller using windowposition()
-  }
 }
 
 /**
- * Hide a GLFW window (wrapper to avoid namespace conflicts).
+ * Hide a GLFW window.
  */
 void glfwRendererHideWindow(GLFWwindow* window)
 {
   if (window != nullptr) {
+    fpu_scope scope(false);
     ::glfwHideWindow(window);
   }
 }
 
 /**
- * Show a GLFW window (wrapper to avoid namespace conflicts).
+ * Show a GLFW window.
  */
 void glfwRendererShowWindow(GLFWwindow* window)
 {
@@ -190,11 +183,12 @@ void glfwRendererShowWindow(GLFWwindow* window)
 }
 
 /**
- * Set window position (wrapper to avoid namespace conflicts).
+ * Set window position.
  */
 void glfwRendererSetWindowPos(GLFWwindow* window, int xpos, int ypos)
 {
   if (window != nullptr) {
+    fpu_scope scope(false);
     ::glfwSetWindowPos(window, xpos, ypos);
   }
 }

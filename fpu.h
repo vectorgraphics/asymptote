@@ -47,8 +47,11 @@ inline void fpu_trap(bool=true) {}
 // Sets whether FPU exceptions trap for the lifetime of the object, then
 // restores the previous trap state.  Use fpu_scope(false) around calls into
 // third-party libraries (GLFW, libdecor/GTK, librsvg/libxml2, Mesa) that
-// compute NaN or infinity on purpose, e.g. libxml2's xmlXPathInit() evaluates
-// 0.0/0.0.  The object must be named: a temporary is destroyed immediately.
+// raise these without checking, as libxml2's xmlXPathInit() does by evaluating
+// 0.0/0.0.  The first trapped exception becomes a runtime error here, so one
+// raised inside such a call ends the run (#667).  The object must be named: a
+// temporary is destroyed immediately.  Opening one with true traps all three
+// exceptions; nothing in Asymptote ever enables just a subset.
 class fpu_scope {
 #ifdef HAVE_FEENABLEEXCEPT
   int saved;

@@ -305,7 +305,7 @@ void AsyVkRender::updateHandler(int) {
 AsyVkRender::~AsyVkRender()
 {
   if (View) {
-    ::glfwDestroyWindow(getGLFWWindow());
+    camp::glfwDestroyWindow(getGLFWWindow());
     glfwWindow = nullptr;
   }
 
@@ -477,7 +477,9 @@ void AsyVkRender::initVulkan()
   if (View) createSurface();
   pickPhysicalDevice();
 
-  fpu_trap(false); // Work around FE_INVALID.
+  // Traps stay masked for the rest of initialization: everything below is
+  // driver code, and no Asymptote arithmetic runs here (#667).
+  fpu_scope scope(false);
 
   createLogicalDevice();
   createAllocator();
@@ -523,8 +525,6 @@ void AsyVkRender::initVulkan()
   createGraphicsPipelines();
 
   createComputePipelines(); // gpu indexing + post processing
-
-  fpu_trap(settings::trap());
 
   createAttachments();
   // Must run after createAttachments(), which creates the captureImageView

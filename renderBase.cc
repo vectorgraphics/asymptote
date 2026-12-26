@@ -401,8 +401,9 @@ void AsyRender::capzoom()
 void AsyRender::zoom(double dx, double dy)
 {
   double zoomFactor = settings::getSetting<double>("zoomfactor");
-  // At 1, log(zoomFactor) below would be 0.  Just above 1 is safe: the next
-  // double is about 1+2.2e-16, so limit is about 3e18, large but finite.
+  // log(zoomFactor) below is 0 at 1 and negative under it, so only a factor
+  // above 1 can zoom here; just above 1 the limit is about 3e18, finite.
+  // onScroll still honors any positive factor.
   if (zoomFactor > 1.0) {
     double zoomStep = settings::getSetting<double>("zoomstep");
     const double limit = log(0.1*DBL_MAX) / log(zoomFactor);
@@ -757,10 +758,8 @@ void AsyRender::swapBuffers()
 void AsyRender::showWindow()
 {
   GLFWwindow* win = glfwWindow;
-  if(View && !hideWindow && !glfwGetWindowAttrib(win, GLFW_VISIBLE)) {
-    fpu_scope scope(false);
-    ::glfwShowWindow(win);
-  }
+  if(View && !hideWindow && !glfwGetWindowAttrib(win, GLFW_VISIBLE))
+    glfwRendererShowWindow(win);
 }
 #else
 // Stub for when GLFW is unavailable (satisfies vtable)
@@ -1069,15 +1068,11 @@ void AsyRender::setsize(int w, int h, bool reposition)
   capsize(w, h);
   if (View && glfwWindow != nullptr) {
     GLFWwindow* win = glfwWindow;
-    {
-      fpu_scope scope(false);
-      ::glfwSetWindowSize(win, w, h);
-    }
+    glfwSetRenderWindow(win, w, h);
     if (reposition) {
       int x, y;
       windowposition(x, y, w, h);
-      fpu_scope scope(false);
-      ::glfwSetWindowPos(win, x, y);
+      glfwRendererSetWindowPos(win, x, y);
     }
   }
   update();
@@ -1086,7 +1081,7 @@ void AsyRender::setsize(int w, int h, bool reposition)
 void AsyRender::updateHandler(int)
 {
   if (View && !interact::interactive) {
-    ::glfwHideWindow(glfwWindow);
+    glfwRendererHideWindow(glfwWindow);
     if (!getSetting<bool>("fitscreen"))
       Fitscreen = 0;
   }
@@ -1111,16 +1106,19 @@ void AsyRender::quit()
     }
 #endif
     if (View && glfwWindow) {
-      ::glfwHideWindow(glfwWindow);
+      glfwRendererHideWindow(glfwWindow);
       hideWindow = true;
     }
   } else {
     finalizeProcess();
     if (View && glfwWindow) {
-      ::glfwDestroyWindow(glfwWindow);
+      camp::glfwDestroyWindow(glfwWindow);
       glfwWindow = nullptr;
     }
-    glfwTerminate();
+    {
+      fpu_scope scope(false); // Termination reaches the same window system code.
+      ::glfwTerminate();
+    }
     exit(0);
   }
 }
