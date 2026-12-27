@@ -222,6 +222,14 @@ export function webGLStart() {
   document.addEventListener("keydown", handleKey, false);
   document.addEventListener("keyup", stopAnimation, false);
 
+  // A frame discarded for good returns what it allocated from the page's shared context,
+  // so an embedder that swaps images does not accumulate their buffers. `persisted` is
+  // what tells that apart from a page entering the back/forward cache, which may come
+  // back and must keep its resources.
+  window.addEventListener("pagehide", (event) => {
+    if (!event.persisted) renderer.releaseFrameResources();
+  }, false);
+
   W.canvasWidth0 = W.canvasWidth;
   W.canvasHeight0 = W.canvasHeight;
 

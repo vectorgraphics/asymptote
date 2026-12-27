@@ -1777,6 +1777,21 @@ export class WebGPUEngine implements Renderer {
     return this.compositeDeferred(opaque, lists);
   }
 
+  /** Release what this frame allocated and keep what the page shares.
+   *
+   *  With no delegate that is simply {@link dispose}: `releaseDevice()` already refuses
+   *  to destroy a device the page shares, so tearing this engine down releases only its
+   *  own attachments, programs and buffers. A fell-back engine is the exception -- its
+   *  buffers live in the WebGL delegate, whose programs belong to the page, and
+   *  disposing that would delete them out from under every other frame on it. */
+  releaseFrameResources(): void {
+    if (this.delegate) {
+      this.delegate.releaseFrameResources();
+      return;
+    }
+    this.dispose();
+  }
+
   dispose(): void {
     // A disposed engine must not trigger a redraw later, even if acquisition
     // is still in flight.

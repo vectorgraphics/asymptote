@@ -57,6 +57,7 @@ export interface LogEntry {
     | "beginTransparentSort"
     | "endTransparentSort"
     | "present"
+    | "releaseFrameResources"
     | "dispose";
   [key: string]: unknown;
 }
@@ -177,6 +178,10 @@ export class MockRenderer implements Renderer {
 
   present(): void {
     this.log.push({ op: "present" });
+  }
+
+  releaseFrameResources(): void {
+    this.log.push({ op: "releaseFrameResources" });
   }
 
   dispose(): void {

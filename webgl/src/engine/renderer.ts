@@ -168,6 +168,13 @@ export interface Renderer {
 
   /** Release engine resources (programs, buffers, textures). */
   dispose(): void;
+
+  /** Release what this frame allocated from the page -- its buffers and textures --
+   *  and keep what the page shares: the context and the programs parked on it for
+   *  every frame to reuse. `dispose()` takes an engine apart outright and so deletes
+   *  those shared programs; this is for a frame that is going away while its page,
+   *  and the frames on it, carry on. */
+  releaseFrameResources(): void;
 }
 
 // ---------------------------------------------------------------------------

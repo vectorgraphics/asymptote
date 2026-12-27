@@ -346,9 +346,11 @@ export class WebGLEngine implements Renderer {
     // No explicit submission needed: the browser presents the canvas.
   }
 
-  dispose(): void {
+  /** This frame's buffers and IBL maps. The programs are deliberately not touched:
+   *  they belong to the page, saved by `saveAttributes()` for every frame on it to
+   *  reuse, and deleting them would leave the next frame holding dead handles. */
+  releaseFrameResources(): void {
     if (!this.gl) return;
-    deleteShaders(this.gl, this.programs);
     for (const b of this.buffers.values()) {
       if (b.vertices) this.gl.deleteBuffer(b.vertices);
       if (b.materials) this.gl.deleteBuffer(b.materials);
@@ -362,5 +364,11 @@ export class WebGLEngine implements Renderer {
       this.gl.deleteTexture(this.ibl.brdf);
       this.ibl = null;
     }
+  }
+
+  dispose(): void {
+    if (!this.gl) return;
+    deleteShaders(this.gl, this.programs);
+    this.releaseFrameResources();
   }
 }
