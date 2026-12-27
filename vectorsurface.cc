@@ -3291,9 +3291,24 @@ void VectorMesh::output(VectorLayer& layer, const vector<Index>& members,
     (triangles[i].hidden || layerOf[i] > current);
   };
 
+  if(all) {
+    // Some renderers paint a pixel on the boundary between two triangles with
+    // the color of the latter. Where surfaces pass through each other, they
+    // exchange levels: alternate the order so that they don't both leave the
+    // same color there.
+    for(Index i : members)
+      if(triangles[i].level == none || triangles[i].level % 2 == 0)
+        addVisible(builder,i);
+    for(size_t k=members.size(); k > 0; --k) {
+      Index i=members[k-1];
+      if(triangles[i].level != none && triangles[i].level % 2)
+        addVisible(builder,i);
+    }
+  }
+
   for(Index i : members) {
+    if(all) break;
     addVisible(builder,i);
-    if(layer.opacity < 1.0) continue;
     const Triangle& t=triangles[i];
     for(int k=0; k < 3; ++k) {
       Index N=neighbors[3*(size_t) i+k].triangle;
