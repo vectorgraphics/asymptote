@@ -394,13 +394,19 @@ export function resize() {
     setAsyProjection(false);
   }
 
+  // An embedded frame's viewport *is* the box it was handed, so the canvas has to
+  // fill it exactly: any shortfall shows through to whatever lies beneath. A
+  // standalone page gets an even white border instead, applied as a margin below,
+  // which is why the inset is counted on both sides of each axis.
+  const inset = W.absolute || W.embedded ? 0 : 5;
+
   if (W.absolute && !W.embedded) {
     W.canvasWidth = W.canvasWidth0 * window.devicePixelRatio;
     W.canvasHeight = W.canvasHeight0 * window.devicePixelRatio;
   } else {
     let Aspect = W.canvasWidth0 / W.canvasHeight0;
-    W.canvasWidth = max(window.innerWidth - 10, 10);
-    W.canvasHeight = max(window.innerHeight - 10, 10);
+    W.canvasWidth = max(window.innerWidth - 2 * inset, 10);
+    W.canvasHeight = max(window.innerHeight - 2 * inset, 10);
 
     if (!W.orthographic && !getAsyProjection() && W.canvasWidth < W.canvasHeight * Aspect)
       W.zoom0 *= W.canvasWidth / (W.canvasHeight * Aspect);
@@ -412,6 +418,15 @@ export function resize() {
 
   W.canvas.width = W.canvasWidth;
   W.canvas.height = W.canvasHeight;
+
+  // A standalone page takes its white border from an even margin on a block
+  // canvas, which also drops the line-box space an inline canvas leaves below
+  // itself. Embedded frames are left alone: theirs has to reach every edge of
+  // the box it was handed.
+  if (inset) {
+    W.canvas.style.display = "block";
+    W.canvas.style.margin = `${inset}px`;
+  }
 
   maxViewportWidth = window.innerWidth;
   maxViewportHeight = window.innerHeight;
