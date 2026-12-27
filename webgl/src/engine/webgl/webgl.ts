@@ -23,6 +23,21 @@ import { initShaders, deleteShaders, ShaderPrograms } from "./shaders";
 import { drawBatch, BatchBufferMap, DrawSceneState } from "./draw";
 import { buildIBLTextures, roughnessStepCount } from "./ibl";
 
+/** The document a page shares state through.
+ *
+ *  Frames of one page share a GL context and its compiled programs via the top
+ *  document, but reading `.document` off a cross-origin `window.top` throws, and
+ *  an unguarded read takes the whole page down with it. Falling back to this
+ *  frame's own document shares nothing -- every frame keeps a context of its
+ *  own, which is what each page did before there was one to share. */
+function sharedDocument(): any {
+  try {
+    return window.top.document;
+  } catch {
+    return document;
+  }
+}
+
 export class WebGLEngine implements Renderer {
   private gl: any; // WebGL rendering context
   /** The engine surface (offscreen when embedded); exposed for dom/canvas
@@ -138,7 +153,7 @@ export class WebGLEngine implements Renderer {
   }
 
   private initGL() {
-    const p = window.top.document as any;
+    const p = sharedDocument();
 
     // (The 2D compositing context for the visible canvas is obtained by the
     // orchestrator on the dom/canvas side, as in the legacy code's
@@ -182,7 +197,7 @@ export class WebGLEngine implements Renderer {
   }
 
   private saveAttributes() {
-    const doc = window.top.document as any;
+    const doc = sharedDocument();
     const a = W.webgl2 ? doc.asygl2[this.alpha] : doc.asygl[this.alpha];
 
     const attributes = {
@@ -199,7 +214,7 @@ export class WebGLEngine implements Renderer {
   }
 
   private restoreAttributes() {
-    const doc = window.top.document as any;
+    const doc = sharedDocument();
     let a = W.webgl2 ? doc.asygl2[this.alpha] : doc.asygl[this.alpha];
 
     this.gl = a.gl;

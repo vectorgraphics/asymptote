@@ -182,7 +182,11 @@ async function drawFrame() {
 // ---------------------------------------------------------------------------
 export function webGLStart() {
   W.canvas = document.getElementById("Asymptote") as HTMLCanvasElement;
-  W.embedded = window.top.document != document;
+  // Comparing the windows is enough to know whether this page is framed, and
+  // unlike reading `.document` off `window.top` it cannot throw at a
+  // cross-origin embedder -- which would otherwise abort startup before a
+  // single frame is drawn.
+  W.embedded = window.top !== window;
 
   const alpha = W.background[3] < 1;
   renderer = createRenderer();

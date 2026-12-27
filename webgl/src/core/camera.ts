@@ -84,24 +84,41 @@ export let fitWidth = 0,
 // ---------------------------------------------------------------------------
 // DOM/window helpers for Asymptote interop
 // ---------------------------------------------------------------------------
+// The Asymptote web app hooks live on the top or parent window. Touching a
+// property of a cross-origin frame throws, and these hooks are optional: an
+// unreachable window just means there is no host page to talk to, which is
+// also what an unhooked page looks like.
+
 export function getAsyWebApplication(): any | null {
-  const wtop = window.top as any;
-  return wtop.asyWebApplication;
+  try {
+    return (window.top as any).asyWebApplication;
+  } catch {
+    return null;
+  }
 }
 
 export function setAsyWebApplication(asyWebApp) {
-  const wtop = window.top as any;
-  wtop.asyWebApplication = asyWebApp;
+  try {
+    (window.top as any).asyWebApplication = asyWebApp;
+  } catch {
+    // Cross-origin: nowhere to publish.
+  }
 }
 
 export function getAsyProjection(): boolean | null {
-  const wparent = window.parent as any;
-  return wparent.asyProjection;
+  try {
+    return (window.parent as any).asyProjection;
+  } catch {
+    return null;
+  }
 }
 
 export function setAsyProjection(value: boolean) {
-  const wparent = window.parent as any;
-  wparent.asyProjection = value;
+  try {
+    (window.parent as any).asyProjection = value;
+  } catch {
+    // Cross-origin: nowhere to record.
+  }
 }
 
 // ---------------------------------------------------------------------------
