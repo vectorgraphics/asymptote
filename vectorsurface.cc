@@ -294,6 +294,11 @@ class VectorMesh {
   };
   vector<Curve> curves;
 
+  // Patches that are joined, directly or indirectly, along sides belong to the
+  // same component.
+  vector<Index> component;
+  vector<char> isflat; // Does each patch lie in a plane?
+
   unordered_map<Key,Index,KeyHash> curveVertex; // Vertices on curves
   double fuzz;        // Size of roundoff errors in eye coordinates
 
@@ -319,6 +324,8 @@ public:
   Index weld(const Vec3& v,
              unordered_map<Key,vector<Index>,KeyHash>& cells);
   void addPatches();
+  void findComponents();
+  bool flat(const VectorPatch& p) const {return isflat[&p-&patches[0]];}
   void evaluate(const VectorPatch& p, double u, double v,
                 Vec3& z, Vec3& n) const;
   Vec3 normal(const VectorPatch& p, double u, double v) const;
@@ -391,6 +398,10 @@ public:
   };
   typedef unordered_map<Index,vector<Cut> > Cuts;
   void cut(const Cuts& cuts);
+  bool joined(const Triangle& s, const Triangle& t) const {
+    return component[corners[s.c[0]].patch] ==
+      component[corners[t.c[0]].patch];
+  }
   void cutIntersections();
   void discardNoise();
   bool findGroups();
@@ -591,6 +602,46 @@ void VectorMesh::addPatches()
       sides[4*p+i].curve=match;
       sides[4*p+i].reversed=reversed;
     }
+  }
+  findComponents();
+}
+
+// Return the representative of the set containing i.
+static Index findRoot(vector<Index>& parent, Index i)
+{
+  while(parent[i] != i) i=parent[i]=parent[parent[i]];
+  return i;
+}
+
+void VectorMesh::findComponents()
+{
+  size_t n=patches.size();
+  component.resize(n);
+  vector<Index> owner(curves.size(),none);
+  for(size_t p=0; p < n; ++p) {
+    component[p]=p;
+    int nsides=patches[p].triangular ? 3 : 4;
+    for(int i=0; i < nsides; ++i) {
+      Index& q=owner[sides[4*p+i].curve];
+      if(q == none) q=p;
+      else component[findRoot(component,p)]=findRoot(component,q);
+    }
+  }
+  for(size_t p=0; p < n; ++p) component[p]=findRoot(component,p);
+
+  isflat.assign(n,1);
+  for(size_t p=0; p < n; ++p) {
+    const Vec3 *P=patches[p].P;
+    size_t m=patches[p].triangular ? 10 : 16;
+    Vec3 normal;
+    for(size_t i=1; i < m; ++i)
+      for(size_t j=1; j < i; ++j) {
+        Vec3 c=cross(P[i]-P[0],P[j]-P[0]);
+        if(length(c) > length(normal)) normal=c;
+      }
+    normal=unit(normal);
+    for(size_t i=1; i < m; ++i)
+      if(fabs(dot(normal,P[i]-P[0])) > fuzz) isflat[p]=0;
   }
 }
 
