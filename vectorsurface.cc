@@ -390,6 +390,7 @@ public:
   void cutIntersections();
   void discardNoise();
   bool findGroups();
+  bool contains(const Triangle& t, const Vec2& z) const;
   void findLevels();
   void compareDepths();
   void removeHidden();
@@ -2165,6 +2166,21 @@ bool VectorMesh::findGroups()
   return true;
 }
 
+// Does triangle t contain the point z of the image? If z lies on an edge, it
+// belongs to precisely one of the triangles on either side.
+bool VectorMesh::contains(const Triangle& t, const Vec2& z) const
+{
+  int left=0;
+  for(int k=0; k < 3; ++k) {
+    Index a=corners[t.c[k]].vertex;
+    Index b=corners[t.c[(k+1)%3]].vertex;
+    bool forward=a < b;
+    if(!forward) std::swap(a,b);
+    if((cross(vertices[a].z,vertices[b].z,z) >= 0.0) == forward) ++left;
+  }
+  return left == 0 || left == 3;
+}
+
 // Determine how many triangles of its group lie in front of each triangle.
 void VectorMesh::findLevels()
 {
@@ -2180,11 +2196,7 @@ void VectorMesh::findLevels()
     const Triangle& f=triangles[o.front];
     Triangle& b=triangles[o.back];
     Vec2 z=(1.0/3.0)*(point(b,0).z+point(b,1).z+point(b,2).z);
-    double A=cross(point(f,0).z,point(f,1).z,z);
-    double B=cross(point(f,1).z,point(f,2).z,z);
-    double C=cross(point(f,2).z,point(f,0).z,z);
-    if((A >= 0.0 && B >= 0.0 && C >= 0.0) ||
-       (A < 0.0 && B < 0.0 && C < 0.0)) ++b.level;
+    if(contains(f,z)) ++b.level;
   }
   // The levels determine the order in which to paint the triangles.
   for(size_t i=0; i < overlaps.size(); ++i) {
