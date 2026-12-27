@@ -2149,15 +2149,55 @@ bool VectorMesh::findGroups()
     }
   if(!any) return false;
 
+  auto together=[&](const Overlap& o) {
+    Index g=triangles[o.front].group;
+    return g != none && g == triangles[o.back].group;
+  };
+  // An edge of the surface might belong to a triangle so thin that its overlaps
+  // were ignored. Then use the opposite side of that triangle instead.
+  vector<char> thinEdge(triangles.size(),0);
+  auto sliver=[&](Index i) {
+    Vec2 A[3];
+    for(int k=0; k < 3; ++k) A[k]=point(triangles[i],k).z;
+    return thin(polygon(A),0.1*scene.outlineTolerance);
+  };
+  auto exposed=[&](Index i, int k) {
+    const Neighbor& N=neighbors[3*(size_t) i+k];
+    return N.triangle == none || !N.smooth;
+  };
+  vector<Index> pending;
+  for(size_t i=0; i < triangles.size(); ++i)
+    if(triangles[i].group != none &&
+       (exposed(i,0) || exposed(i,1) || exposed(i,2)) &&
+       sliver(i)) {
+      thinEdge[i]=1;
+      pending.push_back(i);
+    }
+  while(!pending.empty()) {
+    Index i=pending.back();
+    pending.pop_back();
+    for(int k=0; k < 3; ++k) {
+      if(exposed(i,k)) continue;
+      Index N=neighbors[3*(size_t) i+k].triangle;
+      if(thinEdge[N] || !sliver(N)) continue;
+      thinEdge[N]=1;
+      pending.push_back(N);
+    }
+  }
+
+  unordered_map<Key,char,KeyHash> obscures;
+  for(const Overlap& o : overlaps)
+    if(together(o) && thinEdge[o.front]) obscures[Key(o.front,o.back)]=1;
+
   Cuts cuts;
-  Polygon P;
   for(const Overlap& o : overlaps) {
     const Triangle& f=triangles[o.front];
-    const Triangle& b=triangles[o.back];
-    if(f.group == none || f.group != b.group) continue;
+    if(!together(o)) continue;
     for(int k=0; k < 3; ++k) {
-      const Neighbor& N=neighbors[3*(size_t) o.front+k];
-      if(N.triangle != none && N.smooth) continue;
+      if(!exposed(o.front,k)) {
+        Index N=neighbors[3*(size_t) o.front+k].triangle;
+        if(!thinEdge[N] || obscures.count(Key(N,o.back))) continue;
+      }
       Cut c={point(f,k).z,point(f,(k+1)%3).z};
       if(length(c.b-c.a) > 1.0e-5) cuts[o.back].push_back(c);
     }
