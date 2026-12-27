@@ -221,5 +221,12 @@ fn fragment_blend(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<
   //     FALLBACK_SURFACE_FORMAT in webgpu.ts), so encoding would make blend's output
   //     the one gamma-shifted place in the pipeline.
 
+  // `mix` carries a fragment's own alpha into the result, so a pixel the lists cover
+  // would be presented as partly transparent and show whatever sits behind the canvas
+  // through it -- the page's own background, or in an embedder a preview image laid
+  // under the frame. Raising the alpha to the background's makes an opaque background
+  // opaque, which is what the frame was cleared to, and leaves a translucent one be.
+  outColor.a = max(outColor.a, background.a);
+
   return outColor;
 }

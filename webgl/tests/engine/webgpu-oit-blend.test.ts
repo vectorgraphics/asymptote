@@ -65,6 +65,14 @@ function blendOver(base: number[], color: number[]): number[] {
   return base.map((v, i) => v * (1 - a) + color[i] * a);
 }
 
+/** `outColor.a = max(outColor.a, background.a)`. `blendOver` carries a fragment's own
+ *  alpha into the result, which would present a composited pixel as partly transparent;
+ *  an opaque background has nothing behind it to show through, so the alpha is raised to
+ *  that, and a translucent one is left alone. Mirrors the last line of `blend.wgsl`. */
+function clampAlpha(color: number[], background: number[]): number[] {
+  return [color[0], color[1], color[2], Math.max(color[3], background[3])];
+}
+
 /** Model `fragment_blend` for one pixel. */
 function cpuBlend(input: BlendInput): BlendResult {
   const size = input.fragments.length;
@@ -88,7 +96,8 @@ function cpuBlend(input: BlendInput): BlendResult {
   let k = 0;
   while (k < size && occluded(input.fragments[k].depth)) ++k;
   const n = size - k;
-  if (n === 0) return { color: outColor };
+  if (n === 0) return { color: clampAlpha(outColor, input.background) };
+
 
   // What gets composited, in what order -- the one place the two branches differ.
   let order: ListFragment[];
@@ -130,7 +139,7 @@ function cpuBlend(input: BlendInput): BlendResult {
 
   if (input.reverse) order = [...order].reverse();
   for (const f of order) outColor = blendOver(outColor, f.color);
-  return { color: outColor };
+  return { color: clampAlpha(outColor, input.background) };
 }
 
 /** A fragment set with distinct depths. Ties have no defined composite order in either
@@ -262,7 +271,11 @@ describe("the composite's base and its culling", () => {
       fragments: list,
       arraySize: BLEND_SMALL_SIZE,
     };
-    expect(cpuBlend(input)).toEqual({ color: blendOver([...CAPTURE_COLOR, 1], list[1].color) });
+    // `clampAlpha` is the shader's last step, so the reference has it too: these
+    // fragments are half transparent by design, and only their RGB discriminates.
+    expect(cpuBlend(input)).toEqual({
+      color: clampAlpha(blendOver([...CAPTURE_COLOR, 1], list[1].color), BACKGROUND),
+    });
 
     // Without the skip loop both hidden fragments would composite over the surface
     // hiding them -- which is why 6 calls this loop load-bearing rather than defensive.
@@ -309,7 +322,7 @@ describe("the composite's base and its culling", () => {
     for (const f of [...list].sort((a, b) => b.depth - a.depth)) {
       expected = blendOver(expected, f.color);
     }
-    expect(cpuBlend(input)).toEqual({ color: expected });
+    expect(cpuBlend(input)).toEqual({ color: clampAlpha(expected, BACKGROUND) });
 
     // The same list under an opaque surface is a different pixel: its base is the captured
     // colour rather than the clear one. So this is not passing on the input alone.
@@ -346,6 +359,24 @@ describe("the composite's base and its culling", () => {
     expect(cpuBlend({ ...input, fragments: [{ color: [1, 1, 1, 1], depth: 0.5 }] })).toEqual({
       color: [1, 1, 1, 1],
     });
+  });
+
+  it("presents a composited pixel as opaque when the background is", () => {
+    const input: BlendInput = {
+      captureDepth: 0,
+      captureColor: CAPTURE_COLOR,
+      background: BACKGROUND,
+      fragments: [{ color: [1, 0, 0, 0.3], depth: 0.5 }],
+      arraySize: BLEND_SMALL_SIZE,
+    };
+    // Unclamped, `mix` leaves this pixel partly transparent...
+    expect(blendOver([...BACKGROUND], input.fragments[0].color)[3]).toBeLessThan(1);
+    // ...which is how whatever sits behind the canvas came to show through it.
+    expect(cpuBlend(input).color[3]).toBe(1);
+
+    // A translucent background keeps the alpha it composites to, raised only to its own.
+    const half: BlendInput = { ...input, background: [0, 0, 0, 0.5] };
+    expect(cpuBlend(half).color[3]).toBe(0.5);
   });
 });
 
