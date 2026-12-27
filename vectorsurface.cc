@@ -1529,6 +1529,24 @@ bool VectorMesh::coincident(const Triangle& s, const Triangle& t,
     dot(unit(m),unit(n)) > 0.98;
 }
 
+// Clip the segment from p to q to the triangle with vertices z, returning in a
+// and b the interval that remains, as fractions of the segment.
+static bool clip(const Vec2 *z, const Vec2& p, const Vec2& q, double& a,
+                 double& b)
+{
+  double s=cross(z[0],z[1],z[2]) >= 0.0 ? 1.0 : -1.0;
+  a=0.0;
+  b=1.0;
+  for(int k=0; k < 3; ++k) {
+    double f=s*cross(z[k],z[(k+1)%3],p);
+    double g=s*cross(z[k],z[(k+1)%3],q);
+    if(f <= 0.0 && g <= 0.0) return false;
+    if(f < 0.0) a=std::max(a,f/(f-g));
+    else if(g < 0.0) b=std::min(b,f/(f-g));
+  }
+  return a < b;
+}
+
 // Divide triangles that pass through each other.
 void VectorMesh::cutIntersections()
 {
@@ -1577,283 +1595,407 @@ void VectorMesh::cutIntersections()
   cut(cuts);
 }
 
+// A triangle, divided into smaller ones so that given segments are composed of
+// their sides
+struct Subdivision {
+  // Points and segments, in bp, that are closer together than this coincide.
+  static constexpr double fuzz=1.0e-6;
+
+  struct Node {
+    Vec2 z;
+    int edge;     // Edge containing this node (3: interior, 4: a corner)
+    Index vertex; // of the mesh, once known
+  };
+  struct Piece {
+    Index n[3];   // Counterclockwise
+  };
+  vector<Node> nodes;
+  vector<Piece> pieces;
+  vector<Key> fixed; // Sides that belong to a segment
+
+  // The vertices must be in counterclockwise order; let edge k join z[k] to
+  // z[(k+1)%3].
+  Subdivision(const Vec2 *z) {
+    for(int k=0; k < 3; ++k) {
+      Node N={z[k],4,none};
+      nodes.push_back(N);
+    }
+    Piece p={{0,1,2}};
+    pieces.push_back(p);
+  }
+
+  const Vec2& z(Index i) const {return nodes[i].z;}
+  double turn(Index a, Index b, Index c) const {
+    return cross(z(a),z(b),z(c));
+  }
+  bool isFixed(Index a, Index b) const {
+    return std::find(fixed.begin(),fixed.end(),pairKey(a,b)) != fixed.end();
+  }
+  // Return the piece with the directed side from a to b, and its position.
+  Index find(Index a, Index b, int& k) const {
+    for(size_t i=0; i < pieces.size(); ++i)
+      for(k=0; k < 3; ++k)
+        if(pieces[i].n[k] == a && pieces[i].n[(k+1)%3] == b) return i;
+    return none;
+  }
+
+  // Does side (a,b) lie along an edge of the original triangle?
+  int edge(Index a, Index b) const {
+    for(int e=0; e < 3; ++e)
+      if(onEdge(a,e) && onEdge(b,e)) return e;
+    return 3;
+  }
+  bool onEdge(Index i, int e) const {
+    return nodes[i].edge == e ||
+      (nodes[i].edge == 4 && ((int) i == e || (int) i == (e+1)%3));
+  }
+
+  // Add a node on the side from a to b.
+  Index divide(Index a, Index b, Vec2 q) {
+    Vec2 d=z(b)-z(a);
+    q=z(a)+(dot(q-z(a),d)/dot(d,d))*d;
+    Node N={q,edge(a,b),none};
+    Index c=nodes.size();
+    nodes.push_back(N);
+    for(int side=0; side < 2; ++side) {
+      int k;
+      Index i=find(a,b,k);
+      if(i != none) {
+        Piece p=pieces[i];
+        pieces[i].n[(k+1)%3]=c;
+        p.n[k]=c;
+        pieces.push_back(p);
+      }
+      std::swap(a,b);
+    }
+    auto p=std::find(fixed.begin(),fixed.end(),pairKey(a,b));
+    if(p != fixed.end()) {
+      *p=pairKey(a,c);
+      fixed.push_back(pairKey(c,b));
+    }
+    return c;
+  }
+
+  // Add a node at q.
+  Index insert(const Vec2& q) {
+    for(size_t i=0; i < nodes.size(); ++i)
+      if(length(z(i)-q) < 8.0*fuzz) return i;
+    // Find the piece that contains q.
+    Index best=none;
+    int side=0;
+    double greatest=-DBL_MAX;
+    for(size_t i=0; i < pieces.size(); ++i) {
+      double least=DBL_MAX;
+      int l=0;
+      for(int k=0; k < 3; ++k) {
+        const Vec2& a=z(pieces[i].n[k]);
+        const Vec2& b=z(pieces[i].n[(k+1)%3]);
+        double h=cross(a,b,q)/length(b-a);
+        if(h < least) {
+          least=h;
+          l=k;
+        }
+      }
+      if(least > greatest) {
+        greatest=least;
+        best=i;
+        side=l;
+      }
+    }
+    Piece p=pieces[best];
+    if(greatest < fuzz) return divide(p.n[side],p.n[(side+1)%3],q);
+    Node N={q,3,none};
+    Index c=nodes.size();
+    nodes.push_back(N);
+    for(int k=0; k < 3; ++k) {
+      Piece r={{p.n[k],p.n[(k+1)%3],c}};
+      if(k == 0) pieces[best]=r;
+      else pieces.push_back(r);
+    }
+    return c;
+  }
+
+  // Replace the side from a to b by the other diagonal, from c to d, of the
+  // quadrilateral formed by the pieces that share it, if that is convex.
+  bool flip(Index a, Index b, Index& c, Index& d) {
+    int k,l;
+    Index i=find(a,b,k);
+    Index j=find(b,a,l);
+    if(i == none || j == none) return false;
+    c=pieces[i].n[(k+2)%3];
+    d=pieces[j].n[(l+2)%3];
+    double least=fuzz*length(z(d)-z(c));
+    if(turn(c,d,b) <= least || turn(d,c,a) <= least) return false;
+    Piece p={{c,d,b}},q={{d,c,a}};
+    pieces[i]=p;
+    pieces[j]=q;
+    return true;
+  }
+
+  // Do segments (a,b) and (c,d), which have no point in common, cross?
+  bool crosses(Index a, Index b, Index c, Index d) const {
+    if(a == c || a == d || b == c || b == d) return false;
+    return (turn(a,b,c) > 0.0) != (turn(a,b,d) > 0.0) &&
+      (turn(c,d,a) > 0.0) != (turn(c,d,b) > 0.0);
+  }
+
+  // Ensure that the segment from a to b is composed of sides.
+  void join(Index a, Index b) {
+    vector<Key> stack(1,Key(a,b));
+    // This limit is only a precaution.
+    for(size_t count=0; !stack.empty() && count < 1000; ++count) {
+      Key s=stack.back();
+      stack.pop_back();
+      a=s.a;
+      b=s.b;
+      int k;
+      if(a == b || isFixed(a,b)) continue;
+      if(find(a,b,k) != none || find(b,a,k) != none) {
+        fixed.push_back(pairKey(a,b));
+        continue;
+      }
+      // Does the segment pass through a node or cross another segment?
+      Index middle=none;
+      Vec2 d=z(b)-z(a);
+      double L=length(d);
+      for(size_t i=0; i < nodes.size() && middle == none; ++i) {
+        if(i == a || i == b) continue;
+        double t=dot(z(i)-z(a),d)/L;
+        if(t > 0.0 && t < L && fabs(cross(d,z(i)-z(a))) < fuzz*L) middle=i;
+      }
+      for(size_t i=0; i < fixed.size() && middle == none; ++i) {
+        Index c=fixed[i].a;
+        Index e=fixed[i].b;
+        if(!crosses(a,b,c,e)) continue;
+        double f=turn(a,b,c);
+        double g=turn(a,b,e);
+        Vec2 q=interp(z(c),z(e),f/(f-g));
+        for(Index n : {a,b,c,e})
+          if(length(z(n)-q) < 8.0*fuzz) middle=n;
+        if(middle == none) middle=divide(c,e,q);
+        else if(middle == a || middle == b) middle=none;
+      }
+      if(middle != none) {
+        stack.push_back(Key(middle,b));
+        stack.push_back(Key(a,middle));
+        continue;
+      }
+
+      // Exchange the sides that cross the segment.
+      vector<Key> crossing;
+      for(const Piece& p : pieces)
+        for(int k=0; k < 3; ++k) {
+          Index c=p.n[k];
+          Index e=p.n[(k+1)%3];
+          if(c < e && crosses(a,b,c,e)) crossing.push_back(Key(c,e));
+        }
+      size_t limit=4*crossing.size()*crossing.size()+8;
+      for(size_t i=0; i < crossing.size() && i < limit; ++i) {
+        Index c,e;
+        Key s=crossing[i];
+        if(isFixed(s.a,s.b)) continue;
+        if(!flip(s.a,s.b,c,e)) crossing.push_back(s);
+        else if(crosses(a,b,c,e)) crossing.push_back(Key(c,e));
+      }
+      if(find(a,b,k) != none || find(b,a,k) != none)
+        fixed.push_back(pairKey(a,b));
+    }
+  }
+
+  void add(const Vec2& p, const Vec2& q) {
+    Index a=insert(p);
+    join(a,insert(q));
+  }
+
+  // Avoid slivers where possible, by making the triangulation Delaunay except
+  // at fixed sides.
+  void improve() {
+    for(int pass=0; pass < 8; ++pass) {
+      bool changed=false;
+      for(size_t i=0; i < pieces.size(); ++i)
+        for(int k=0; k < 3; ++k) {
+          Index a=pieces[i].n[k];
+          Index b=pieces[i].n[(k+1)%3];
+          Index c=pieces[i].n[(k+2)%3];
+          int l;
+          Index j=find(b,a,l);
+          if(a > b || j == none || isFixed(a,b)) continue;
+          Index d=pieces[j].n[(l+2)%3];
+          // Compare the sum of the angles opposite this side with pi.
+          Vec2 p=z(a)-z(c),q=z(b)-z(c),r=z(b)-z(d),s=z(a)-z(d);
+          double e=cross(p,q)*dot(r,s)+dot(p,q)*cross(r,s);
+          double size=length(p)*length(q)*length(r)*length(s);
+          if(e < -1.0e-9*size && flip(a,b,c,d)) changed=true;
+        }
+      if(!changed) break;
+    }
+  }
+};
+
 // Divide triangles along the given segments, maintaining a conforming mesh.
 void VectorMesh::cut(const Cuts& cuts)
 {
   if(cuts.empty()) return;
+  const double fuzz=8.0*Subdivision::fuzz;
 
-  // Weld the points where cuts cross edges of the original mesh.
-  const double fuzz=1.0e-6;
-  struct EdgePoint {
-    double t;
-    Index vertex;
+  // New vertices on the edges of the original mesh
+  unordered_map<Key,vector<Index>,KeyHash> edgePoints;
+  // The index of the vertex that is seen at z on an edge, creating it if there
+  // isn't already one there.
+  auto edgeVertex=[&](Index a, Index b, const Vec2& z) {
+    if(a > b) std::swap(a,b);
+    vector<Index>& E=edgePoints[Key(a,b)];
+    for(Index e : E)
+      if(length(vertices[e].z-z) < fuzz) return e;
+    Vec2 d=vertices[b].z-vertices[a].z;
+    double L=dot(d,d);
+    double s=L > 0.0 ? dot(z-vertices[a].z,d)/L : 0.0;
+    Vertex V=vertices[a];
+    const Vertex& B=vertices[b];
+    V.depth=interp(V.depth,B.depth,s);
+    V.z=interp(V.z,B.z,s);
+    V.v=interp(V.v,B.v,s);
+    Index e=vertices.size();
+    vertices.push_back(V);
+    E.push_back(e);
+    return e;
   };
-  unordered_map<Key,vector<EdgePoint>,KeyHash> edgePoints;
 
-  // A vertex of a piece of a triangle: barycentric coordinates and, if it
-  // lies on an edge of the triangle, the index of that edge
-  struct Node {
-    Vec2 z;
-    int edge;    // Edge containing this node (3: interior, 4: a corner)
-    int corner;
-  };
-  typedef vector<Node> Piece;
-  unordered_map<Index,vector<Piece> > divided;
-
-  // Interior vertices, shared by the pieces of a triangle
-  for(const auto& c : cuts) {
-    const Triangle& t=triangles[c.first];
-    Vec2 z[3];
-    for(int k=0; k < 3; ++k) z[k]=point(t,k).z;
-    Piece whole;
+  // The vertices of a triangle, in counterclockwise order
+  auto oriented=[&](const Triangle& t, Index *v, int *c) {
+    bool forward=cross(point(t,0).z,point(t,1).z,point(t,2).z) >= 0.0;
     for(int k=0; k < 3; ++k) {
-      Node N={z[k],4,k};
-      whole.push_back(N);
+      c[k]=forward ? k : 2-k;
+      v[k]=corners[t.c[c[k]]].vertex;
     }
-    vector<Piece> pieces(1,whole);
-    for(const Cut& cut : c.second) {
-      Vec2 d=cut.b-cut.a;
-      double L=length(d);
-      Vec2 u=(1.0/L)*d;
-      vector<Piece> next;
-      for(const Piece& Q : pieces) {
-        size_t n=Q.size();
-        vector<double> h(n);
-        double low=0.0,high=0.0;
-        for(size_t k=0; k < n; ++k) {
-          h[k]=cross(u,Q[k].z-cut.a);
-          if(fabs(h[k]) < fuzz) h[k]=0.0;
-          low=std::min(low,h[k]);
-          high=std::max(high,h[k]);
-        }
-        // Does the cut pass through this piece?
-        bool through=low < 0.0 && high > 0.0;
-        if(through) {
-          double s0=DBL_MAX,s1=-DBL_MAX;
-          for(size_t k=0; k < n; ++k) {
-            size_t l=(k+1)%n;
-            if(h[k] == 0.0) {
-              double s=dot(u,Q[k].z-cut.a);
-              s0=std::min(s0,s);
-              s1=std::max(s1,s);
-            } else if(h[k]*h[l] < 0.0) {
-              double s=dot(u,interp(Q[k].z,Q[l].z,h[k]/(h[k]-h[l]))-cut.a);
-              s0=std::min(s0,s);
-              s1=std::max(s1,s);
-            }
-          }
-          through=std::min(s1,L)-std::max(s0,0.0) > 1.0e-5;
-        }
-        if(!through) {
-          next.push_back(Q);
-          continue;
-        }
-        Piece R[2];
-        for(size_t k=0; k < n; ++k) {
-          size_t l=(k+1)%n;
-          if(h[k] >= 0.0) R[0].push_back(Q[k]);
-          if(h[k] <= 0.0) R[1].push_back(Q[k]);
-          if(h[k]*h[l] < 0.0) {
-            Node N;
-            N.z=interp(Q[k].z,Q[l].z,h[k]/(h[k]-h[l]));
-            N.corner=0;
-            // Does this side lie along an edge of the original triangle?
-            const Node& a=Q[k];
-            const Node& b=Q[l];
-            N.edge=3;
-            for(int e=0; e < 3; ++e) {
-              bool onA=a.edge == e ||
-                (a.edge == 4 && (a.corner == e || a.corner == (e+1)%3));
-              bool onB=b.edge == e ||
-                (b.edge == 4 && (b.corner == e || b.corner == (e+1)%3));
-              if(onA && onB) N.edge=e;
-            }
-            R[0].push_back(N);
-            R[1].push_back(N);
-          }
-        }
-        for(int r=0; r < 2; ++r)
-          if(R[r].size() >= 3) next.push_back(R[r]);
-      }
-      pieces.swap(next);
-      if(pieces.size() > 256) break;
-    }
-    divided[c.first]=pieces;
+    return forward;
+  };
 
-    // Register the points where cuts meet the edges of this triangle.
-    for(const Piece& Q : pieces) {
-      for(const Node& N : Q) {
-        if(N.edge > 2) continue;
-        Index a=corners[t.c[N.edge]].vertex;
-        Index b=corners[t.c[(N.edge+1)%3]].vertex;
-        if(a > b) std::swap(a,b);
-        Vec2 d=vertices[b].z-vertices[a].z;
-        double L=dot(d,d);
-        double s=L > 0.0 ? dot(N.z-vertices[a].z,d)/L : 0.0;
-        vector<EdgePoint>& E=edgePoints[Key(a,b)];
-        bool found=false;
-        for(const EdgePoint& e : E)
-          if(length(vertices[e.vertex].z-N.z) < 8.0*fuzz) found=true;
-        if(found) continue;
-        Vertex V=vertices[a];
-        const Vertex& B=vertices[b];
-        V.depth=interp(V.depth,B.depth,s);
-        V.z=interp(V.z,B.z,s);
-        V.v=interp(V.v,B.v,s);
-        EdgePoint e={s,(Index) vertices.size()};
-        vertices.push_back(V);
-        E.push_back(e);
+  unordered_map<Index,Subdivision> divided;
+  for(const auto& c : cuts) {
+    Index v[3];
+    int order[3];
+    oriented(triangles[c.first],v,order);
+    Vec2 z[3];
+    for(int k=0; k < 3; ++k) z[k]=vertices[v[k]].z;
+    Subdivision D(z);
+    for(const Cut& s : c.second) {
+      double a,b;
+      if(!clip(z,s.a,s.b,a,b) || (b-a)*length(s.b-s.a) < fuzz) continue;
+      Vec2 p=interp(s.a,s.b,a);
+      Vec2 q=interp(s.a,s.b,b);
+      bool redundant=false; // Does this lie along an edge of the triangle?
+      for(int k=0; k < 3; ++k) {
+        Vec2 d=z[(k+1)%3]-z[k];
+        double least=fuzz*length(d);
+        if(fabs(cross(d,p-z[k])) < least && fabs(cross(d,q-z[k])) < least)
+          redundant=true;
       }
+      if(!redundant) D.add(p,q);
     }
+    if(D.nodes.size() == 3) continue;
+    for(Subdivision::Node& N : D.nodes)
+      if(N.edge < 3) N.vertex=edgeVertex(v[N.edge],v[(N.edge+1)%3],N.z);
+    divided.insert(std::make_pair(c.first,D));
   }
 
   // Construct the new triangles.
   vector<Triangle> result;
   size_t n=triangles.size();
   for(size_t i=0; i < n; ++i) {
-    Triangle t=triangles[i];
+    const Triangle t=triangles[i];
     Index v[3];
-    for(int k=0; k < 3; ++k) v[k]=corners[t.c[k]].vertex;
-    const vector<EdgePoint> *E[3];
+    int order[3];
+    bool forward=oriented(t,v,order);
+    const vector<Index> *E[3];
     bool any=false;
     for(int k=0; k < 3; ++k) {
       auto e=edgePoints.find(pairKey(v[k],v[(k+1)%3]));
-      E[k]=e == edgePoints.end() ? NULL : &e->second;
+      E[k]=e == edgePoints.end() ? nullptr : &e->second;
       if(E[k]) any=true;
     }
-    auto D=divided.find(i);
-    if(!any && D == divided.end()) {
+    auto p=divided.find(i);
+    if(!any && p == divided.end()) {
       result.push_back(t);
       continue;
     }
-    vector<Piece> pieces;
-    if(D != divided.end()) pieces=D->second;
-    else {
-      Piece whole;
-      for(int k=0; k < 3; ++k) {
-        Node N={vertices[v[k]].z,4,k};
-        whole.push_back(N);
+
+    Vec2 z[3];
+    for(int k=0; k < 3; ++k) z[k]=vertices[v[k]].z;
+    Subdivision D=p == divided.end() ? Subdivision(z) : p->second;
+    // Conform to the neighbors of this triangle.
+    for(int k=0; k < 3; ++k) {
+      if(!E[k]) continue;
+      for(Index e : *E[k]) {
+        bool found=false;
+        for(const Subdivision::Node& N : D.nodes)
+          if(N.vertex == e) found=true;
+        if(found) continue;
+        // Find the side that contains this vertex.
+        const Vec2& q=vertices[e].z;
+        Vec2 d=z[(k+1)%3]-z[k];
+        double s=dot(q-z[k],d);
+        for(const Subdivision::Piece& P : D.pieces) {
+          bool done=false;
+          for(int l=0; l < 3 && !done; ++l) {
+            Index a=P.n[l];
+            Index b=P.n[(l+1)%3];
+            if(D.edge(a,b) == k && dot(D.z(a)-z[k],d) < s &&
+               s < dot(D.z(b)-z[k],d)) {
+              D.nodes[D.divide(a,b,q)].vertex=e;
+              done=true;
+            }
+          }
+          if(done) break;
+        }
       }
-      pieces.push_back(whole);
     }
+    D.improve();
 
-    Corner C[3]={corners[t.c[0]],corners[t.c[1]],corners[t.c[2]]};
-    Vec2 z[3]={vertices[v[0]].z,vertices[v[1]].z,vertices[v[2]].z};
+    Corner C[3];
+    for(int k=0; k < 3; ++k) C[k]=corners[t.c[order[k]]];
     double f=1.0/cross(z[0],z[1],z[2]);
-    vector<std::pair<Vec2,Index> > known; // Corners already created
-
-    // Return a corner at a given position; if vertex is none, create one.
-    auto corner=[&](const Vec2& q, Index vertex) {
-      for(const auto& K : known)
-        if(vertex != none ? corners[K.second].vertex == vertex :
-           length(K.first-q) < 8.0*fuzz) return K.second;
-      double b[3]={f*cross(q,z[1],z[2]),f*cross(z[0],q,z[2]),
-                   f*cross(z[0],z[1],q)};
+    vector<Index> index;
+    for(size_t k=0; k < D.nodes.size(); ++k) {
+      if(k < 3) {
+        index.push_back(t.c[order[k]]);
+        continue;
+      }
+      const Subdivision::Node& N=D.nodes[k];
+      double b[3]={f*cross(N.z,z[1],z[2]),f*cross(z[0],N.z,z[2]),
+                   f*cross(z[0],z[1],N.z)};
       Corner c=C[0];
       c.u=c.v=0.0;
       c.normal=Vec3();
       c.color[0]=c.color[1]=Vec3();
       Vec3 p;
-      for(int k=0; k < 3; ++k) {
-        c.u += b[k]*C[k].u;
-        c.v += b[k]*C[k].v;
-        c.normal=c.normal+b[k]*C[k].normal;
-        p=p+b[k]*vertices[v[k]].v;
-        for(int l=0; l < 2; ++l)
-          c.color[l]=c.color[l]+b[k]*C[k].color[l];
+      double depth=0.0;
+      for(int l=0; l < 3; ++l) {
+        c.u += b[l]*C[l].u;
+        c.v += b[l]*C[l].v;
+        c.normal=c.normal+b[l]*C[l].normal;
+        p=p+b[l]*vertices[v[l]].v;
+        depth += b[l]*vertices[v[l]].depth;
+        for(int m=0; m < 2; ++m)
+          c.color[m]=c.color[m]+b[l]*C[l].color[m];
       }
-      if(vertex == none) {
+      c.vertex=N.vertex;
+      if(c.vertex == none) {
         Vertex V=vertices[v[0]];
-        V.z=q;
+        V.z=N.z;
         V.v=p;
-        V.depth=b[0]*vertices[v[0]].depth+b[1]*vertices[v[1]].depth+
-          b[2]*vertices[v[2]].depth;
-        vertex=vertices.size();
+        V.depth=depth;
+        c.vertex=vertices.size();
         vertices.push_back(V);
       }
-      c.vertex=vertex;
+      index.push_back(corners.size());
       corners.push_back(c);
-      Index k=corners.size()-1;
-      known.push_back(std::make_pair(q,k));
-      return k;
-    };
-
-    auto edgeVertex=[&](const Node& N) {
-      for(const EdgePoint& e : *E[N.edge])
-        if(length(vertices[e.vertex].z-N.z) < 8.0*fuzz) return e.vertex;
-      return none;
-    };
-
-    // All of the points that might lie on the side of some piece
-    vector<Index> candidates;
-    for(const Piece& Q : pieces)
-      for(const Node& N : Q)
-        if(N.edge != 4)
-          candidates.push_back(corner(N.z,N.edge < 3 ? edgeVertex(N) : none));
-    for(int e=0; e < 3; ++e)
-      if(E[e])
-        for(const EdgePoint& p : *E[e])
-          candidates.push_back(corner(vertices[p.vertex].z,p.vertex));
-    std::sort(candidates.begin(),candidates.end());
-    candidates.erase(std::unique(candidates.begin(),candidates.end()),
-                     candidates.end());
-
-    for(const Piece& Q : pieces) {
-      // Insert any additional points along the sides of this piece, so that
-      // it conforms to its neighbors.
-      vector<Index> ring;
-      size_t n=Q.size();
-      bool collinear=false;
-      auto push=[&](Index c) {
-        if(!ring.empty() &&
-           corners[ring.back()].vertex == corners[c].vertex) return;
-        ring.push_back(c);
-      };
-      for(size_t k=0; k < n; ++k) {
-        const Node& a=Q[k];
-        const Node& b=Q[(k+1)%n];
-        push(a.edge == 4 ? t.c[a.corner] :
-             corner(a.z,a.edge < 3 ? edgeVertex(a) : none));
-        Vec2 d=b.z-a.z;
-        double L=length(d);
-        if(L == 0.0) continue;
-        d=(1.0/L)*d;
-        vector<std::pair<double,Index> > between;
-        for(Index p : candidates) {
-          Vec2 e=vertices[corners[p].vertex].z-a.z;
-          double s=dot(e,d);
-          if(s > 8.0*fuzz && s < L-8.0*fuzz && fabs(cross(d,e)) < 4.0*fuzz)
-            between.push_back(std::make_pair(s,p));
-        }
-        std::sort(between.begin(),between.end());
-        for(const auto& p : between) {
-          push(p.second);
-          collinear=true;
-        }
-      }
-      while(ring.size() > 1 &&
-            corners[ring.back()].vertex == corners[ring[0]].vertex)
-        ring.pop_back();
-      size_t m=ring.size();
-      if(m < 3) continue;
-      auto add=[&](Index a, Index b, Index c) {
-        Triangle T=t;
-        T.c[0]=a;
-        T.c[1]=b;
-        T.c[2]=c;
-        if(cross(point(T,0).z,point(T,1).z,point(T,2).z) != 0.0)
-          result.push_back(T);
-      };
-      if(collinear && m > 3) {
-        Vec2 center;
-        for(Index r : ring)
-          center=center+(1.0/m)*vertices[corners[r].vertex].z;
-        Index c=corner(center,none);
-        for(size_t k=0; k < m; ++k)
-          add(ring[k],ring[(k+1)%m],c);
-      } else
-        for(size_t k=2; k < m; ++k)
-          add(ring[0],ring[k-1],ring[k]);
+    }
+    for(const Subdivision::Piece& P : D.pieces) {
+      Triangle T=t;
+      for(int k=0; k < 3; ++k) T.c[k]=index[P.n[forward ? k : 2-k]];
+      if(cross(point(T,0).z,point(T,1).z,point(T,2).z) != 0.0)
+        result.push_back(T);
     }
   }
   triangles.swap(result);
