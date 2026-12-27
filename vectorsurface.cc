@@ -1380,6 +1380,11 @@ static bool thin(const Polygon& P, double width)
   return 2.0*area(P) <= width*perimeter(P);
 }
 
+static Polygon polygon(const Vec2 *A)
+{
+  return Polygon(A,A+3);
+}
+
 vector<Grid::Box> VectorMesh::boxes() const
 {
   size_t n=triangles.size();
@@ -1452,6 +1457,62 @@ static const double depthFuzz=1.0e-3;
 
 // Ignore overlaps smaller than this (in square bp).
 static const double overlapFuzz=1.0e-4;
+
+// Determine which vertices of the polyline P are needed to approximate, to
+// within the given tolerance, the portion between vertices a and b.
+static void reduce(const Polygon& P, size_t a, size_t b, double tolerance,
+                   vector<char>& keep)
+{
+  vector<std::pair<size_t,size_t> > stack;
+  stack.push_back(std::make_pair(a,b));
+  while(!stack.empty()) {
+    std::pair<size_t,size_t> r=stack.back();
+    stack.pop_back();
+    Vec2 a=P[r.first];
+    Vec2 d=P[r.second]-a;
+    double L=dot(d,d);
+    double worst=tolerance;
+    size_t w=0;
+    for(size_t i=r.first+1; i < r.second; ++i) {
+      Vec2 e=P[i]-a;
+      double t=L > 0.0 ? clamp01(dot(e,d)/L) : 0.0;
+      double h=length(e-t*d);
+      if(h > worst) {
+        worst=h;
+        w=i;
+      }
+    }
+    if(w == 0) continue;
+    keep[w]=1;
+    stack.push_back(std::make_pair(r.first,w));
+    stack.push_back(std::make_pair(w,r.second));
+  }
+}
+
+// Remove superfluous vertices from a closed polygon.
+static void simplify(Polygon& P, double tolerance)
+{
+  size_t n=P.size();
+  if(n < 4) return;
+  vector<char> keep(n+1,0);
+  // Begin at the vertex furthest from the first one.
+  size_t start=0;
+  for(size_t i=1; i < n; ++i)
+    if(length(P[i]-P[0]) > length(P[start]-P[0])) start=i;
+  std::rotate(P.begin(),P.begin()+start,P.end());
+  size_t middle=0;
+  for(size_t i=1; i < n; ++i)
+    if(length(P[i]-P[0]) > length(P[middle]-P[0])) middle=i;
+  if(middle == 0) return;
+  P.push_back(P[0]);
+  keep[0]=keep[middle]=keep[n]=1;
+  reduce(P,0,middle,tolerance,keep);
+  reduce(P,middle,n,tolerance,keep);
+  size_t m=0;
+  for(size_t i=0; i < n; ++i)
+    if(keep[i]) P[m++]=P[i];
+  P.resize(m);
+}
 
 // Is the separation (at most depth, in the direction of view) of triangles s
 // and t of distinct surfaces, contained in the planes a and b, small enough to
@@ -2080,11 +2141,6 @@ static bool near(const Polygon& P, const Polygon& Q, double distance)
   return true;
 }
 
-static Polygon polygon(const Vec2 *A)
-{
-  return Polygon(A,A+3);
-}
-
 // Identify the triangles that are completely hidden, and discard overlaps that
 // have no visible consequence.
 void VectorMesh::removeHidden()
@@ -2514,54 +2570,6 @@ void VectorMesh::layers(vector<VectorLayer>& L, const VectorLayer *coarse)
   strokes(result,layer);
   for(size_t i=0; i < L.size(); ++i) L[i].strokes.swap(result[i]);
   fragments(L,layer);
-}
-
-// Remove superfluous vertices from a closed polygon.
-static void simplify(Polygon& P, double tolerance)
-{
-  size_t n=P.size();
-  if(n < 4) return;
-  vector<char> keep(n+1,0);
-  // Begin at the vertex furthest from the first one.
-  size_t start=0;
-  for(size_t i=1; i < n; ++i)
-    if(length(P[i]-P[0]) > length(P[start]-P[0])) start=i;
-  std::rotate(P.begin(),P.begin()+start,P.end());
-  size_t middle=0;
-  for(size_t i=1; i < n; ++i)
-    if(length(P[i]-P[0]) > length(P[middle]-P[0])) middle=i;
-  if(middle == 0) return;
-  P.push_back(P[0]);
-  keep[0]=keep[middle]=keep[n]=1;
-  vector<std::pair<size_t,size_t> > stack;
-  stack.push_back(std::make_pair((size_t) 0,middle));
-  stack.push_back(std::make_pair(middle,n));
-  while(!stack.empty()) {
-    std::pair<size_t,size_t> r=stack.back();
-    stack.pop_back();
-    Vec2 a=P[r.first];
-    Vec2 d=P[r.second]-a;
-    double L=dot(d,d);
-    double worst=tolerance;
-    size_t w=0;
-    for(size_t i=r.first+1; i < r.second; ++i) {
-      Vec2 e=P[i]-a;
-      double t=L > 0.0 ? clamp01(dot(e,d)/L) : 0.0;
-      double h=length(e-t*d);
-      if(h > worst) {
-        worst=h;
-        w=i;
-      }
-    }
-    if(w == 0) continue;
-    keep[w]=1;
-    stack.push_back(std::make_pair(r.first,w));
-    stack.push_back(std::make_pair(w,r.second));
-  }
-  size_t m=0;
-  for(size_t i=0; i < n; ++i)
-    if(keep[i]) P[m++]=P[i];
-  P.resize(m);
 }
 
 // Accumulates triangles, and then constructs a layer from them.
