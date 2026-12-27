@@ -351,6 +351,10 @@ public:
   struct Overlap {
     Index front,back;
     double depth; // Greatest separation, in bp, normal to the surfaces
+    double area,width; // Dimensions of the overlap, in bp
+    Vec2 z;       // Its center
+    bool exact;   // Were the surfaces themselves compared?
+    bool seam;    // Must the back triangle extend beneath the front one?
   };
   vector<Overlap> overlaps;
   // The opaque triangles that at least partially obscure each triangle
@@ -2033,7 +2037,10 @@ void VectorMesh::compareDepths()
       if(fabs(d) > fabs(extreme)) extreme=d;
     }
     double slope=std::max(length(a.gradient),length(b.gradient))*scale;
-    Overlap o={i,j,fabs(extreme)/sqrt(1.0+slope*slope)};
+    Vec2 center;
+    for(const Vec2& z : P) center=center+(1.0/P.size())*z;
+    Overlap o={i,j,fabs(extreme)/sqrt(1.0+slope*slope),area(P),
+               2.0*area(P)/perimeter(P),center,false,false};
     if(fabs(extreme) <= depthFuzz ||
        coincident(s,t,a,b,scale,fabs(extreme))) {
       // Let later surfaces obscure earlier ones with which they coincide.
@@ -2414,10 +2421,11 @@ void VectorMesh::removeHidden()
   // some other triangle, paint the latter afterwards, so that the surface can
   // be extended underneath it.
   unordered_map<Key,Index,KeyHash> order; // Number of overlaps, by region
-  unordered_map<Key,char,KeyHash> known;
-  for(const Overlap& o : overlaps) {
+  unordered_map<Key,Index,KeyHash> known;
+  for(size_t i=0; i < overlaps.size(); ++i) {
+    const Overlap& o=overlaps[i];
     ++order[Key(triangles[o.front].region,triangles[o.back].region)];
-    known[pairKey(o.front,o.back)]=1;
+    known[pairKey(o.front,o.back)]=i;
   }
 
   vector<Overlap> extra;
@@ -2445,8 +2453,11 @@ void VectorMesh::removeHidden()
         if(!close) continue;
         stack.push_back(N);
         for(Index j : covers[N]) {
-          if(triangles[j].hidden || j == i || known.count(pairKey(i,j)))
-            continue;
+          if(triangles[j].hidden || j == i) continue;
+          auto K=known.find(pairKey(i,j));
+          if(K != known.end() && (K->second == none ||
+                                  overlaps[K->second].seam ||
+                                  overlaps[K->second].front != j)) continue;
           bool meets=false;
           for(const Polygon& p : visible[i]) {
             for(const Polygon& q : visible[j])
@@ -2457,8 +2468,12 @@ void VectorMesh::removeHidden()
             if(meets) break;
           }
           if(!meets) continue;
-          known[pairKey(i,j)]=1;
-          Overlap o={j,(Index) i,0.0};
+          if(K != known.end()) {
+            overlaps[K->second].seam=true;
+            continue;
+          }
+          known[pairKey(i,j)]=none;
+          Overlap o={j,(Index) i,0.0,0.0,0.0,Vec2(),false,true};
           extra.push_back(o);
         }
       }
@@ -2574,7 +2589,46 @@ void VectorMesh::layers(vector<VectorLayer>& L, const VectorLayer *coarse)
 {
   size_t n=triangles.size();
   vector<vector<Index> > above(n);
+  vector<vector<Index> > blocks(n); // The part of above that affects the order
   vector<Index> blockers(n,0);
+
+  // Opaque regions are painted over one another. Where one of them covers
+  // another only in strips too narrow to be seen, don't let that determine the
+  // order, as it might prevent a region from being painted all at once.
+  const double narrow=2.0*scene.outlineTolerance;
+  struct Extent {
+    double area,width,x0,y0,x1,y1;
+    Extent() : area(0.0), width(0.0), x0(DBL_MAX), y0(DBL_MAX), x1(-DBL_MAX),
+               y1(-DBL_MAX) {}
+  };
+  unordered_map<Key,Extent,KeyHash> extents;
+  for(const Overlap& o : overlaps)
+    if(opacity(triangles[o.back]) >= 1.0 && o.area > 0.0) {
+      Extent& e=extents[Key(triangles[o.front].region,
+                            triangles[o.back].region)];
+      e.area += o.area;
+      e.width=std::max(e.width,o.width);
+      e.x0=std::min(e.x0,o.z.x);
+      e.y0=std::min(e.y0,o.z.y);
+      e.x1=std::max(e.x1,o.z.x);
+      e.y1=std::max(e.y1,o.z.y);
+    }
+  // Does region f visibly cover part of region b? Many narrow overlaps might
+  // together cover something wider.
+  auto wide=[&](Index f, Index b) {
+    auto p=extents.find(Key(f,b));
+    if(p == extents.end()) return false;
+    const Extent& e=p->second;
+    return e.width > narrow ||
+      e.area > 4.0*narrow*(length(Vec2(e.x1-e.x0,e.y1-e.y0))+narrow);
+  };
+  auto negligible=[&](const Overlap& o) {
+    if(opacity(triangles[o.back]) < 1.0) return false;
+    Index f=triangles[o.front].region;
+    Index b=triangles[o.back].region;
+    return f != b && !wide(f,b) && (!o.seam || wide(b,f));
+  };
+
   // Paint opaque surfaces first; the transparent ones are clipped to their
   // visible portions.
   auto precedes=[&](const Overlap& o) {
@@ -2585,6 +2639,8 @@ void VectorMesh::layers(vector<VectorLayer>& L, const VectorLayer *coarse)
   for(const Overlap& o : overlaps) {
     if(!precedes(o)) continue;
     above[o.back].push_back(o.front);
+    if(negligible(o)) continue;
+    blocks[o.back].push_back(o.front);
     ++blockers[o.front];
   }
   size_t remaining=0;
@@ -2648,7 +2704,7 @@ void VectorMesh::layers(vector<VectorLayer>& L, const VectorLayer *coarse)
       vector<Index> cause(nregions,none);
       vector<char> hopeless(nregions,0);
       for(const Overlap& o : overlaps) {
-        if(!precedes(o) ||
+        if(!precedes(o) || negligible(o) ||
            layerOf[o.front] != none || layerOf[o.back] != none) continue;
         Index r=triangles[o.front].region;
         Index b=triangles[o.back].region;
@@ -2698,7 +2754,7 @@ void VectorMesh::layers(vector<VectorLayer>& L, const VectorLayer *coarse)
       --ready[r];
     }
     for(Index i : layer)
-      for(Index j : above[i])
+      for(Index j : blocks[i])
         if(layerOf[j] == none && blockers[j] > 0 && --blockers[j] == 0)
           ++ready[triangles[j].region];
 
