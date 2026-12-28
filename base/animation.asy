@@ -22,6 +22,17 @@ enclosure BBox(real xmargin=0, real ymargin=xmargin,
   };
 }
 
+// A movie has no transparency, so asy's transparent background would come out
+// black in the frames: composite each one onto white instead. The enclosure e
+// (if any) is applied first, so that its margins are covered too.
+enclosure Opaque(enclosure e=NoBox) {
+  return new frame(frame f) {
+    frame g=e(f);
+    fillbox(g,box(min(g),max(g)),white,Fill,above=false);
+    return g;
+  };
+}
+
 struct animation {
   picture[] pictures;
   string[] files;
@@ -52,8 +63,7 @@ struct animation {
     return name;
   }
 
-  void shipout(string name=nextname(), frame f) {
-    string format=nativeformat();
+  void shipout(string name=nextname(), frame f, string format=nativeformat()) {
     plain.shipout(name,f,format=format,view=false);
     files.push(name+"."+format);
   }
@@ -90,10 +100,11 @@ struct animation {
     fit(prefix,pictures,view=true,P);
   }
 
-  // Export all frames with the same scaling.
+  // Export all frames with the same scaling. Raster frames (format="png") are
+  // what a movie encoder needs; vector frames are its intermediate output.
   void export(string prefix=prefix, enclosure enclosure=NoBox,
               bool multipage=false, bool view=false,
-              projection P=currentprojection) {
+              projection P=currentprojection, string format=nativeformat()) {
     if(pictures.length == 0) return;
     if(!global) multipage=false;
     bool inlinetex=settings.inlinetex;
@@ -109,7 +120,7 @@ struct animation {
         files.push(s+"."+nativeformat());
       } else {
         if(pictures[i].empty3() || settings.render <= 0)
-          this.shipout(s,enclosure(fits[i]));
+          this.shipout(s,enclosure(fits[i]),format);
         else // 3D frames
           files.push(s+"."+nativeformat());
       }
@@ -168,9 +179,35 @@ struct animation {
     return load(index,delay,options,multipage);
   }
 
+  // Encode the frames into an mp4 movie using ffmpeg, which, unlike
+  // ImageMagick's video writer, produces a file that a browser will play.
+  // A movie encoder needs raster frames, so each is shipped as a png rather
+  // than in asy's eps or pdf output format, and composited onto white, since
+  // a movie has no transparency. The frames are also rounded down to even
+  // dimensions, which yuv420p requires (hence the 0.5 factors: asy reads a "/"
+  // in an argument as part of a file name). Any options are appended to the
+  // ffmpeg command line, overriding these defaults.
+  int mp4(enclosure enclosure=NoBox, real delay=animationdelay,
+          string options="", bool keep=settings.keep) {
+    if(!global) abort("mp4 movies require global scaling");
+    export(prefix,Opaque(enclosure),format="png");
+    string args="-nostdin -y -loglevel error"+
+      " -framerate "+format("%.6g",1000/delay)+
+      " -start_number 0 -i "+prefix+"+%d.png"+
+      " -vf scale=trunc(iw*0.5)*2:trunc(ih*0.5)*2,format=yuv420p"+
+      " -c:v libx264 -crf 18 -preset medium -movflags +faststart -an";
+    if(options != "") args += " "+options;
+    int rc=ffmpeg(args,prefix+".mp4");
+    this.purge(keep);
+    if(rc != 0) abort("mp4 encoding failed");
+    return rc;
+  }
+
   int movie(enclosure enclosure=NoBox, int loops=0, real delay=animationdelay,
             string format=settings.outformat == "" ? "gif" : settings.outformat,
             string options="", bool keep=settings.keep) {
+    // ffmpeg ignores loops: an mp4 plays once unless its player loops it.
+    if(format == "mp4") return mp4(enclosure,delay,options,keep);
     if(global) {
       if(format == "pdf") {
         export(enclosure,multipage=true,view=true);

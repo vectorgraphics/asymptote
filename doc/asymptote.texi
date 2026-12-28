@@ -4447,6 +4447,17 @@ call the @code{ImageMagick} commands @code{magick} and @code{animate},
 respectively, with the arguments @code{args} and the file name constructed
 from the strings @code{file} and @code{format}.
 
+@cindex @code{ffmpeg}
+The function
+@verbatim
+int ffmpeg(string args="", string file="");
+@end verbatim
+@noindent
+calls the @code{ffmpeg} movie encoder with the arguments @code{args}, writing
+its output to the file named by @code{file}, or, if that is empty, to asy's
+output file name with extension @code{mp4}. The animation module uses it to
+encode movies; see @pxref{animation}.
+
 @node Variable initializers
 @section Variable initializers
 @cindex variable initializers
@@ -11592,12 +11603,28 @@ These modules are for specialized applications.
 @cindex @code{magick}
 @cindex animation
 @cindex @code{ImageMagick}
+@cindex @code{ffmpeg}
 This module allows one to generate animations, as illustrated by the
 files @code{@uref{https://asymptote.sourceforge.io/gallery/animations/wheel.gif,,wheel}@uref{https://asymptote.sourceforge.io/gallery/animations/wheel.asy,,.asy}}, @code{@uref{https://asymptote.sourceforge.io/gallery/animations/wavepacket.gif,,wavepacket}@uref{https://asymptote.sourceforge.io/gallery/animations/wavepacket.asy,,.asy}}, and @code{@uref{https://asymptote.sourceforge.io/gallery/animations/cube.gif,,cube}@uref{https://asymptote.sourceforge.io/gallery/animations/cube.asy,,.asy}} in
 the @code{animations} subdirectory of the examples directory. These
 animations use the @code{ImageMagick} @code{magick} program to
 merge multiple images into a @acronym{GIF} or @acronym{MPEG}
 movie.
+
+The member function
+@verbatim
+int mp4(enclosure enclosure=NoBox, real delay=animationdelay,
+        string options="", bool keep=settings.keep);
+@end verbatim
+@noindent
+encodes the frames into an @code{mp4} movie with the @code{ffmpeg} movie
+encoder instead of @code{ImageMagick}, producing a smaller file that browsers
+play. @code{movie()} selects this encoder when its @code{format} argument is
+@code{mp4}, which it is by default under the @code{-f mp4} option; a movie
+file plays once, so @code{loops} does not apply. Each frame is rasterized to
+@code{png} and composited onto white, since a movie has no transparency. Any
+@code{options} are appended to the @code{ffmpeg} command line, overriding the
+defaults.
 
 @cindex @code{animate}
 The related @code{animate} module, derived from the @code{animation}
