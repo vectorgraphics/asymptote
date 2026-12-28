@@ -2755,6 +2755,8 @@ void VectorMesh::cut(const Cuts& cuts)
 
     Vec2 z[3];
     for(int k=0; k < 3; ++k) z[k]=vertices[v[k]].z;
+    double area=cross(z[0],z[1],z[2]);
+    if(area == 0.0) continue; // This triangle is invisible.
     Subdivision D=p == divided.end() ? Subdivision(z) : p->second;
     // Conform to the neighbors of this triangle.
     for(int k=0; k < 3; ++k) {
@@ -2787,7 +2789,7 @@ void VectorMesh::cut(const Cuts& cuts)
 
     Corner C[3];
     for(int k=0; k < 3; ++k) C[k]=corners[t.c[order[k]]];
-    double f=1.0/cross(z[0],z[1],z[2]);
+    double f=1.0/area;
     vector<Index> index;
     for(size_t k=0; k < D.nodes.size(); ++k) {
       if(k < 3) {
