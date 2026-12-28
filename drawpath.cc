@@ -62,7 +62,7 @@ pen adjustdash(pen& p, double arclength, bool cyclic)
 
     if(linetype->adjust && arclength) {
       double denom=PatternLength(arclength,linetype->pattern,cyclic,penwidth);
-      if(denom != 0.0) factor *= arclength/denom;
+      factor *= arclength/(denom != 0.0 ? denom : 1.0);
     }
 
     if(factor != 1.0)
