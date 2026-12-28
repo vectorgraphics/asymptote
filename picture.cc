@@ -875,7 +875,9 @@ bool picture::postprocess(const string& prename, const string& outname,
       if(render == 0) render=1.0;
       double res=render*72.0;
       Int antialias=getSetting<Int>("antialias");
-      if(outputformat == "png" && antialias == 2) {
+      int downScaleFactor=antialias >= 1 ? antialias : 1;
+      double gsRes=res*downScaleFactor;
+      if(outputformat == "png" && downScaleFactor <= 2) {
         cmd.push_back(getSetting<string>("gs"));
         cmd.push_back("-q");
         cmd.push_back("-dNOPAUSE");
@@ -884,7 +886,9 @@ bool picture::postprocess(const string& prename, const string& outname,
         cmd.push_back("-sDEVICE="+getSetting<string>("pngdriver"));
         if(safe)
           cmd.push_back("-dSAFER");
-        cmd.push_back("-r"+String(res)+"x"+String(res));
+        cmd.push_back("-r"+String(gsRes)+"x"+String(gsRes));
+        if(downScaleFactor > 1)
+          cmd.push_back("-dDownScaleFactor="+String(downScaleFactor));
         push_split(cmd,getSetting<string>("gsOptions"));
         cmd.push_back("-sOutputFile="+outname);
         cmd.push_back("-dTextAlphaBits=4");
