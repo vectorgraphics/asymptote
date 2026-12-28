@@ -380,7 +380,8 @@ double path3::cubiclength(Int i, double goal) const
   double L;
   if(straight(i)) {
     L=(z1-z0).length();
-    return (goal < 0 || goal >= L) ? L : -goal/L;
+    return (goal < 0 || goal >= L) ? L :
+      -goal/(L == 0 ? 1 : L); // Workaround clang bug #256673
   }
 
   double integral=arcLength(z0,postcontrol(i),precontrol(i+1),z1);
@@ -388,7 +389,7 @@ double path3::cubiclength(Int i, double goal) const
   L=3.0*integral;
   if(goal < 0 || goal >= L) return L;
 
-  double t=goal/L;
+  double t=goal/(L == 0 ? 1 : L);
   goal *= third;
   static double dxmin=sqrt(DBL_EPSILON);
   if(!unsimpson(goal,ds,0.0,t,100.0*DBL_EPSILON,integral,1.0,dxmin))
