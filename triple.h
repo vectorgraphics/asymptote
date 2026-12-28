@@ -253,7 +253,7 @@ public:
 
   double length() const /* r */
   {
-    return sqrt(abs2());
+    return std::hypot(x,y,z);
   }
 
   friend double length(const triple& v)
