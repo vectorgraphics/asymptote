@@ -152,7 +152,24 @@ public:
   }
 
   void prologue(const bbox& box);
+  // Start a plain PostScript file holding one page per TeX layer of a picture
+  // of the given size. Unlike an eps, its pages are laid out from (0,0), so
+  // each layer is translated into that quadrant as it is written.
+  void multiprologue(const bbox& box) {
+    header(false);
+    BoundingBox(box);
+  }
   void epilogue();
+
+  // Separate the pages of a file holding several.
+  void nextpage() {
+    *out << "showpage" << newl;
+  }
+
+  // End such a file after its last page.
+  void endpages() {
+    *out << "%%EOF" << newl;
+  }
   void header(bool eps);
 
   void close();

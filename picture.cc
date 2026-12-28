@@ -642,7 +642,16 @@ bool picture::texprocess(const string& texname, const string& outname,
   return false;
 }
 
-int picture::epstopdf(const string& epsname, const string& pdfname)
+int picture::epstopdf(const string& epsname, const string& pdfname, bool eps)
+{
+  mem::vector<string> cmd=epstopdfCommand(pdfname,eps);
+  cmd.push_back(stripDir(epsname));
+  return runGhostscript(cmd,pdfname);
+}
+
+// Build the ghostscript command line converting PostScript to pdf. The output
+// file may contain a %d, in which case each input produces the next number.
+mem::vector<string> picture::epstopdfCommand(const string& pdfname, bool eps)
 {
   string outputformat=getSetting<string>("outformat");
   bool pdf=settings::pdf(getSetting<string>("tex"));
@@ -659,7 +668,8 @@ int picture::epstopdf(const string& epsname, const string& pdfname)
     cmd.push_back("-dSAFER");
   cmd.push_back("-dALLOWPSTRANSPARENCY"); // Support transparency extensions.
   cmd.push_back("-sDEVICE=pdfwrite");
-  cmd.push_back("-dEPSCrop");
+  if(eps)
+    cmd.push_back("-dEPSCrop");
   cmd.push_back("-dSubsetFonts=true");
   cmd.push_back("-dEmbedAllFonts=true");
   cmd.push_back("-dMaxSubsetPct=100");
@@ -683,10 +693,15 @@ int picture::epstopdf(const string& epsname, const string& pdfname)
     cmd.push_back(".setsafe");
     cmd.push_back("-f");
   }
-  cmd.push_back(stripDir(epsname));
+  return cmd;
+}
 
+// Run ghostscript from the directory holding its output, so that the relative
+// names in its command line resolve there.
+int picture::runGhostscript(mem::vector<string>& cmd, const string& outfile)
+{
   char *oldPath=NULL;
-  string dir=stripFile(pdfname);
+  string dir=stripFile(outfile);
   if(!dir.empty()) {
     oldPath=getPath();
     setPath(dir.c_str());
@@ -1230,6 +1245,24 @@ bool picture::shipout(picture *preamble, const string& Prefix,
   nodelist::iterator p=layerp;
   unsigned layer=0;
   mem::list<string> files;
+  // TeX includes each layer of a picture as an image. Writing all of the layers
+  // into one plain PostScript file, a page per layer, keeps TeX from opening a
+  // file per layer and leaves only that file to convert; context cannot select
+  // a page, so its layers keep files of their own.
+  bool merged=pdf && Labels && !b.empty && !deconstruct &&
+    !settings::context(texengine);
+  string layerpsname,layerpdfname;
+  psfile *out=NULL;
+  if(merged) {
+    layerpsname=buildname(prefix+"_layers","ps");
+    layerpdfname=buildname(prefix+"_layers","pdf");
+    files.push_back(layerpsname);
+    files.push_back(layerpdfname);
+    out=new psfile(layerpsname,pdfformat);
+    out->multiprologue(bbox(0.0,0.0,b.right-b.left,b.top-b.bottom));
+  }
+  // PostScript files for the TeX layers, with the pdf each one should become.
+  mem::vector<std::pair<string,string> > conversions;
 
   bbox bshift=b;
 
@@ -1240,23 +1273,35 @@ bool picture::shipout(picture *preamble, const string& Prefix,
 
   while(p != nodes.end()) {
     string psname,pdfname;
-    if(Labels) {
+    if(merged) {
+      psname=layerpsname;
+      pdfname=layerpdfname;
+    } else if(Labels) {
       ostringstream buf;
       buf << prefix << "_" << layer;
       psname=buildname(buf.str(),"eps");
       if(pdf) pdfname=buildname(buf.str(),"pdf");
+      files.push_back(psname);
+      if(pdf) {
+        files.push_back(pdfname);
+        if(!b.empty) conversions.push_back(std::make_pair(psname,pdfname));
+      }
     } else {
       psname=epsname;
       bshift=bshift.shift(bboxshift);
     }
-    files.push_back(psname);
-    if(pdf) files.push_back(pdfname);
-    psfile out(psname,pdfformat);
-    out.prologue(bshift);
+    if(merged) {
+      // Lay the layer out from (0,0), as the pages of a plain file are.
+      out->gsave();
+      out->translate(pair(-b.left,-b.bottom));
+    } else {
+      out=new psfile(psname,pdfformat);
+      out->prologue(bshift);
+    }
 
     if(!Labels) {
-      out.gsave();
-      out.translate(bboxshift);
+      out->gsave();
+      out->translate(bboxshift);
     }
 
     if(preamble) {
@@ -1264,21 +1309,21 @@ bool picture::shipout(picture *preamble, const string& Prefix,
       nodelist Nodes=preamble->nodes;
       nodelist::iterator P=Nodes.begin();
       if(P != Nodes.end()) {
-        out.resetpen();
+        out->resetpen();
         for(; P != Nodes.end(); ++P) {
           assert(*P);
-          (*P)->draw(&out);
+          (*P)->draw(out);
         }
       }
     }
-    out.resetpen();
+    out->resetpen();
 
     bool postscript=false;
     drawLabel *L=NULL;
 
     if(dvi)
       for(nodelist::const_iterator r=begin.begin(); r != begin.end(); ++r)
-        (*r)->draw(&out);
+        (*r)->draw(out);
 
     processDataStruct &pd=processData();
 
@@ -1322,7 +1367,7 @@ bool picture::shipout(picture *preamble, const string& Prefix,
 
         for(nodelist::reverse_iterator r=end.rbegin(); r != end.rend();
             ++r) {
-          (*r)->draw(&out);
+          (*r)->draw(out);
           if(f)
             f->append(*r);
         }
@@ -1349,23 +1394,27 @@ bool picture::shipout(picture *preamble, const string& Prefix,
           postscript=true;
         }
         break;
-      } else postscript |= (*p)->draw(&out);
+      } else postscript |= (*p)->draw(out);
     }
 
     if(Labels) {
       if(!svg || pdf)
-        tex->beginlayer(pdf ? pdfname : psname,postscript);
-    } else out.grestore();
+        tex->beginlayer(pdf ? pdfname : psname,postscript,
+                        merged ? layer+1 : 0);
+    } else out->grestore();
 
-    out.epilogue();
-    out.close();
+    if(merged) {
+      out->grestore();
+      out->nextpage();
+    } else {
+      out->epilogue();
+      out->close();
+      delete out;
+      out=NULL;
+    }
 
     if(Labels) {
       tex->resetpen();
-      if(pdf && !b.empty) {
-        status=(epstopdf(psname,pdfname) == 0);
-        if(!keep) unlink(psname.c_str());
-      }
 
       if(status) {
         for (p=layerp; p != nodes.end(); ++p) {
@@ -1387,6 +1436,23 @@ bool picture::shipout(picture *preamble, const string& Prefix,
           }
         }
       }
+    }
+  }
+
+  // Turn the layer PostScript into pdf before TeX includes it: the pages of
+  // one file, or, for context, one pdf per layer.
+  if(merged) {
+    out->endpages();
+    out->close();
+    delete out;
+    out=NULL;
+    status=(epstopdf(layerpsname,layerpdfname,false) == 0);
+  } else if(status && !conversions.empty()) {
+    for(size_t i=0; i < conversions.size(); ++i)
+      status=(epstopdf(conversions[i].first,conversions[i].second) == 0);
+    if(!keep) {
+      for(size_t i=0; i < conversions.size(); ++i)
+        unlink(conversions[i].first.c_str());
     }
   }
 

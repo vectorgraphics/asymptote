@@ -18,6 +18,11 @@ namespace camp {
 
 class picture : public gc {
 private:
+  // Build the ghostscript command line converting PostScript to pdf, and run
+  // it from the directory holding its output.
+  mem::vector<string> epstopdfCommand(const string& pdfname, bool eps=true);
+  int runGhostscript(mem::vector<string>& cmd, const string& outfile);
+
   bool labels;
   size_t lastnumber;
   size_t lastnumber3;
@@ -69,7 +74,7 @@ public:
 
   int epstosvg(const string& epsname, const string& outname,
                unsigned int pages);
-  int epstopdf(const string& epsname, const string& pdfname);
+  int epstopdf(const string& epsname, const string& pdfname, bool eps=true);
   int pdftoeps(const string& pdfname, const string& epsname, bool eps=true);
 
   bool texprocess(const string& texname, const string& tempname,

@@ -145,7 +145,7 @@ void texfile::prologue(bool deconstruct)
     beginpage();
 }
 
-void texfile::beginlayer(string psname, bool postscript)
+void texfile::beginlayer(string psname, bool postscript, unsigned page)
 {
 #ifdef _WIN32
   backslashToSlash(psname);
@@ -165,7 +165,10 @@ void texfile::beginlayer(string psname, bool postscript)
           if(!pdf) name=psname;
         }
 
-        if(!pdf)
+        // A page of a file holding all of the picture's layers.
+        if(page)
+          *out << "[page=" << page << "]";
+        else if(!pdf)
           *out << "[bb=" << box.left << " " << box.bottom << " "
                << box.right << " " << box.top << "]";
         *out << "{" << name << "}%" << newl << "}%" << newl;
