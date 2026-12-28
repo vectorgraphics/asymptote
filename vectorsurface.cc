@@ -336,6 +336,7 @@ public:
   Vertex project(const Vec3& v) const;
   Index weld(const Vec3& v,
              unordered_map<Key,vector<Index>,KeyHash>& cells);
+  bool hasArea(const VectorPatch& p) const;
   void addPatches();
   void findComponents();
   bool flat(const VectorPatch& p) const {return isflat[&p-&patches[0]];}
@@ -570,6 +571,29 @@ Index VectorMesh::weld(const Vec3& v,
   return q;
 }
 
+// Is a patch, in eye coordinates, more than a curve?
+bool VectorMesh::hasArea(const VectorPatch& p) const
+{
+  double size=0.0;
+  size_t m=p.triangular ? 10 : 16;
+  for(size_t i=1; i < m; ++i)
+    size=std::max(size,length(p.P[i]-p.P[0]));
+  // Keep narrow patches, as others might adjoin them, if their normals exceed
+  // roundoff error.
+  const double tolerance=1.0e-3*fuzz*size;
+  const int n=6; // One more than the degree of the normal in u and in v
+  for(int i=0; i < n; ++i)
+    for(int j=0; j < n; ++j) {
+      double u=(i+0.5)/n;
+      double v=(j+0.5)/n;
+      if(p.triangular) v *= 1.0-u;
+      Vec3 z,normal;
+      evaluate(p,u,v,z,normal);
+      if(length(normal) > tolerance) return true;
+    }
+  return false;
+}
+
 void VectorMesh::addPatches()
 {
   const double *M=scene.modelview;
@@ -588,7 +612,9 @@ void VectorMesh::addPatches()
   }
   fuzz=std::max(1.0e-7*size,DBL_MIN*1.0e10);
 
-  // Discard patches that are reduced to a line or a point.
+  // Discard patches that are reduced to a curve or a point: they are invisible,
+  // and roundoff error alone determines their normals, so an attempt to resolve
+  // their silhouettes would not terminate in a reasonable time.
   size_t count=0;
   for(size_t i=0; i < patches.size(); ++i) {
     const VectorPatch& p=patches[i];
@@ -602,7 +628,7 @@ void VectorMesh::addPatches()
       Vec3 v=p.P[j]-p.P[0];
       width=std::max(width,length(v-dot(v,d)*d));
     }
-    if(width <= 16.0*fuzz) continue;
+    if(width <= 16.0*fuzz || !hasArea(p)) continue;
     if(count != i) patches[count]=p;
     ++count;
   }
