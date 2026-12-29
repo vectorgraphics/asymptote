@@ -115,8 +115,11 @@ struct animation {
     for(int i=0; i < fits.length; ++i) {
       string s=name(prefix,i);
       if(multipage) {
+        // A page break after the last frame would leave TeX with no material to
+        // ship after it, which makes the animate package add a temporary page
+        // of its own.
+        if(i > 0) newpage(multi);
         add(multi,enclosure(fits[i]));
-        newpage(multi);
         // fit() writes a 3D frame to a file of its own; a 2D frame becomes a
         // page and leaves nothing behind.
         files.push(s+"."+nativeformat());
