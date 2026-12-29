@@ -1265,18 +1265,24 @@ Yes, PDF output can be produced by the -f pdf option or -tex pdflatex option.  T
 @node bigpictures
 @section How to I produce large pictures of high quality in raster format (e.g. png, giff etc).
 
-Try using some of the options to convert, mainly -geometry and -density. For example:  
+Try using some of the options to convert, mainly -geometry and -density. ImageMagick 7
+reads its arguments strictly from left to right, so a setting that applies while an image
+is being read (-density, -units) belongs before the file, and an operation on it
+(-geometry, -resize) belongs after. For example:  
 @verbatim
-convert -geometry 1000x3000 example.eps example.png 
+magick example.eps -geometry 1000x3000 example.png
 @end verbatim
 
 You can also change the default resolution of the image with:  
 @verbatim
-convert -geometry 1000x3000 -density 300 -units PixelsPerInch example.eps example.png 
+magick -density 300 -units PixelsPerInch example.eps -geometry 1000x3000 example.png
 @end verbatim
 This does not change the number of pixels in the image, but just gives a hint  as to how large each pixel should be displayed.  
 
 If you include the -density option without the -geometry option, convert will  keep the image size constant (so a 4cm x 3cm eps figure will generate a 4cm x 3cm png  image).
+
+An operation placed before its input is what ImageMagick 6 tolerated and 7 rejects, with
+"no images found for operation -geometry": at that point nothing has been read yet.
 
 @node multipage
 @section Is it possible to produce multi-page documents with asymptote?
