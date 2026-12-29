@@ -83,4 +83,4 @@ for(int i=0; i < n; ++i) {
   restore();
 }
 
-A.movie(0,10);
+A.movie(0,50);
