@@ -218,7 +218,8 @@ struct animation {
     if(options != "") args += " "+options;
     int rc=ffmpeg(args,prefix+".mp4");
     this.purge(keep);
-    if(rc != 0) abort("mp4 encoding failed");
+    if(rc == 0) animate(file=prefix+".mp4");
+    else abort("mp4 encoding failed");
     return rc;
   }
 
