@@ -1560,7 +1560,7 @@ void draw(picture pic=currentpicture, pen fillrule=currentpen, path[] g,
 @end verbatim
 @noindent
 Illustrations of tensor product and Coons shading are provided in the
-example files @code{@uref{https://asymptote.sourceforge.io/gallery/PDFs/tensor.pdf,,tensor}@uref{https://asymptote.sourceforge.io/gallery/PDFs/tensor.asy,,.asy}}, @code{@uref{https://asymptote.sourceforge.io/gallery/PDFs/Coons.pdf,,Coons}@uref{https://asymptote.sourceforge.io/gallery/PDFs/Coons.asy,,.asy}}, @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/BezierPatch.html,,BezierPatch}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/BezierPatch.asy,,.asy}},
+example files @code{@uref{https://asymptote.sourceforge.io/gallery/PDFs/tensor.pdf,,tensor}@uref{https://asymptote.sourceforge.io/gallery/PDFs/tensor.asy,,.asy}}, @code{@uref{https://asymptote.sourceforge.io/gallery/PDFs/Coons.pdf,,Coons}@uref{https://asymptote.sourceforge.io/gallery/PDFs/Coons.asy,,.asy}}, @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/BezierPatch.html,,BezierPatch}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/BezierPatch.asy,,.asy}},
 and @code{@uref{https://asymptote.sourceforge.io/gallery/PDFs/rainbow.pdf,,rainbow}@uref{https://asymptote.sourceforge.io/gallery/PDFs/rainbow.asy,,.asy}}.
 
 @cindex Function shading
@@ -9424,10 +9424,10 @@ For @acronym{HTML} (@code{WebGL}) output, the @acronym{EXR} images and the
 @code{-imageURL} directory.
 
 Sample Bezier surfaces are
-contained in the example files @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/BezierSurface.html,,BezierSurface}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/BezierSurface.asy,,.asy}}, @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/teapot.html,,teapot}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/teapot.asy,,.asy}},
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/teapotIBL.html,,teapotIBL}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/teapotIBL.asy,,.asy}},
+contained in the example files @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/BezierSurface.html,,BezierSurface}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/BezierSurface.asy,,.asy}}, @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/teapot.html,,teapot}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/teapot.asy,,.asy}},
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/teapotIBL.html,,teapotIBL}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/teapotIBL.asy,,.asy}},
 and
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/parametricsurface.html,,parametricsurface}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/parametricsurface.asy,,.asy}}.
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/parametricsurface.html,,parametricsurface}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/parametricsurface.asy,,.asy}}.
 
 The structure @code{render} contains specialized rendering options
 documented at the beginning of module @code{three}.
@@ -9437,8 +9437,8 @@ documented at the beginning of module @code{three}.
 The example
 @code{@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/elevation.html,,elevation}@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/elevation.asy,,.asy}}
 illustrates how to draw a surface with patch-dependent colors.
-The examples @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/sphericalharmonic.html,,sphericalharmonic}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/sphericalharmonic.asy,,.asy}},
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/vertexshading.html,,vertexshading}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/vertexshading.asy,,.asy}} and @code{@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/smoothelevation.html,,smoothelevation}@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/smoothelevation.asy,,.asy}} illustrate
+The examples @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/sphericalharmonic.html,,sphericalharmonic}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/sphericalharmonic.asy,,.asy}},
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/vertexshading.html,,vertexshading}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/vertexshading.asy,,.asy}} and @code{@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/smoothelevation.html,,smoothelevation}@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/smoothelevation.asy,,.asy}} illustrate
 vertex-dependent colors, which are supported by
 @code{Asymptote}'s native @code{OpenGL}/@code{WebGL} renderers,
 the three-dimensional vector output format @code{V3D}, and
@@ -9523,7 +9523,7 @@ triangle. Similarly, the arguments @code{n} and @code{ni} contain
 optional normal data and @code{p} and @code{pi} contain optional pen
 vertex data. If more than one normal or pen is specified for a vertex, the
 last one is used.
-An example of this tessellation facility is given in @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/triangles.html,,triangles}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/triangles.asy,,.asy}}.
+An example of this tessellation facility is given in @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/triangles.html,,triangles}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/triangles.asy,,.asy}}.
 
 @cindex @code{thin}
 @cindex @code{thick}
@@ -9689,7 +9689,7 @@ and @code{-f prc}, put in the @code{Asymptote} configuration
 file (@pxref{configuration file}), or specified in the script before
 module @code{three} (or @code{graph3}) is imported.
 The @code{media9} LaTeX package is also required (@pxref{embed}).
-The example @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/100d.html,,100d}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/pdb.asy,,.asy}} illustrates
+The example @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/100d.html,,100d}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/pdb.asy,,.asy}} illustrates
 how one can generate a list of predefined views (see @code{100d.views}).
 A stationary preview image with a resolution of @code{n} pixels per
 @code{bp} can be embedded with the setting @code{render=n}; this allows
@@ -10064,7 +10064,7 @@ patches in the @acronym{PRC} model tree.
 The default interaction is @code{Billboard}, which means that labels
 are rotated interactively so that they always face the camera.
 The interaction @code{Embedded} means that the label interacts as a
-normal @code{3D} surface, as illustrated in the example @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/billboard.html,,billboard}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/billboard.asy,,.asy}}.
+normal @code{3D} surface, as illustrated in the example @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/billboard.html,,billboard}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/billboard.asy,,.asy}}.
 @cindex @code{transform}
 @cindex @code{XY}
 @cindex @code{YZ}
@@ -10239,7 +10239,7 @@ space and aligned according to the initial viewpoint (or an optionally
 specified @code{normal} vector) are also defined:
 @code{DefaultHead2(triple normal=O)}, @code{HookHead2(triple normal=O)},
 @code{TeXHead2(triple normal=O)}. These are illustrated in the example
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/arrows3.html,,arrows3}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/arrows3.asy,,.asy}}.
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/arrows3.html,,arrows3}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/arrows3.asy,,.asy}}.
 
 @cindex @code{NoMargin3}
 @cindex @code{BeginMargin3}
@@ -10281,8 +10281,8 @@ can be used to draw on picture @code{pic} a pixel of width @code{width} at
 position @code{v} using pen @code{p}.
 
 Further three-dimensional examples are provided in the files
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/near_earth.html,,near_earth}@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/near_earth.asy,,.asy}}, @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/conicurv.html,,conicurv}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/conicurv.asy,,.asy}}, and (in the @code{animations}
-subdirectory) @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/cube.html,,cube}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/cube.asy,,.asy}}.
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/near_earth.html,,near_earth}@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/near_earth.asy,,.asy}}, @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/conicurv.html,,conicurv}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/conicurv.asy,,.asy}}, and (in the @code{animations}
+subdirectory) @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/cube.html,,cube}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/cube.asy,,.asy}}.
 
 @anchor{PostScript3D}
 @cindex 3D @code{PostScript}
@@ -10442,7 +10442,7 @@ of a matrix over @code{box(a,b)}.
 
 A parametric surface for a function @math{f(u,v)} over the parameter
 space @code{box(a,b)}, as illustrated in the example
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/parametricsurface.html,,parametricsurface}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/parametricsurface.asy,,.asy}},
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/parametricsurface.html,,parametricsurface}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/parametricsurface.asy,,.asy}},
 is constructed with
 @verbatim
 surface surface(triple f(pair z), pair a, pair b, int nu=nmesh, int nv=nu,
@@ -10606,7 +10606,7 @@ mesh cells that were omitted by @code{cond}.
 
 @noindent
 Surface lighting is illustrated in the example files
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/parametricsurface.html,,parametricsurface}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/parametricsurface.asy,,.asy}} and @code{@uref{https://asymptote.sourceforge.io/gallery/3D graphs/sinc.html,,sinc}@uref{https://asymptote.sourceforge.io/gallery/3D graphs/sinc.asy,,.asy}}.
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/parametricsurface.html,,parametricsurface}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/parametricsurface.asy,,.asy}} and @code{@uref{https://asymptote.sourceforge.io/gallery/3D graphs/sinc.html,,sinc}@uref{https://asymptote.sourceforge.io/gallery/3D graphs/sinc.asy,,.asy}}.
 Lighting can be disabled by setting @code{light=nolight}, as in this example
 of a Gaussian surface:
 @anchor{GaussianSurface}
@@ -10628,7 +10628,7 @@ picture vectorfield(path3 vector(pair v), triple f(pair z), pair a, pair b,
                     arrowbar3 arrow=Arrow3, margin3 margin=PenMargin3)
 @end verbatim
 as illustrated in the examples @code{@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/vectorfield3.html,,vectorfield3}@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/vectorfield3.asy,,.asy}} and
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/vectorfieldsphere.html,,vectorfieldsphere}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/vectorfieldsphere.asy,,.asy}}.
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/vectorfieldsphere.html,,vectorfieldsphere}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/vectorfieldsphere.asy,,.asy}}.
 
 
 @node palette
@@ -11013,15 +11013,15 @@ the first pen @code{colors[0]}.
 Surface coloring is illustrated in the examples
 @code{@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/smoothelevation.html,,smoothelevation}@uref{https://asymptote.sourceforge.io/gallery/3Dgraphs/smoothelevation.asy,,.asy}}
 and
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/sphericalharmonic.html,,sphericalharmonic}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/sphericalharmonic.asy,,.asy}}
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/sphericalharmonic.html,,sphericalharmonic}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/sphericalharmonic.asy,,.asy}}
 (coloring by height or radius with @code{surface.palette}),
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/vertexshading.html,,vertexshading}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/vertexshading.asy,,.asy}}
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/vertexshading.html,,vertexshading}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/vertexshading.asy,,.asy}}
 (@code{cornerPen}),
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/interlockedtori.html,,interlockedtori}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/interlockedtori.asy,,.asy}}
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/interlockedtori.html,,interlockedtori}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/interlockedtori.asy,,.asy}}
 and
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/mobiustorus.html,,mobiustorus}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/mobiustorus.asy,,.asy}}
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/mobiustorus.html,,mobiustorus}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/mobiustorus.asy,,.asy}}
 (coloring by parametric coordinates and by mesh cell), and
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/fitcolors.html,,fitcolors}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/fitcolors.asy,,.asy}}
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/fitcolors.html,,fitcolors}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/fitcolors.asy,,.asy}}
 (@code{fitColors}).
 
 
@@ -11455,7 +11455,7 @@ The optional parameter @code{overlapedges} attempts to compensate for
 an artifact that can cause the renderer to ``see through'' the
 boundary between patches. Although
 it defaults to @code{false}, it should usually be set to @code{true}.
-The example @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/genustwo.html,,genustwo}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/genustwo.asy,,.asy}} illustrates the use of this function.
+The example @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/genustwo.html,,genustwo}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/genustwo.asy,,.asy}} illustrates the use of this function.
 Additional examples, together with a more in-depth explanation of
 the module's usage and pitfalls, are available at
 @url{https://github.com/charlesstaats/smoothcontour3}.
@@ -11472,8 +11472,8 @@ with axis @code{O--1.5unit(Y+Z)} with perspective projection:
 @sp 1
 @center @image{./cylinderskeleton}
 
-Further illustrations are provided in the example files @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/cylinder.html,,cylinder}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/cylinder.asy,,.asy}},
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/cones.html,,cones}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/cones.asy,,.asy}}, @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/hyperboloid.html,,hyperboloid}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/hyperboloid.asy,,.asy}}, and @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/torus.html,,torus}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/torus.asy,,.asy}}.
+Further illustrations are provided in the example files @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/cylinder.html,,cylinder}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/cylinder.asy,,.asy}},
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/cones.html,,cones}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/cones.asy,,.asy}}, @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/hyperboloid.html,,hyperboloid}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/hyperboloid.asy,,.asy}}, and @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/torus.html,,torus}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/torus.asy,,.asy}}.
 
 The structure @code{skeleton} contains the three-dimensional wireframe
 used to visualize a volume of revolution:
@@ -11504,7 +11504,7 @@ and @code{leastsquares}.
 @section @code{tube}
 @cindex @code{tube}
 This module extends the @code{tube} surfaces constructed in
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/three_arrows.html,,three_arrows}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/three_arrows.asy,,.asy}} to arbitrary cross sections, colors, and spine
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/three_arrows.html,,three_arrows}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/three_arrows.asy,,.asy}} to arbitrary cross sections, colors, and spine
 transformations. The routine
 @verbatim
 surface tube(path3 g, coloredpath section,
@@ -11558,7 +11558,7 @@ use of a @code{path} instead of a @code{coloredpath}; in this case the
 shading behavior is the default shading behavior for a surface.
 
 An example of @code{tube} is provided in the file
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/trefoilknot.html,,trefoilknot}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/trefoilknot.asy,,.asy}}. Further examples can be found at
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/trefoilknot.html,,trefoilknot}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/trefoilknot.asy,,.asy}}. Further examples can be found at
 @url{https://web.archive.org/web/20201130113133/http://www.piprime.fr/files/asymptote/tube}.
 
 
@@ -11905,7 +11905,7 @@ segments between the pairs specified by @code{point} should be drawn
 in the @code{Horizontal} or @code{Vertical} direction.
 
 Here is a simple flowchart example (see also the example
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/controlsystem.html,,controlsystem}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/controlsystem.asy,,.asy}}):
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/controlsystem.html,,controlsystem}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/controlsystem.asy,,.asy}}):
 
 @verbatiminclude flowchartdemo.asy
 @sp 1
@@ -11937,7 +11937,7 @@ All other Label transforms are ignored. This module requires the
 @cindex @code{labelpath3}
 This module, contributed by Jens Schwaiger, implements a 3D version of
 @code{labelpath} that does not require the @code{PSTricks} package.
-An example is provided in @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/curvedlabel3.html,,curvedlabel3}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/curvedlabel3.asy,,.asy}}.
+An example is provided in @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/curvedlabel3.html,,curvedlabel3}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/curvedlabel3.asy,,.asy}}.
 
 @node lmfit
 @section @code{lmfit}
@@ -11968,8 +11968,8 @@ can use the built-in explicit linear equation solver @code{solve} instead.
 @section @code{obj}
 @cindex @code{obj}
 This module allows one to construct surfaces from simple obj files,
-as illustrated in the example files @code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/galleon.html,,galleon}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/galleon.asy,,.asy}} and
-@code{@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/triceratops.html,,triceratops}@uref{https://asymptote.sourceforge.io/gallery/3Dwebgl/triceratops.asy,,.asy}}.
+as illustrated in the example files @code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/galleon.html,,galleon}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/galleon.asy,,.asy}} and
+@code{@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/triceratops.html,,triceratops}@uref{https://asymptote.sourceforge.io/gallery/3Dscenes/triceratops.asy,,.asy}}.
 
 
 @node ode
