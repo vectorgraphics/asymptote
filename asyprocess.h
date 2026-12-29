@@ -86,6 +86,11 @@ public:
 
 class texstream : public iopipestream {
 public:
+  // Intermediate files that this session's TeX runs leave behind. They are
+  // recorded when a run opens, as which ones those are depends on the engine
+  // in force then, and are removed unless settings.keep.
+  mem::list<string> files;
+
   ~texstream();
 };
 

@@ -1155,6 +1155,10 @@ A page break can be generated with the command
 @verbatim
 void newpage(picture pic=currentpicture);
 @end verbatim
+@noindent
+A picture with several pages written out as @code{png} becomes a sequence of
+files, @code{prefix_1.png}, @code{prefix_2.png}, and so on, rather than a
+single file holding only its first page.
 
 While some of these drawing commands take many options, they all have sensible
 default values (for example, the picture argument defaults to

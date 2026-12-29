@@ -63,7 +63,8 @@ struct animation {
     return name;
   }
 
-  void shipout(string name=nextname(), frame f, string format=nativeformat()) {
+  void shipout(string name=nextname(), frame f) {
+    string format=nativeformat();
     plain.shipout(name,f,format=format,view=false);
     files.push(name+"."+format);
   }
@@ -100,11 +101,10 @@ struct animation {
     fit(prefix,pictures,view=true,P);
   }
 
-  // Export all frames with the same scaling. Raster frames (format="png") are
-  // what a movie encoder needs; vector frames are its intermediate output.
+  // Export all frames with the same scaling.
   void export(string prefix=prefix, enclosure enclosure=NoBox,
               bool multipage=false, bool view=false,
-              projection P=currentprojection, string format=nativeformat()) {
+              projection P=currentprojection) {
     if(pictures.length == 0) return;
     if(!global) multipage=false;
     bool inlinetex=settings.inlinetex;
@@ -117,10 +117,12 @@ struct animation {
       if(multipage) {
         add(multi,enclosure(fits[i]));
         newpage(multi);
+        // fit() writes a 3D frame to a file of its own; a 2D frame becomes a
+        // page and leaves nothing behind.
         files.push(s+"."+nativeformat());
       } else {
         if(pictures[i].empty3() || settings.render <= 0)
-          this.shipout(s,enclosure(fits[i]),format);
+          this.shipout(s,enclosure(fits[i]));
         else // 3D frames
           files.push(s+"."+nativeformat());
       }
@@ -181,19 +183,33 @@ struct animation {
 
   // Encode the frames into an mp4 movie using ffmpeg, which, unlike
   // ImageMagick's video writer, produces a file that a browser will play.
-  // A movie encoder needs raster frames, so each is shipped as a png rather
-  // than in asy's eps or pdf output format, and composited onto white, since
-  // a movie has no transparency. The frames are also rounded down to even
-  // dimensions, which yuv420p requires (hence the 0.5 factors: asy reads a "/"
-  // in an argument as part of a file name). Any options are appended to the
-  // ffmpeg command line, overriding these defaults.
+  // The frames become the pages of one picture, so that TeX runs once rather
+  // than once per frame, and are rasterized to the png sequence
+  // <prefix>_1.png, ..., composited onto white since a movie has no
+  // transparency. They are also rounded down to even dimensions, which yuv420p
+  // requires (hence the 0.5 factors: asy reads a "/" in an argument as part of
+  // a file name). Any options are appended to the ffmpeg command line,
+  // overriding these defaults.
   int mp4(enclosure enclosure=NoBox, real delay=animationdelay,
           string options="", bool keep=settings.keep) {
     if(!global) abort("mp4 movies require global scaling");
-    export(prefix,Opaque(enclosure),format="png");
+    // A multipage picture is shipped in settings.outformat, which asy
+    // rasterizes with a pdf TeX engine. Typeset the frames with that engine
+    // too: otherwise it converts their eps to pdf on the fly.
+    string saved=settings.outformat;
+    string savedtex=settings.tex;
+    settings.outformat="png";
+    if(settings.tex == "latex") settings.tex="pdflatex";
+    export(prefix,Opaque(enclosure),multipage=true);
+    settings.outformat=saved;
+    settings.tex=savedtex;
+    // Record the rasterized pages, which purge() removes along with the
+    // intermediate files export() recorded.
+    for(int i=1; i <= index; ++i)
+      files.push(prefix+"_"+(string) i+".png");
     string args="-nostdin -y -loglevel error"+
       " -framerate "+format("%.6g",1000/delay)+
-      " -start_number 0 -i "+prefix+"+%d.png"+
+      " -start_number 1 -i "+prefix+"_%d.png"+
       " -vf scale=trunc(iw*0.5)*2:trunc(ih*0.5)*2,format=yuv420p"+
       " -c:v libx264 -crf 18 -preset medium -movflags +faststart -an";
     if(options != "") args += " "+options;

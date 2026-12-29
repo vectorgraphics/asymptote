@@ -40,28 +40,39 @@ using namespace settings;
 extern pthread_mutex_t main_wait_mutex;
 extern pthread_cond_t main_wait_cond;
 
-texstream::~texstream() {
+namespace {
+// Record the files that a TeX session with job name jobname, run by the
+// current engine in the directory dir, leaves behind.
+void recordTeXFiles(mem::list<string>& files, const string& dir,
+                    const string& jobname)
+{
   string texengine=getSetting<string>("tex");
   bool context=settings::context(texengine);
-  string name;
-  if(!context)
-    name=stripFile(outname());
-  name += "texput.";
-  unlink((name+"aux").c_str());
-  unlink((name+"log").c_str());
-  unlink((name+"out").c_str());
+  // Context runs TeX in its own directory, so its files are relative.
+  string name=(context ? "" : dir)+jobname+".";
+  // Every engine writes an aux, log and out file; the rest depend on it.
+  files.push_back(name+"aux");
+  files.push_back(name+"log");
+  files.push_back(name+"out");
   if(settings::pdf(texengine)) {
-    unlink((name+"pdf").c_str());
-    unlink((name+"m9").c_str());
+    files.push_back(name+"pdf");
+    files.push_back(name+"m9");
   } else
-    unlink((name+"pbsdat").c_str());
+    files.push_back(name+"pbsdat");
   if(context) {
-    unlink("cont-new.log");
-    unlink((name+"tex").c_str());
-    unlink((name+"top").c_str());
-    unlink((name+"tua").c_str());
-    unlink((name+"tui").c_str());
+    files.push_back("cont-new.log");
+    files.push_back(name+"tex");
+    files.push_back(name+"top");
+    files.push_back(name+"tua");
+    files.push_back(name+"tui");
   }
+}
+}
+
+texstream::~texstream() {
+  if(getSetting<bool>("keep")) return;
+  for(mem::list<string>::const_iterator p=files.begin(); p != files.end(); ++p)
+    unlink(p->c_str());
 }
 
 namespace camp {
@@ -384,6 +395,7 @@ void texinit()
   mem::vector<string> cmd;
   cmd.push_back(texprogram());
   string oldPath;
+  string jobname="texput";
   if(context) {
     if(!dir.empty()) {
       oldPath=getPath();
@@ -393,7 +405,6 @@ void texinit()
   } else {
     if(!dir.empty())
       cmd.push_back("-output-directory="+dir);
-    string jobname="texput";
     if(getSetting<bool>("inlineimage") || getSetting<bool>("inlinetex")) {
       string name=stripDir(stripExt((outname())));
       size_t pos=name.rfind("-");
@@ -409,6 +420,10 @@ void texinit()
     }
     cmd.push_back("\\scrollmode");
   }
+
+  // Record what this session leaves behind: which files those are depends on
+  // the engine in force now, not on the one in force when it closes.
+  recordTeXFiles(pd.tex.files,stripFile(outname()),jobname);
 
   pd.tex.open(cmd,"texpath");
   pd.tex.wait("\n*");
@@ -865,6 +880,25 @@ bool picture::postprocess(const string& prename, const string& outname,
   bool pdf=settings::pdf(getSetting<string>("tex"));
   bool pdfformat=(pdf && outputformat == "") || outputformat == "pdf";
 
+  // A multipage picture rasterized to png becomes a sequence of files rather
+  // than one, so that its output is not silently truncated to its first page.
+  // Only png qualifies: ImageMagick, which rasterizes the other formats, reads
+  // just the first page of a multipage eps intermediate.
+  string stem=stripExt(outname);
+  string extension=outname.substr(stem.size());
+  unsigned pages=1;
+  if(outputformat == "png") {
+    // A trailing page break has no material after it, so TeX emits no page.
+    pages=pagecount();
+    for(nodelist::const_reverse_iterator p=nodes.rbegin();
+        p != nodes.rend(); ++p) {
+      if(!(*p)->isnewpage()) break;
+      --pages;
+    }
+    if(pages == 0) pages=1;
+  }
+  string basename=pages > 1 ? stem+"_%d"+extension : outname;
+
   mem::vector<string> cmd;
   if(pdftex || !epsformat) {
     if(pdfformat) {
@@ -905,7 +939,7 @@ bool picture::postprocess(const string& prename, const string& outname,
         if(downScaleFactor > 1)
           cmd.push_back("-dDownScaleFactor="+String(downScaleFactor));
         push_split(cmd,getSetting<string>("gsOptions"));
-        cmd.push_back("-sOutputFile="+outname);
+        cmd.push_back("-sOutputFile="+basename);
         cmd.push_back("-dTextAlphaBits=4");
         cmd.push_back("-dGraphicsAlphaBits=4");
         cmd.push_back(prename);
@@ -927,8 +961,17 @@ bool picture::postprocess(const string& prename, const string& outname,
         cmd.push_back(String(100.0/expand)+"%x");
         if(outputformat == "jpg" || outputformat == "jpeg")
           cmd.push_back("-flatten");
-        cmd.push_back(outputformat+":"+outname);
+        cmd.push_back(outputformat+":"+basename);
         status=System(cmd,0,true,"convert");
+        // ImageMagick numbers a sequence from 0, unlike ghostscript.
+        if(status == 0 && pages > 1) {
+          for(int i=(int)pages-1; i >= 0; --i) {
+            string from=stem+"_"+String(i)+extension;
+            string to=stem+"_"+String(i+1)+extension;
+            if(renameOverwrite(from.c_str(),to.c_str()) != 0)
+              reportError("Cannot rename "+from+" to "+to);
+          }
+        }
       }
     }
     if(!getSetting<bool>("keep"))
@@ -936,10 +979,16 @@ bool picture::postprocess(const string& prename, const string& outname,
   }
   if(status != 0) return false;
 
-  if(verbose > 0 && !deconstruct)
-    cout << "Wrote " << outname << endl;
+  if(verbose > 0 && !deconstruct) {
+    if(pages > 1)
+      cout << "Wrote " << stem << "_1" << extension << " through " << stem
+           << "_" << pages << extension << endl;
+    else
+      cout << "Wrote " << outname << endl;
+  }
 
-  return display(outname,outputformat,wait,view,epsformat);
+  return display(pages > 1 ? stem+"_1"+extension : outname,
+                 outputformat,wait,view,epsformat);
 }
 
 bool picture::display(const string& outname, const string& outputformat,
