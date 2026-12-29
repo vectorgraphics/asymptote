@@ -9,7 +9,7 @@ texpreamble("\usepackage{ccfonts,eulervm}");
 
 currentprojection=perspective(4,1,2);
 currentlight=(4,0,2);
-currentlight.background=black+opacity(0.0);
+currentlight.background=black;
 
 real R=4;
 
