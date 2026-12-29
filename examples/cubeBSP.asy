@@ -18,17 +18,17 @@ void snapshot(transform3 t)
 {
   static transform3 s=shift(-0.5*(X+Y+Z));
   save();
-  
+
   face[] faces;
   int j=-1;
   transform3 T=t*s;
   for(int k=0; k < 2; ++k) {
     face(faces,T*plane((1,0,0),(0,1,0),(0,0,k)),++j,k);
     face(faces,T*plane((0,1,0),(0,0,1),(k,0,0)),++j,k);
-    face(faces,T*plane((0,0,1),(1,0,0),(0,k,0)),++j,k); 
+    face(faces,T*plane((0,0,1),(1,0,0),(0,k,0)),++j,k);
   }
   add(faces);
-  
+
   a.add();
   restore();
 }
