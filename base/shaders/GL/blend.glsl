@@ -74,7 +74,10 @@ vec3 linearToPerceptual(vec3 inColor)
 
 vec4 blend(vec4 outColor, vec4 color)
 {
-  return mix(outColor,color,color.a);
+  // Source-over onto the accumulated pixel: mix blends the rgb, while the alpha
+  // accumulates transmittance, each fragment attenuating what lies behind it.
+  return vec4(mix(outColor.rgb,color.rgb,color.a),
+              color.a + outColor.a*(1.0-color.a));
 }
 
 void main()

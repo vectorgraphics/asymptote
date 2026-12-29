@@ -71,10 +71,13 @@ fn vertex_blend(@builtin(vertex_index) corner: u32) -> BlendOut {
 // Fragment stage
 // ---------------------------------------------------------------------------
 
-/// `blend.glsl`'s `mix(outColor, color, color.a)` -- over, not under: the list is
-/// walked back to front, so each fragment lands on top of what is already there.
+/// `blend.glsl`'s `blend()` -- over, not under: the list is walked back to front, so
+/// each fragment lands on top of what is already there.
 fn blendOver(base: vec4<f32>, color: vec4<f32>) -> vec4<f32> {
-  return mix(base, color, color.a);
+  // Source-over onto the accumulated pixel: mix blends the rgb, while the alpha
+  // accumulates transmittance, each fragment attenuating what lies behind it.
+  return vec4(mix(base.rgb, color.rgb, color.a),
+              color.a + base.a * (1.0 - color.a));
 }
 
 @fragment
@@ -220,13 +223,6 @@ fn fragment_blend(@builtin(position) fragCoord: vec4<f32>) -> @location(0) vec4<
   //     the surface format is chosen non-srgb for that reason (see
   //     FALLBACK_SURFACE_FORMAT in webgpu.ts), so encoding would make blend's output
   //     the one gamma-shifted place in the pipeline.
-
-  // `mix` carries a fragment's own alpha into the result, so a pixel the lists cover
-  // would be presented as partly transparent and show whatever sits behind the canvas
-  // through it -- the page's own background, or in an embedder a preview image laid
-  // under the frame. Raising the alpha to the background's makes an opaque background
-  // opaque, which is what the frame was cleared to, and leaves a translucent one be.
-  outColor.a = max(outColor.a, background.a);
 
   return outColor;
 }
