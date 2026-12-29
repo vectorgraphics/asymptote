@@ -1,6 +1,7 @@
 import graph3;
 
-settings.outformat="html";
+if(settings.outformat == "")
+  settings.outformat="html";
 
 size(20cm);
 
