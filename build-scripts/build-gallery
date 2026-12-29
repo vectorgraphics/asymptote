@@ -1,0 +1,164 @@
+#!/bin/bash
+export ASYMPTOTE=$HOME/asymptote
+export asy=$ASYMPTOTE/asy
+export ASYMPTOTE_DIR=$ASYMPTOTE/base
+
+# -offline renders a few transparent examples into a directory of their own,
+# each page carrying the bundle asy finds itself rather than loading one from
+# a server: an engine change can then be tested on the live site without
+# publishing anything. The examples are chosen from the pages that report
+# opaque=false, so each is drawn by WebGPU and holds a capture attachment; one
+# opaque example rides along for comparison.
+offline=0
+if [ "$1" = "-offline" ]; then
+  offline=1
+  DIR=$ASYMPTOTE/www/gallery-offline
+  # The examples under test, taken from the gallery they are normally shown in.
+  rm -rf "$DIR"
+  mkdir -p "$DIR"
+  for stem in twoSpheres workcone twistedtubes; do
+    cp $ASYMPTOTE/www/gallery/3Dscenes/$stem.asy "$DIR/" || exit 1
+  done
+else
+  DIR=$ASYMPTOTE/www/gallery
+fi
+cd $DIR
+rm -f .asy_history
+diff -r -q $ASYMPTOTE/ex . | grep -v "^Only in" | grep "\.asy"
+diff -r -q $ASYMPTOTE/doc . | grep -v "^Only in" | grep "\.asy"
+cd $ASYMPTOTE
+git fetch
+git log > ChangeLog
+cd $DIR
+
+# Render every example in the current directory with a command taking one file.
+# xargs execs a program and so cannot reach a shell function; the walks it drove
+# become loops, and a directory holding no .asy yields nothing either way.
+render() {
+  local file
+  for file in *.asy; do
+    [ -e "$file" ] || continue
+    "$@" "$file"
+  done
+}
+
+runasy2d() {
+  # These draw a document or a shading, which an svg preview cannot carry.
+  local array=(Gouraudcontour imagehistogram annotation multicontour
+               Sierpinski latexusage threeviews strokeshade shadestroke tensor
+               functionshading Coons colorplanes tiling hatch layers
+               PythagoreanTree floor penimage latticeshading image
+               ring penfunctionimage Gouraud rainbow curvedlabel worksheet)
+  local file=${1%.asy} item
+  for item in "${array[@]}"; do
+    if [ "$file" == "$item" ]; then
+      $asy -q -v -fpdf "$1"
+      return
+    fi
+  done
+  $asy -q -v -fsvg "$1"
+}
+
+# A 3D example is an interactive page plus the thumbnail an index shows, so
+# it is rendered large and then kept only as that. Testing for the output
+# rather than the command's status would call a failed render a success: the
+# previous run's files are still there to be found.
+runasy3d() {
+  # asy's own -offline writes the bundle it found into the page, so the page
+  # needs none of its own and can be moved anywhere.
+  local flags=()
+  if [ "$offline" = 1 ]; then
+    flags+=(-offline)
+  fi
+  $asy -q -v -fhtml "${flags[@]}" "$1" || { echo "runasy3d: $1 produced no html" >&2; return 1; }
+  $asy -q -v -f png -render=4 "$1" || { echo "runasy3d: $1 produced no png" >&2; return 1; }
+  python3 "$ASYMPTOTE/build-scripts/thumbnail.py" "${1%.asy}.png"
+}
+
+# The offline directory holds only what was copied into it, so it is rendered
+# and indexed here rather than by the walks below.
+if [ "$offline" = 1 ]; then
+  rm -f "$DIR/ChangeLog"
+  (cd "$DIR" && render runasy3d)
+  python3 $ASYMPTOTE/build-scripts/asy-gallery.py "$DIR"
+  exit 0
+fi
+
+# Each walk runs in a subshell, so no directory has to be returned to between
+# them.
+for d in . 2Dgraphs PDFs tests; do (cd "$d" && render runasy2d); done
+for d in 3Dgraphs 3Dscenes IBL; do (cd "$d" && render runasy3d); done
+
+# A movie is built by asy's own encoder rather than by a preview script.
+(cd animations && render $asy -q -f mp4)
+
+# Interactive WebGL animations are pages rather than movies, so runasy3d renders
+# them like the rest of the 3D examples. The guard keeps a gallery without them
+# quiet.
+(cd "$DIR/animations/vector" 2>/dev/null && render runasy3d)
+
+finalize() {
+rm *_.pdf
+cd PDFs
+pdflatex latexusage
+$asy -q latexusage-*.asy
+pdflatex latexusage
+pdflatex latexusage
+pdflatex latexusage
+rm -f latexusage-* latexusage.pre latexusage.aux latexusage.log latexusage.out
+cd ..
+
+rm -f *.eps *.dvi latexusage-*
+cd animations
+rm -f movie* _A*.pdf _B*.pdf _movie*.pdf *_.pdf
+# The sweeps above run before the builds that recreate these, so clear the LaTeX
+# and asy intermediates once more now that everything has been built.
+rm -f *.aux *.log *.pre *.out
+cd ../PDFs; rm -f *.aux *.log *.pre *.out
+cd ..
+}
+
+# A document or a movie is not something an <img> can play, so its still has
+# to be made here: runasy2d and runasy3d leave a preview beside what they
+# render, and nothing else does. Stills are remade on every build, since a
+# gallery rebuilt from scratch should keep no poster left over from an earlier
+# source.
+previews() {
+  local dir f stem tmp movie
+  for dir in PDFs animations; do
+    cd "$DIR/$dir" || continue
+    for f in *.asy *.tex; do
+      [ -e "$f" ] || continue
+      stem=${f%.*}
+      # The gallery shows an svg, so a raster beside it would go unused.
+      if [ -f "$stem.svg" ]; then
+        continue
+      fi
+      tmp=$(mktemp --suffix=.png)
+      if [ -f "$stem.pdf" ]; then
+        pdftoppm -png -singlefile -r 200 "$stem.pdf" "${tmp%.png}" >/dev/null 2>&1
+      else
+        movie=$stem.mp4
+        [ -f "$movie" ] || { rm -f "$tmp"; continue; }
+        ffmpeg -nostdin -loglevel error -i "$movie" -frames:v 1 -y "$tmp" >/dev/null 2>&1
+      fi
+      # One policy for every thumbnail: 200px on the long edge, padded to the
+      # card's 4:3, so no poster letterboxes in white inside its box.
+      if [ -f "$tmp" ] && python3 "$ASYMPTOTE/build-scripts/thumbnail.py" "$tmp"; then
+        mv "$tmp" "$stem.png"
+      fi
+    done
+  done
+  cd "$DIR"
+}
+
+cd $DIR
+finalize
+# Stills for the documents and movies, once finalize has built them.
+previews
+cd $DIR
+# Index pages: one per directory, with iframes for the 3D examples, videos for
+# the animations and plain <img> for everything else.
+python3 $ASYMPTOTE/build-scripts/asy-gallery.py "$DIR"
+
+echo build-gallery complete
