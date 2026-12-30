@@ -98,7 +98,6 @@ for d in 3Dgraphs 3Dscenes IBL; do (cd "$d" && render runasy3d); done
 (cd "$DIR/animations/vector" 2>/dev/null && render runasy3d)
 
 finalize() {
-rm *_.pdf
 cd PDFs
 pdflatex latexusage
 $asy -q latexusage-*.asy

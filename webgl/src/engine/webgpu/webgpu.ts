@@ -259,6 +259,16 @@ function writePageCapture(
 /** Where a page keeps the fallbacks its frames have already been told about. */
 const PAGE_WARNINGS = "asyglReported";
 
+/** Where a page keeps the reason its device acquisition was refused.
+ *
+ *  A refusal cached as a promise only works while the frame that made it lives: awaited
+ *  after that document is gone it never settles at all, which is how a gallery's second
+ *  image came to hang here without a device, a fallback or an error. The reason travels
+ *  as text instead, so a frame arriving later can refuse for itself rather than wait on
+ *  a promise nothing will ever settle. */
+const PAGE_REFUSAL = "asyglRefusal";
+
+
 /** How many distinct reasons a page remembers: past that it reports again rather than
  *  keep a list for the life of the document. */
 const MAX_REPORTED_REASONS = 8;
@@ -337,9 +347,15 @@ function keepPageCacheHonest(scope: Record<string, unknown>, pending: Promise<GP
       }
       device.lost?.then(() => forget(device), () => forget(device));
     },
-    () => {
-      // The refusal stands as the page's answer. Nothing to do but keep it handled: the
-      // frame that asked awaits it either way.
+    (error) => {
+      // The refusal stands as the page's answer, and is kept as text rather than only as
+      // this promise: once this document is gone no frame can await it, so a later one
+      // reads the reason instead of waiting for a settlement that will never come.
+      try {
+        if (typeof scope[PAGE_REFUSAL] !== "string") scope[PAGE_REFUSAL] = reasonText(error);
+      } catch {
+        /* a document that will not take a write shares nothing */
+      }
     }
   );
 }
@@ -1853,11 +1869,13 @@ export class WebGPUEngine implements Renderer {
    *  buffers live in the WebGL delegate, whose programs belong to the page, and
    *  disposing that would delete them out from under every other frame on it. */
   releaseFrameResources(): void {
+    // Whatever the delegate does, this frame's place on the page ends here, and a promise
+    // it cached is one no later frame can await once this document is gone.
+    this.forgetPageDevice();
     if (this.delegate) {
       this.delegate.releaseFrameResources();
       return;
     }
-    this.forgetPageDevice();
     this.dispose();
   }
 
@@ -1954,6 +1972,11 @@ export class WebGPUEngine implements Renderer {
   private async acquireSharedDevice(gpu: GPU): Promise<GPUDevice> {
     const scope = pageScope();
     if (!scope) return platformDevice(gpu);
+    // A refusal the page has already been given is thrown here rather than awaited: the
+    // promise it came from belongs to a frame that may be gone, and awaiting that never
+    // settles. Thrown before any await, so this frame's own promise carries it.
+    const refused = scope[PAGE_REFUSAL];
+    if (typeof refused === "string") throw new Error(refused);
     // A device the page already has is handed over as the object itself. Awaiting the
     // promise beside it would hang whenever the frame that made it has been discarded --
     // and a frame stuck there draws nothing and says nothing, which is how this was found.
