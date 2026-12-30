@@ -62,7 +62,10 @@ pen adjustdash(pen& p, double arclength, bool cyclic)
 
     if(linetype->adjust && arclength) {
       double denom=PatternLength(arclength,linetype->pattern,cyclic,penwidth);
-      factor *= arclength/(denom != 0.0 ? denom : 1.0);
+      // Workaround clang bugs #256673 and #256719: an if guard does not stop
+      // the division from executing, so select a nonzero divisor instead.
+      // Substituting arclength (never zero here) leaves factor unchanged.
+      factor *= arclength/(denom != 0.0 ? denom : arclength);
     }
 
     if(factor != 1.0)
