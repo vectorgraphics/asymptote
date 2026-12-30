@@ -351,6 +351,13 @@ export class WebGLEngine implements Renderer {
    *  reuse, and deleting them would leave the next frame holding dead handles. */
   releaseFrameResources(): void {
     if (!this.gl) return;
+    // Deleting a buffer unbinds it from every vertex attribute array still enabled, and
+    // this context belongs to the page rather than to this frame: an array left enabled
+    // with nothing bound gets the next frame's drawElements refused, which is how a
+    // gallery's second image came to fail. Clear them here, where no other frame can be
+    // drawing, and every frame re-enables what its own draws need.
+    const attribs = this.gl.getParameter(this.gl.MAX_VERTEX_ATTRIBS) || 0;
+    for (let i = 0; i < attribs; i++) this.gl.disableVertexAttribArray(i);
     for (const b of this.buffers.values()) {
       if (b.vertices) this.gl.deleteBuffer(b.vertices);
       if (b.materials) this.gl.deleteBuffer(b.materials);

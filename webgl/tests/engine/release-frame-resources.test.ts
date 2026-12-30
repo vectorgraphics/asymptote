@@ -10,22 +10,43 @@ import { WebGPUEngine } from "../../src/engine/webgpu/webgpu";
  * lifecycle methods, which a refactor could otherwise merge by accident.
  */
 
+/** Attribute slots the fake exposes; enough to tell "cleared them all" from "cleared one". */
+const MAX_ATTRIBS = 3;
+
 /** Records only what these methods call, so a fake that answered everything would
- *  hide the distinction under test rather than assert it. */
+ *  hide the distinction under test rather than assert it. `order` keeps the sequence,
+ *  because the point of some of them is when they happen relative to the deletions. */
 function recordingGl() {
   const deleted: string[] = [];
+  const order: string[] = [];
   const gl = {
-    deleteBuffer: (b: unknown) => void deleted.push(`buffer:${String(b)}`),
-    deleteTexture: (t: unknown) => void deleted.push(`texture:${String(t)}`),
-    deleteProgram: (p: unknown) => void deleted.push(`program:${String(p)}`),
+    MAX_VERTEX_ATTRIBS: MAX_ATTRIBS,
+    getParameter: () => {
+      order.push("getParameter");
+      return MAX_ATTRIBS;
+    },
+    disableVertexAttribArray: (i: number) => void order.push(`disable:${i}`),
+    deleteBuffer: (b: unknown) => {
+      deleted.push(`buffer:${String(b)}`);
+      order.push("deleteBuffer");
+    },
+    deleteTexture: (t: unknown) => {
+      deleted.push(`texture:${String(t)}`);
+      order.push("deleteTexture");
+    },
+    deleteProgram: (p: unknown) => {
+      deleted.push(`program:${String(p)}`);
+      order.push("deleteProgram");
+    },
   };
-  return { gl, deleted };
+  return { gl, deleted, order };
 }
+
 
 /** An engine carrying the state these methods act on, without the GL handshake that
  *  `init()` needs: what is under test is which objects each one releases. */
 function webglEngineWithFrameState() {
-  const { gl, deleted } = recordingGl();
+  const { gl, deleted, order } = recordingGl();
   const engine = new WebGLEngine();
   const state = engine as unknown as Record<string, unknown>;
   state.gl = gl;
@@ -37,10 +58,21 @@ function webglEngineWithFrameState() {
     color: { program: "color" },
     transparent: { program: "transparent" },
   };
-  return { engine, deleted };
+  return { engine, deleted, order };
 }
 
 describe("WebGLEngine.releaseFrameResources", () => {
+  it("clears every enabled attribute array before deleting a buffer", () => {
+    // Deleting a buffer unbinds it from the arrays still enabled, and this context belongs
+    // to the page rather than to the frame: one left enabled with nothing bound gets the
+    // next frame's drawElements refused. That is what a gallery's second image hit.
+    const { engine, order } = webglEngineWithFrameState();
+    engine.releaseFrameResources();
+    expect(order.filter((c) => c.startsWith("disable:")).length).toBe(MAX_ATTRIBS);
+    expect(order.lastIndexOf(`disable:${MAX_ATTRIBS - 1}`))
+      .toBeLessThan(order.findIndex((c) => c.startsWith("delete")));
+  });
+
   it("releases this frame's buffers and IBL maps", () => {
     const { engine, deleted } = webglEngineWithFrameState();
     engine.releaseFrameResources();
