@@ -225,7 +225,10 @@ h1 { text-align: center; margin: 0.5rem 0; font-size: 1.5rem; }
   border-bottom: 1px solid var(--border);
 }
 
-.thumb-img { max-width: 100%; max-height: 100%; object-fit: contain; }
+/* Filling the box and letting object-fit centre the picture beats asking the flex
+   container to centre it: Safari lays an image out from its top edge there, so an
+   SVG shorter than the card sits high instead of middle. */
+.thumb-img { width: 100%; height: 100%; object-fit: contain; }
 .thumb-video { max-width: 100%; max-height: 100%; cursor: pointer; }
 /* The browser's own control bar paints a scrim across the whole picture, which is
    heavy-handed on a thumbnail this small, so playback gets a plain button instead
@@ -335,6 +338,13 @@ ACTIVATE_JS = """
   // before the fetch rather than after the load because a frame that binds to a device
   // whose creating document has since been discarded never draws -- measured in Chrome.
   function releaseOthers(box) {
+    // A page the platform has refused a device to cannot hold an attachment at all: every
+    // image on it draws with WebGL, which is cheap enough to keep. Releasing them anyway
+    // would cost the reader a reload of every card for nothing -- and that is the common
+    // case wherever Vulkan is off. `asyglRefusal` is asyGL's own record of the refusal,
+    // kept on this document so a frame arriving later need not await a dead promise. It
+    // lives on the document and not on the window, which is where asyGL writes it.
+    if (document.asyglRefusal) return;
     var cards = document.querySelectorAll(".card-thumb[data-src]");
     for (var i = 0; i < cards.length; i++) {
       if (cards[i] === box) continue;
