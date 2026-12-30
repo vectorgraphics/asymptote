@@ -248,7 +248,7 @@ h1 { text-align: center; margin: 0.5rem 0; font-size: 1.5rem; }
 a.card-thumb .thumb-img { pointer-events: none; }
 /* A live preview is fetched on demand and laid over its poster. One whose page says
    it draws with WebGL is then left running, so moving away and back keeps the
-   reader's camera; any other is released when another card is asked for -- see
+   reader's camera; on Safari alone the rest are released instead -- see
    ACTIVATE_JS. */
 .card-thumb[data-src] { cursor: pointer; }
 .card-thumb[data-src]:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
@@ -292,7 +292,8 @@ EXPAND_ICON = (
 # Every other live frame goes when another card is asked for instead -- see
 # release() -- because a transparent one holds a canvas-sized capture attachment
 # while its document lives, and which of them those are is only known once the
-# page has loaded. Narrowing this to Safari is the next step.
+# page has loaded. Only Safari releases them, and only because the reloads
+# reported of several at once are its own.
 ACTIVATE_JS = """
 (function () {
   // asygl binds its shortcuts -- m, x/y/z, +/- -- to the frame's own document, which
@@ -335,6 +336,15 @@ ACTIVATE_JS = """
     }
   }
 
+  // Only Safari gives frames up: several transparent ones at once have been
+  // reported to leave the gallery needing a manual reload there, and those are
+  // its own reports. The rest of WebKit answers to that name too -- iOS Chrome
+  // and Firefox among them -- so each is ruled out by name, where a frame kept
+  // holds the reader's camera for as long as they care to come back to it.
+  var agent = navigator.userAgent;
+  var releasesFrames = /WebKit|Safari/.test(agent) &&
+      !/Chrome|Chromium|CriOS|FxiOS/.test(agent);
+
   // Free every frame a new one would otherwise share its device with: all of them live
   // or on their way in, except those their own page says draw with WebGL. This runs
   // before the fetch rather than after the load because a frame that binds to a device
@@ -363,7 +373,7 @@ ACTIVATE_JS = """
     var frame = box.querySelector("iframe");
     // Already carrying its URL means loading or loaded; either way, leave it be.
     if (!frame || frame.getAttribute("src")) return;
-    releaseOthers(box);
+    if (releasesFrames) releaseOthers(box);
     frame.src = box.dataset.src;
     var note = box.querySelector(".loading");
     if (note) note.hidden = false;
