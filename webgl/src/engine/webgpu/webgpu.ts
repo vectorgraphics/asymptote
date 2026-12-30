@@ -206,6 +206,56 @@ async function platformDevice(gpu: GPU): Promise<GPUDevice> {
  *  the `asygl` and `offscreen` slots `WebGLEngine.initGL()` caches its context in. */
 export const PAGE_DEVICE = "asyglDevice";
 
+/** Where a page keeps the device it already has, once acquisition has settled.
+ *
+ *  A frame that finds one here takes the object rather than awaiting the promise beside
+ *  it: a promise made by a frame whose document has since been discarded never resumes
+ *  for the frame awaiting it -- measured in Chrome, where the await simply does not
+ *  return and the frame draws nothing, reports nothing. Handing over the device itself
+ *  is what the WebGL half of this engine has always done with its shared context. */
+export const PAGE_DEVICE_READY = "asyglDeviceReady";
+
+/** Where a page keeps the capture verdict of the device it shares, beside the device
+ *  that verdict was measured on.
+ *
+ *  A probe is a property of a device, not of a frame, and running one again in a later
+ *  frame means awaiting `popErrorScope()` on a device another frame's document opened --
+ *  an await measured not to return in Chrome, leaving that frame configured and silent.
+ *  Reading the page's verdict instead costs nothing and skips the await entirely; the
+ *  device it belongs to travels with it, so a device the page no longer has is probed
+ *  again rather than answered for. */
+const PAGE_CAPTURE = "asyglCapture";
+
+/** The verdict a page holds for this device, or `undefined` when it holds none -- or one
+ *  about another device, which is not an answer about this one. */
+function readPageCapture(
+  scope: Record<string, unknown> | null,
+  device: GPUDevice
+): CaptureProbe | undefined {
+  try {
+    const entry = scope ? (scope[PAGE_CAPTURE] as { device: GPUDevice; probe: CaptureProbe }) : undefined;
+    if (entry && entry.device === device) return entry.probe;
+  } catch {
+    /* a document that will not be read has nothing to share */
+  }
+  return undefined;
+}
+
+/** Record what this frame measured about `device`, for the frames that follow. */
+function writePageCapture(
+  scope: Record<string, unknown> | null,
+  device: GPUDevice,
+  probe: CaptureProbe
+): void {
+  try {
+    if (scope) scope[PAGE_CAPTURE] = { device, probe };
+  } catch {
+    /* a document that will not take a write shares nothing */
+  }
+}
+
+
+
 /** Where a page keeps the fallbacks its frames have already been told about. */
 const PAGE_WARNINGS = "asyglReported";
 
@@ -247,11 +297,16 @@ function reportedOnPage(detail: string): boolean {
   return false;
 }
 
-/** Take a device off the page, but only while it is still the one there: by now another
- *  frame may have replaced it. A document that refuses writes is a no-op throughout. */
-function dropPageDevice(scope: Record<string, unknown>, pending: Promise<GPUDevice>): void {
+/** Take one of a page's device slots off it, but only while it still holds this one: by
+ *  now another frame may have replaced it. A document that refuses writes is a no-op
+ *  throughout. */
+function dropPageSlot(
+  scope: Record<string, unknown>,
+  key: string,
+  value: unknown
+): void {
   try {
-    if (scope[PAGE_DEVICE] === pending) delete scope[PAGE_DEVICE];
+    if (scope[key] === value) delete scope[key];
   } catch {
     /* nothing to take back from a document that will not take a write */
   }
@@ -267,15 +322,28 @@ function dropPageDevice(scope: Record<string, unknown>, pending: Promise<GPUDevi
  *  other loss, since a device the platform will not describe is no better than one it has
  *  dropped. */
 function keepPageCacheHonest(scope: Record<string, unknown>, pending: Promise<GPUDevice>): void {
-  const forget = () => dropPageDevice(scope, pending);
+  const forget = (device?: GPUDevice) => {
+    dropPageSlot(scope, PAGE_DEVICE, pending);
+    if (device) dropPageSlot(scope, PAGE_DEVICE_READY, device);
+  };
   pending.then(
-    (device) => device.lost?.then(forget, forget),
+    // Published the moment it resolves, so that a frame arriving later takes the device
+    // itself rather than awaiting a promise this frame's document made.
+    (device) => {
+      try {
+        scope[PAGE_DEVICE_READY] = device;
+      } catch {
+        /* a document that will not take a write shares nothing */
+      }
+      device.lost?.then(() => forget(device), () => forget(device));
+    },
     () => {
       // The refusal stands as the page's answer. Nothing to do but keep it handled: the
       // frame that asked awaits it either way.
     }
   );
 }
+
 
 /** The canvas would not hand out a WebGPU context -- as opposed to handing one out
  *  and then refusing to be configured with it.
@@ -1789,7 +1857,28 @@ export class WebGPUEngine implements Renderer {
       this.delegate.releaseFrameResources();
       return;
     }
+    this.forgetPageDevice();
     this.dispose();
+  }
+
+  /** Take this frame's device off the page, so that a frame arriving after it asks for one
+   *  of its own rather than reuse a device whose creating document is gone. Measured in
+   *  Chrome: such a frame configures its surface, becomes ready and then never draws -- its
+   *  first `drawScene()` does not complete, and every request behind it queues forever.
+   *
+   *  Only the frame that cached the promise does this. One that merely reused it leaves the
+   *  page alone: its creator may still be live, and sharing with a live creator is what has
+   *  always worked. */
+  private forgetPageDevice(): void {
+    if (!this.ownsPageDevice) return;
+    const scope = pageScope();
+    if (!scope) return;
+    dropPageSlot(scope, PAGE_DEVICE, this.pagePending);
+    const device = this.device;
+    if (!device) return;
+    dropPageSlot(scope, PAGE_DEVICE_READY, device);
+    const entry = scope[PAGE_CAPTURE] as { device: GPUDevice } | undefined;
+    if (entry && entry.device === device) dropPageSlot(scope, PAGE_CAPTURE, entry);
   }
 
   dispose(): void {
@@ -1828,6 +1917,12 @@ export class WebGPUEngine implements Renderer {
    *  outlives this engine, so nothing here destroys it. */
   private deviceIsShared = false;
 
+  /** The promise this frame asked the page for, kept when this is the frame that cached it
+   *  -- so that departure can take it back off the page by identity rather than by guess. */
+  private pagePending: Promise<GPUDevice> | null = null;
+  /** True when this frame put the page's device there, and so owns taking it back. */
+  private ownsPageDevice = false;
+
   /** Give up a device. One the page shares outlives this engine: destroying it would
    *  take every image on the page down with the frame that failed or went away, so only
    *  a device held outright is destroyed. What this engine allocated from it -- its own
@@ -1859,6 +1954,14 @@ export class WebGPUEngine implements Renderer {
   private async acquireSharedDevice(gpu: GPU): Promise<GPUDevice> {
     const scope = pageScope();
     if (!scope) return platformDevice(gpu);
+    // A device the page already has is handed over as the object itself. Awaiting the
+    // promise beside it would hang whenever the frame that made it has been discarded --
+    // and a frame stuck there draws nothing and says nothing, which is how this was found.
+    const ready = scope[PAGE_DEVICE_READY] as GPUDevice | undefined;
+    if (ready) {
+      this.deviceIsShared = true;
+      return ready;
+    }
     let pending = scope[PAGE_DEVICE] as Promise<GPUDevice> | undefined;
     if (!pending) {
       // The promise is what gets cached, not the device: frames that start together
@@ -1867,6 +1970,10 @@ export class WebGPUEngine implements Renderer {
       keepPageCacheHonest(scope, pending);
       try {
         scope[PAGE_DEVICE] = pending;
+        // This frame put it there, so it is this frame that takes it back off the page
+        // when its document goes: see `forgetPageDevice()`.
+        this.pagePending = pending;
+        this.ownsPageDevice = true;
       } catch {
         // A document that will not take the write cannot share one through: this frame
         // keeps a device of its own rather than lose WebGPU over a failed cache. Being
@@ -1963,17 +2070,24 @@ export class WebGPUEngine implements Renderer {
     // by `createCaptureView()` alone, so asking one would cost a 1x1 pass, an error
     // scope pair and the await above -- for an answer nothing here reads.
     if (this.needsCapture) {
-      try {
-        await this.probeCaptureAttachment(device);
-      } catch (error) {
-        // `probeCaptureAttachment` handles its own failures and is documented not
-        // to throw; this is here because the cost of being wrong is a canvas that
-        // never becomes ready, which no probe result is worth.
-        console.warn(
-          `AsyGL: the capture-format probe did not complete ` +
-            `(${error instanceof Error ? error.message : String(error)}); ` +
-            `assuming support per the spec.`
-        );
+      // The page's own answer about this device, where it has one: measuring again would
+      // await an error scope another frame opened, and that await does not return.
+      const known = readPageCapture(pageScope(), device);
+      if (known) {
+        this.captureProbeResult = known;
+      } else {
+        try {
+          await this.probeCaptureAttachment(device);
+        } catch (error) {
+          // `probeCaptureAttachment` handles its own failures and is documented not
+          // to throw; this is here because the cost of being wrong is a canvas that
+          // never becomes ready, which no probe result is worth.
+          console.warn(
+            `AsyGL: the capture-format probe did not complete ` +
+              `(${error instanceof Error ? error.message : String(error)}); ` +
+              `assuming support per the spec.`
+          );
+        }
       }
     }
     this.ready = true;
@@ -2397,6 +2511,9 @@ export class WebGPUEngine implements Renderer {
     // cancelling mid-flight would buy nothing.)
     if (this.device !== device) return;
     this.captureProbeResult = probe;
+    // For the frames that follow: a verdict belongs to this device, and measuring it
+    // again in another frame would await an error scope this document opened.
+    writePageCapture(pageScope(), device, probe);
 
     // Adapter info is best-effort: it exists to make the report diagnosable, and a
     // device that will not answer it should still get the report.
