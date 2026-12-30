@@ -207,8 +207,10 @@ main { margin: 1rem auto; padding: 0 var(--gutter); }
 .nav { display: flex; gap: 0.75rem; margin: 0.5rem 0 1rem; }
 h1 { text-align: center; margin: 0.5rem 0; font-size: 1.5rem; }
 
+/* Two cards side by side on a phone. auto-fill counts tracks by their maximum,
+   so this stays small enough for two to fit a 412px screen's ~380px. */
 .gallery {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 200px));
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 150px));
   gap: 1rem; margin: 1.5rem 0; padding: 0; list-style: none;
 }
 .card {

@@ -141,8 +141,8 @@ previews() {
         [ -f "$movie" ] || { rm -f "$tmp"; continue; }
         ffmpeg -nostdin -loglevel error -i "$movie" -frames:v 1 -y "$tmp" >/dev/null 2>&1
       fi
-      # One policy for every thumbnail: 200px on the long edge, padded to the
-      # card's 4:3, so no poster letterboxes in white inside its box.
+      # Documents and movies go through the same script as renders, so every
+      # poster reaches the card's box in device pixels, padded to its ratio.
       if [ -f "$tmp" ] && python3 "$ASYMPTOTE/build-scripts/thumbnail.py" "$tmp"; then
         mv "$tmp" "$stem.png"
       fi
