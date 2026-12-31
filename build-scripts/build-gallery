@@ -66,13 +66,17 @@ runasy2d() {
 runasy3d() {
   # asy's own -offline writes the bundle it found into the page, so the page
   # needs none of its own and can be moved anywhere.
-  local flags=()
+  local flags=() stem=${1%.asy}
   if [ "$offline" = 1 ]; then
     flags+=(-offline)
   fi
   $asy -q -v -fhtml "${flags[@]}" "$1" || { echo "runasy3d: $1 produced no html" >&2; return 1; }
   $asy -q -v -f png -render=4 "$1" || { echo "runasy3d: $1 produced no png" >&2; return 1; }
-  python3 "$ASYMPTOTE/build-scripts/thumbnail.py" "${1%.asy}.png"
+  # An import library symlinked in beside the examples it serves draws nothing, so
+  # asy writes no output and there is no poster to make from it.
+  if [ -f "$stem.png" ]; then
+    python3 "$ASYMPTOTE/build-scripts/thumbnail.py" "$stem.png"
+  fi
 }
 
 # The offline directory holds only what was copied into it, so it is rendered
