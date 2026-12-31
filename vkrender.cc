@@ -1159,7 +1159,6 @@ void AsyVkRender::createLogicalDevice()
 {
   auto const supportedDeviceExtensions = getDeviceExtensions(physicalDevice);
   std::vector<const char*> extensions(deviceExtensions.begin(), deviceExtensions.end());
-  bool usePortability = false;
 
   // Check for timeline semaphore support
   vk::PhysicalDeviceTimelineSemaphoreFeatures timelineSemaphoreFeatures;
@@ -1171,10 +1170,6 @@ void AsyVkRender::createLogicalDevice()
   extensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
   extensions.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
 
-  if (supportedDeviceExtensions.find(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME) != supportedDeviceExtensions.end()) {
-    extensions.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
-    usePortability = true;
-  }
   extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 
   if (supportedDeviceExtensions.find(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME) != supportedDeviceExtensions.end()) {
@@ -1227,10 +1222,6 @@ void AsyVkRender::createLogicalDevice()
   timelineSemaphoreFeatures.pNext = extensionChain;
   extensionChain = &timelineSemaphoreFeatures;
 
-  auto portabilityFeatures = vk::PhysicalDevicePortabilitySubsetFeaturesKHR(
-    false,
-    true
-  );
   auto resolveExtension = vk::PhysicalDeviceDepthStencilResolveProperties(
     vk::ResolveModeFlagBits::eMin,
     vk::ResolveModeFlagBits::eMin
@@ -1256,11 +1247,6 @@ void AsyVkRender::createLogicalDevice()
   synchronization2Features.synchronization2 = VK_TRUE;
   synchronization2Features.pNext = extensionChain;
   extensionChain = &synchronization2Features;
-
-  if (usePortability) {
-    portabilityFeatures.pNext = extensionChain;
-    extensionChain = &portabilityFeatures;
-  }
 
   auto deviceCI = vk::DeviceCreateInfo(
     vk::DeviceCreateFlags(),
@@ -1651,23 +1637,9 @@ vk::CommandBuffer AsyVkRender::beginSingleCommands()
 
 void AsyVkRender::endSingleCommands(vk::CommandBuffer cmd)
 {
-  vk::UniqueFence fence = device->createFenceUnique(vk::FenceCreateInfo());
-
-  if (!fence.get()) {
-    std::cout << "Fence failed to allocate" << std::endl;
-  }
-
   cmd.end();
 
-  auto info = vk::SubmitInfo();
-
-  info.commandBufferCount = 1;
-  info.pCommandBuffers = &cmd;
-
-  vkutils::checkVkResult(renderQueue.submit(1, &info, *fence)); // todo transfer queue
-  vkutils::checkVkResult(device->waitForFences(
-    1, &*fence, true, std::numeric_limits<std::uint64_t>::max()
-  ));
+  submitAndWait(renderQueue, cmd); // todo transfer queue
 
   device->freeCommandBuffers(*renderCommandPool, 1, &cmd);
 }
@@ -1682,15 +1654,20 @@ void AsyVkRender::createSyncObjects()
     frameObjects[i].transferDoneSemaphore = device->createSemaphoreUnique(vk::SemaphoreCreateInfo());
     frameObjects[i].inFlightFence = device->createFenceUnique(vk::FenceCreateInfo(vk::FenceCreateFlagBits::eSignaled));
     frameObjects[i].inComputeFence = device->createFenceUnique(vk::FenceCreateInfo(vk::FenceCreateFlagBits::eSignaled));
-    frameObjects[i].compressionFinishedEvent = device->createEventUnique(vk::EventCreateInfo());
-    frameObjects[i].sumFinishedEvent = device->createEventUnique(vk::EventCreateInfo());
-    frameObjects[i].startTimedSumsEvent = device->createEventUnique(vk::EventCreateInfo());
-    frameObjects[i].timedSumsFinishedEvent = device->createEventUnique(vk::EventCreateInfo());
   }
 }
 
-void AsyVkRender::waitForEvent(vk::Event event) {
-  while (device->getEventStatus(event) != vk::Result::eEventSet) {}
+void AsyVkRender::submitAndWait(vk::Queue queue, vk::CommandBuffer commandBuffer, uint64_t timeout)
+{
+  if (!syncFence)
+    syncFence = device->createFenceUnique(vk::FenceCreateInfo());
+
+  vkutils::checkVkResult(device->resetFences(1, &*syncFence));
+
+  auto submitInfo = vk::SubmitInfo(0, nullptr, nullptr, 1, &commandBuffer);
+
+  vkutils::checkVkResult(queue.submit(1, &submitInfo, *syncFence));
+  vkutils::checkVkResult(device->waitForFences(1, &*syncFence, VK_TRUE, timeout));
 }
 
 uint32_t AsyVkRender::selectMemory(const vk::MemoryRequirements memRequirements, const vk::MemoryPropertyFlags properties)
@@ -1737,14 +1714,7 @@ void AsyVkRender::copyBufferToBuffer(const vk::Buffer& srcBuffer, const vk::Buff
   commandBuffer->copyBuffer(srcBuffer, dstBuffer, copyRegion);
   commandBuffer->end();
 
-  auto fence = device->createFenceUnique(vk::FenceCreateInfo());
-  auto submitInfo = vk::SubmitInfo(0, nullptr, nullptr, 1, &*commandBuffer);
-  auto submitResult = transferQueue.submit(1, &submitInfo, *fence);
-  if (submitResult != vk::Result::eSuccess)
-    runtimeError("failed to submit command buffer");
-  vkutils::checkVkResult(device->waitForFences(
-    1, &*fence, VK_TRUE, vkTimeout
-  ));
+  submitAndWait(transferQueue, *commandBuffer, vkTimeout);
 }
 
 void AsyVkRender::recordBufferCopy(vk::CommandBuffer cmd, const vk::Buffer& srcBuffer, const vk::Buffer& dstBuffer, const vk::DeviceSize size)
@@ -4493,16 +4463,12 @@ void AsyVkRender::partialSums(FrameObject & object, bool timing)
       vk::PipelineStageFlagBits::eComputeShader,
       vk::PipelineStageFlagBits::eHost,
       {}, 1, &hostReadBarrier, 0, nullptr, 0, nullptr);
-    // Signal the event after the barrier
-    cmd.setEvent(*object.sumFinishedEvent,
-                 vk::PipelineStageFlagBits::eComputeShader);
   }
 }
 
 void AsyVkRender::resizeFragmentBuffer(FrameObject & object) {
-  // Wait on the fence from the count+compute submission instead of polling an event.
-  // The fence puts the OS thread to sleep (zero CPU waste), whereas waitForEvent()
-  // busy-waits in a tight loop.
+  // Wait on the fence from the count+compute submission instead of polling for
+  // completion: the fence puts the OS thread to sleep, a host spin burns a core.
   vkutils::checkVkResult(device->waitForFences(
     1, &*object.inComputeFence, VK_TRUE, vkTimeout
   ));
@@ -4571,7 +4537,6 @@ void AsyVkRender::refreshBuffers(FrameObject & object, int imageIndex) {
 
     compressCount(object);
     endFrameRender();
-    currentCommandBuffer.setEvent(*object.compressionFinishedEvent, vk::PipelineStageFlagBits::eFragmentShader);
     endFrameCommands();
 
     // Before submitting the count/compress pass, ensure any pending buffer
@@ -4595,20 +4560,7 @@ void AsyVkRender::refreshBuffers(FrameObject & object, int imageIndex) {
       object.transferHasPendingWork = false;
     }
 
-    // Create a fence for synchronization
-    auto compressFence = device->createFenceUnique(vk::FenceCreateInfo());
-
-    // Submit the command buffer with the fence
-    auto submitInfo = vk::SubmitInfo();
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &currentCommandBuffer;
-
-    vkutils::checkVkResult(renderQueue.submit(1, &submitInfo, *compressFence));
-
-    // Wait for the fence with a reasonable timeout
-    vkutils::checkVkResult(device->waitForFences(
-      1, &*compressFence, VK_TRUE, vkTimeout
-    ));
+    submitAndWait(renderQueue, currentCommandBuffer, vkTimeout);
 
     // Invalidate cached host-visible memory before reading GPU results.
     elemBfMappedMem->invalidate();
@@ -4633,31 +4585,16 @@ void AsyVkRender::refreshBuffers(FrameObject & object, int imageIndex) {
 
   if(settings::verbose >= timePartialSumVerbosity) {
     cerr << "Timing partial sums:" << endl;
-    device->resetEvent(*object.startTimedSumsEvent);
-    device->resetEvent(*object.timedSumsFinishedEvent);
-    // Start recording commands into partialSumsCommandBuffer
+    // A submitted command buffer is left in the executable state, so reset it
+    // before recording again; the previous submission has already completed,
+    // since submitAndWait() below blocks until the GPU is done with it.
+    object.partialSumsCommandBuffer->reset();
     object.partialSumsCommandBuffer->begin(vk::CommandBufferBeginInfo());
-
-    // Wait to execute the compute shaders until we trigger them from CPU
-    object.partialSumsCommandBuffer->waitEvents(
-      1,
-      &*object.startTimedSumsEvent,
-      vk::PipelineStageFlagBits::eHost,
-      vk::PipelineStageFlagBits::eComputeShader,
-      0,
-      nullptr,
-      0,
-      nullptr,
-      0,
-      nullptr
-      );
 
     // Record all partial sums calcs into partialSumsCommandBuffer
     for(unsigned int i=0; i < NSUMS; ++i)
       partialSums(object,true);
 
-    // Signal to the CPU once the compute shaders have executed
-    object.partialSumsCommandBuffer->setEvent(*object.timedSumsFinishedEvent, vk::PipelineStageFlagBits::eComputeShader);
     object.partialSumsCommandBuffer->end();
   }
 
@@ -4705,22 +4642,13 @@ void AsyVkRender::refreshBuffers(FrameObject & object, int imageIndex) {
     // our partial sums calculation
     renderQueue.waitIdle();
 
-    auto partialSumsInfo = vk::SubmitInfo();
-
-    partialSumsInfo.commandBufferCount = 1;
-    partialSumsInfo.pCommandBuffers = &*object.partialSumsCommandBuffer;
-
-    // Signal GPU to start partial sums
-    device->setEvent(*object.startTimedSumsEvent);
-
-    // Send all the partial sum commands to the GPU.
-    vkutils::checkVkResult(renderQueue.submit(1, &partialSumsInfo, nullptr));
-
-    // Start recording the time
+    // A driver-driven fence wait replaces a host spin on an event, which burned
+    // a core and could not report failure. Start the clock, then send all the
+    // partial sum commands to the GPU: the NSUMS dispatches can take far longer
+    // than the frame timeout, so wait as long as it takes -- the driver sleeps
+    // the thread while it does.
     utils::stopWatch Timer;
-
-    // Wait until the GPU tells us the sums are finished
-    waitForEvent(*object.timedSumsFinishedEvent);
+    submitAndWait(renderQueue, *object.partialSumsCommandBuffer);
 
     // End recording
     double T=Timer.seconds()/NSUMS;
@@ -4755,8 +4683,6 @@ void AsyVkRender::preDrawBuffers(FrameObject & object, int imageIndex)
     vkutils::checkVkResult(device->resetFences(
       1, &*object.inComputeFence
     ));
-    device->resetEvent(*object.sumFinishedEvent);
-    device->resetEvent(*object.compressionFinishedEvent);
 
     object.countCommandBuffer->reset();
     object.computeCommandBuffer->reset();

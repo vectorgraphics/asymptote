@@ -1147,7 +1147,7 @@ void AsyGLRender::refreshBuffers()
     g=ceilquotient(elements,groupSize);
     elements=groupSize*g;
 
-    if(settings::verbose > timePartialSumVerbosity) {
+    if(settings::verbose >= timePartialSumVerbosity) {
       static bool first=true;
       if(first) {
         partialSums();
@@ -1160,7 +1160,7 @@ void AsyGLRender::refreshBuffers()
       glFinish();
       double T=Timer.seconds()/N;
       cout << "elements=" << elements << endl;
-      cout << "Tmin (ms)=" << T*1e3 << endl;
+      cout << "T (ms)=" << T*1e3 << endl;
       cout << "Megapixels/second=" << elements/T/1e6 << endl;
     }
 

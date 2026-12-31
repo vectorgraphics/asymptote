@@ -236,6 +236,11 @@ private:
   vk::Queue renderQueue;
   vk::Queue presentQueue;
 
+  // Fence reused by every submitAndWait() call. Sharing one is safe because
+  // each of those calls blocks until the fence signals, so it is never in use
+  // by two submissions at once, and it saves allocating one per call.
+  vk::UniqueFence syncFence;
+
   vk::UniqueSwapchainKHR swapChain;
   vk::UniqueCommandBuffer exportCommandBuffer;
   vk::UniqueFence exportFence;
@@ -411,10 +416,6 @@ private:
     vk::UniqueSemaphore transferDoneSemaphore;
     vk::UniqueFence inFlightFence;
     vk::UniqueFence inComputeFence;
-    vk::UniqueEvent compressionFinishedEvent;
-    vk::UniqueEvent sumFinishedEvent;
-    vk::UniqueEvent startTimedSumsEvent;
-    vk::UniqueEvent timedSumsFinishedEvent;
 
     vk::UniqueCommandBuffer commandBuffer;
     vk::UniqueCommandBuffer countCommandBuffer;
@@ -512,7 +513,14 @@ private:
   void endFrameCommands();
   void endFrame(int imageIndex);
   void createSyncObjects();
-  void waitForEvent(vk::Event event);
+
+  /**
+   * Submits commandBuffer on queue and blocks until the GPU has finished it.
+   * @param queue Queue to submit on
+   * @param commandBuffer Recorded command buffer (already ended)
+   * @param timeout Nanoseconds to wait; UINT64_MAX waits indefinitely
+   */
+  void submitAndWait(vk::Queue queue, vk::CommandBuffer commandBuffer, uint64_t timeout = UINT64_MAX);
 
   /**
    * Sets debug object name. This function is inert if compiling under release mode or if
