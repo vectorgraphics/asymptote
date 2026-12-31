@@ -248,7 +248,7 @@ h1 { text-align: center; margin: 0.5rem 0; font-size: 1.5rem; }
 a.card-thumb .thumb-img { pointer-events: none; }
 /* A live preview is fetched on demand and laid over its poster. One whose page says
    it draws with WebGL is then left running, so moving away and back keeps the
-   reader's camera; on Safari alone the rest are released instead -- see
+   reader's camera; on WebKit the rest are released instead -- see
    ACTIVATE_JS. */
 .card-thumb[data-src] { cursor: pointer; }
 .card-thumb[data-src]:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
@@ -292,8 +292,8 @@ EXPAND_ICON = (
 # Every other live frame goes when another card is asked for instead -- see
 # release() -- because a transparent one holds a canvas-sized capture attachment
 # while its document lives, and which of them those are is only known once the
-# page has loaded. Only Safari releases them, and only because the reloads
-# reported of several at once are its own.
+# page has loaded. Only WebKit releases them, where several at once have cost
+# the reader a reload -- and every iOS browser renders through it.
 ACTIVATE_JS = """
 (function () {
   // asygl binds its shortcuts -- m, x/y/z, +/- -- to the frame's own document, which
@@ -336,14 +336,14 @@ ACTIVATE_JS = """
     }
   }
 
-  // Only Safari gives frames up: several transparent ones at once have been
-  // reported to leave the gallery needing a manual reload there, and those are
-  // its own reports. The rest of WebKit answers to that name too -- iOS Chrome
-  // and Firefox among them -- so each is ruled out by name, where a frame kept
-  // holds the reader's camera for as long as they care to come back to it.
+  // WebKit is what runs out of memory: several transparent frames at once have
+  // been reported to leave the gallery needing a manual reload, and iOS Chrome
+  // to crash. Apple requires every App Store browser to render through it, so
+  // one test for that engine settles iOS; Blink is ruled out by the Chrome it
+  // also names, and keeps its frames and the camera each of them holds.
   var agent = navigator.userAgent;
-  var releasesFrames = /WebKit|Safari/.test(agent) &&
-      !/Chrome|Chromium|CriOS|FxiOS/.test(agent);
+  var releasesFrames = /AppleWebKit/.test(agent) &&
+      !/Chrome|Chromium/.test(agent);
 
   // Free every frame a new one would otherwise share its device with: all of them live
   // or on their way in, except those their own page says draw with WebGL. This runs
