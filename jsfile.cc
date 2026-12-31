@@ -157,7 +157,7 @@ void jsfile::open(string name)
       // version would be promising something this scene never promised.
       << s << "ibl=" << std::boolalpha << ibl << ";"
       << newl
-      << s << "absolute=" << std::boolalpha << getSetting<bool>("absolute") << ";"
+      << s << "absolute=" << std::boolalpha << getSetting<bool>("absolute") << ";" << newl
       << s << "autoplay=" << std::boolalpha << getSetting<bool>("autoplay") << ";"
       << newl;
   if(ibl) {
