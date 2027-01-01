@@ -477,6 +477,8 @@ public:
   void layers(vector<VectorLayer>& L, const VectorLayer *coarse);
   void addTriangle(LayerBuilder& builder, Index i) const;
   void addVisible(LayerBuilder& builder, Index i) const;
+  vector<const Polygon *> exposed(Index i) const;
+  bool nearExposed(Index i, const Polygon& p, double distance) const;
   bool addsAll(Index i) const;
   bool nearVisible(Index i, const Polygon& p, double distance) const;
   Polygon edge(Index i, int k) const {
@@ -492,6 +494,7 @@ public:
   void base(VectorLayer& layer, const vector<vector<Index> >& members,
             const Locator& locate) const;
   bool exterior(Index i, int k, const Locator& locate) const;
+  bool partlyCovered(Index i, const vector<Index>& layerOf) const;
   vector<Index> repaint(const vector<Index>& members,
                         const vector<Index>& layerOf,
                         const vector<char>& needed,
@@ -3550,6 +3553,12 @@ void VectorMesh::findRegions()
       int i=E[a]%3;
       size_t matches=0;
       Index match=none;
+      // Where several surfaces meet, consider only the triangles that can be
+      // seen (once that is known) if they are opaque and there is just one on
+      // either side.
+      bool unique=!s.hidden && opacity(s) >= 1.0;
+      size_t seen=0;
+      Index visible=none;
       for(size_t b=0; b < E.size(); ++b) {
         if(a == b) continue;
         const Triangle& t=triangles[E[b]/3];
@@ -3558,11 +3567,20 @@ void VectorMesh::findRegions()
         // The edge must be traversed in opposite directions once both
         // triangles are oriented counterclockwise.
         bool opposite=(ccw(s) == ccw(t)) != same;
-        if(!opposite) continue;
+        if(!opposite) {
+          if(!t.hidden) unique=false;
+          continue;
+        }
         ++matches;
         match=E[b];
+        if(!t.hidden) {
+          ++seen;
+          visible=E[b];
+        }
       }
-      if(matches != 1) continue;
+      if(matches > 1 && unique && seen == 1 &&
+         opacity(triangles[visible/3]) >= 1.0) match=visible;
+      else if(matches != 1) continue;
       const Triangle& t=triangles[match/3];
       int j=match%3;
       bool same=corners[s.c[i]].vertex == corners[t.c[j]].vertex;
@@ -3830,7 +3848,7 @@ void VectorMesh::layers(vector<VectorLayer>& L, const VectorLayer *coarse)
         if(needed[j]) continue;
         for(int l=0; l < 3; ++l) A[l]=point(triangles[j],l).z;
         if(all ? near(T,polygon(A),overlap) :
-           nearVisible(k,polygon(A),overlap)) needed[j]=1;
+           nearExposed(k,polygon(A),overlap)) needed[j]=1;
       }
     }
     position[i]=L.size();
@@ -4086,6 +4104,33 @@ bool VectorMesh::nearVisible(Index i, const Polygon& p, double distance) const
   return false;
 }
 
+// Return the portions of the surface in the vicinity of which triangle i is to
+// be painted: its own visible portion and, if it is partly hidden, those of
+// the triangles of its region that adjoin it, as it may be hidden where it
+// meets them.
+vector<const Polygon *> VectorMesh::exposed(Index i) const
+{
+  vector<const Polygon *> E;
+  for(const Polygon& v : visible[i]) E.push_back(&v);
+  if(covers[i].empty() || opacity(triangles[i]) < 1.0) return E;
+  for(int k=0; k < 3; ++k) {
+    const Neighbor& N=neighbors[3*(size_t) i+k];
+    if(N.triangle == none || !N.smooth || triangles[N.triangle].hidden)
+      continue;
+    Polygon e=edge(i,k);
+    for(const Polygon& v : visible[N.triangle])
+      if(near(v,e,scene.outlineTolerance)) E.push_back(&v);
+  }
+  return E;
+}
+
+bool VectorMesh::nearExposed(Index i, const Polygon& p, double distance) const
+{
+  for(const Polygon *v : exposed(i))
+    if(near(*v,p,distance)) return true;
+  return false;
+}
+
 // Does addVisible add all of triangle i, even though part of it, possibly in
 // its interior, may be hidden?
 bool VectorMesh::addsAll(Index i) const
@@ -4099,7 +4144,7 @@ bool VectorMesh::addsAll(Index i) const
   // Only what is subsequently painted over may be enlarged.
   if(opacity(t) < 1.0) return false;
   for(int k=0; k < 3; ++k)
-    if(!nearVisible(i,Polygon(1,A[k]),scene.overlap)) return false;
+    if(!nearExposed(i,Polygon(1,A[k]),scene.overlap)) return false;
   return true;
 }
 
@@ -4123,7 +4168,9 @@ void VectorMesh::addVisible(LayerBuilder& builder, Index i) const
   double f=1.0/cross(A[0],A[1],A[2]);
   vector<Index> p;
   vector<Vec3> c;
-  for(const Polygon& v : visible[i]) {
+  vector<Polygon> added,pieces,R;
+  for(const Polygon *e : exposed(i)) {
+    const Polygon& v=*e;
     // Enlarge this piece within the triangle.
     Polygon Q=enlarge ? T : v;
     if(!enlarge && !ccw(t)) std::reverse(Q.begin(),Q.end());
@@ -4152,27 +4199,40 @@ void VectorMesh::addVisible(LayerBuilder& builder, Index i) const
       halfplane(Q,Vec2(x0,y1+overlap),Vec2(0,-1));
     }
     if(Q.size() < 3) continue;
-    p.clear();
-    c.clear();
-    for(const Vec2& z : Q) {
-      double b[3]={f*cross(z,A[1],A[2]),f*cross(A[0],z,A[2]),
-                   f*cross(A[0],A[1],z)};
-      Index vertex=none;
-      Vec3 C;
-      for(int k=0; k < 3; ++k) {
-        C=C+b[k]*color(t,k);
-        if(z.x == A[k].x && z.y == A[k].y) vertex=corners[t.c[k]].vertex;
+    // Enlarged pieces might overlap. Add nothing twice, as an edge that is
+    // added twice would not be matched by that of the adjoining triangle.
+    pieces.assign(1,Q);
+    for(const Polygon& P : added)
+      for(size_t k=2; k < P.size(); ++k) {
+        Vec2 B[3]={P[0],P[k-1],P[k]};
+        R.clear();
+        for(const Polygon& q : pieces) subtract(q,B,R);
+        pieces.swap(R);
       }
-      Key key(vertex,none);
-      if(vertex == none) {
-        const double scale=1.0e6;
-        key=Key((uint64_t) (int64_t) floor(scale*z.x+0.5),
-                (uint64_t) (int64_t) floor(scale*z.y+0.5),1);
+    if(enlarge) added.push_back(Q);
+    for(const Polygon& q : pieces) {
+      p.clear();
+      c.clear();
+      for(const Vec2& z : q) {
+        double b[3]={f*cross(z,A[1],A[2]),f*cross(A[0],z,A[2]),
+                     f*cross(A[0],A[1],z)};
+        Index vertex=none;
+        Vec3 C;
+        for(int k=0; k < 3; ++k) {
+          C=C+b[k]*color(t,k);
+          if(z.x == A[k].x && z.y == A[k].y) vertex=corners[t.c[k]].vertex;
+        }
+        Key key(vertex,none);
+        if(vertex == none) {
+          const double scale=1.0e6;
+          key=Key((uint64_t) (int64_t) floor(scale*z.x+0.5),
+                  (uint64_t) (int64_t) floor(scale*z.y+0.5),1);
+        }
+        p.push_back(builder.node(key,z,C));
+        c.push_back(C);
       }
-      p.push_back(builder.node(key,z,C));
-      c.push_back(C);
+      builder.add(p,c);
     }
-    builder.add(p,c);
   }
 }
 
@@ -4281,11 +4341,40 @@ bool VectorMesh::exterior(Index i, int k, const Locator& locate) const
   return true;
 }
 
+// Does the edge of a subsequent layer cross triangle i? If so, its antialiased
+// pixels must be blended with the color of triangle i, whereas the base layer
+// might already have the color of the subsequent layer there.
+bool VectorMesh::partlyCovered(Index i, const vector<Index>& layerOf) const
+{
+  if(covers[i].empty()) return false;
+  const double narrow=2.0*scene.outlineTolerance;
+  Vec2 A[3],B[3];
+  for(int k=0; k < 3; ++k) A[k]=point(triangles[i],k).z;
+  // Disregard strips that are too narrow to be seen.
+  Polygon P=polygon(A);
+  double hidden=area(P);
+  for(const Polygon& v : visible[i]) hidden -= area(v);
+  if(2.0*hidden <= narrow*perimeter(P)) return false;
+  bool covered=false;
+  for(Index j : covers[i]) {
+    if(triangles[j].hidden || layerOf[j] == none) continue;
+    bool later=layerOf[j] > layerOf[i];
+    if(later && covered) continue;
+    for(int k=0; k < 3; ++k) B[k]=point(triangles[j],k).z;
+    intersect(A,B,P);
+    if(P.size() < 3 || !nearExposed(i,P,scene.outlineTolerance)) continue;
+    if(later) covered=true;
+    // Don't paint over what won't be painted again.
+    else if(!thin(P,narrow)) return false;
+  }
+  return covered;
+}
+
 // Determine which triangles of an opaque layer need to be painted again on top
-// of the base layer: those near an edge that is to be antialiased, and those
-// that obscure something already painted. Only the first skirted of them are to
-// overhang their abrupt edges; the rest include any triangles that they
-// overhang.
+// of the base layer: those near an edge that is to be antialiased, whether it
+// is theirs or that of a triangle in front of them, and those that obscure
+// something already painted. Only the first skirted of them are to overhang
+// their abrupt edges; the rest include any triangles that they overhang.
 vector<Index> VectorMesh::repaint(const vector<Index>& members,
                                   const vector<Index>& layerOf,
                                   const vector<char>& needed,
@@ -4316,7 +4405,7 @@ vector<Index> VectorMesh::repaint(const vector<Index>& members,
   unordered_map<Index,char> found;
   for(Index i : result) found[i]=1;
   for(Index i : members)
-    if(needed[i] && !found.count(i)) {
+    if(!found.count(i) && (needed[i] || partlyCovered(i,layerOf))) {
       found[i]=1;
       result.push_back(i);
     }
