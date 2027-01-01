@@ -4094,36 +4094,9 @@ real arclength(ellipse el, real angle1, real angle2,
   real S(real a)
   {//Return the arclength from 0 to the angle 'a' (in degrees)
     // given form the center of the ellipse.
-    real gle = atan(el.a * tan(radians(a))/el.b)+
-      pi * (((a%90 == 0 && a != 0) ? floor(a/90) - 1 : floor(a/90)) -
-            ((a%180 == 0) ? 0 : floor(a/180)) -
-            (a%360 == 0 ? floor(a/(360)) : 0));
-    /* // Uncomment to visualize the used branches
-       unitsize(2cm, 1cm);
-       import graph;
-
-       real xmin = 0, xmax = 3pi;
-
-       xlimits( xmin, xmax);
-       ylimits( 0, 10);
-       yaxis( "y" , LeftRight(), RightTicks(pTick=.8red, ptick = lightgrey, extend = true));
-       xaxis( "x - value", BottomTop(), Ticks(Label("$%.2f$", red), Step = pi/2, step = pi/4, pTick=.8red, ptick = lightgrey, extend = true));
-
-       real p2 = pi/2;
-       real f(real t)
-       {
-       return atan(0.6 * tan(t))+
-       pi * ((t%p2 == 0 && t != 0) ? floor(t/p2) - 1 : floor(t/p2)) -
-       ((t%pi == 0) ? 0 : pi * floor(t/pi)) - (t%(2pi) == 0 ? pi * floor(t/(2 * pi)) : 0);
-       }
-
-       draw(graph(f, xmin, xmax, 100));
-       write(degrees(f(pi/2)));
-       write(degrees(f(pi)));
-       write(degrees(f(3pi/2)));
-       write(degrees(f(2pi)));
-       draw(graph(new real(real t){return t;}, xmin, xmax, 3));
-    */
+    int n = round(a/180);
+    real r = a - 180 * n;
+    real gle = n * pi + atan2(el.a * Sin(r), el.b * Cos(r));
     return elleq - el.a * elle(pi/2 - gle, el.e);
   }
   return S(a2) - S(a1);
@@ -4995,29 +4968,28 @@ guide operator cast(explicit arc a)
 /*<asyxml><operator type = "arc" signature="*(transform,explicit arc)"><code></asyxml>*/
 arc operator *(transform t, explicit arc a)
 {/*<asyxml></code><documentation>Provide transform * arc.</documentation></operator></asyxml>*/
-  pair[] P, PP;
   path g = arctopath(a, 3);
-  real a0, a1 = a.angle1, a2 = a.angle2, ap1, ap2;
-  bool dir = a.direction;
-  P[0] = t * point(g, 0);
-  P[1] = t * point(g, 2);
   ellipse el = t * a.el;
   arc oa;
-  a0 = (a.angle0 + angle(shiftless(t)))%360;
+  real a0 = (a.angle0 + angle(shiftless(t)))%360;
   pair C;
   if(a.polarconicroutine == fromCenter) C = el.C; else C = el.F1;
-  real d = abs(locate(el.F2 - el.F1)) > epsgeo ?
-    degrees(locate(el.F2 - el.F1)) : a0 + degrees(el.C.coordsys.i);
-  ap1 = (degrees(P[0]-C, false) - d)%360;
-  ap2 = (degrees(P[1]-C, false) - d)%360;
-  oa.init(el, a0, ap1, ap2, a.polarconicroutine, dir);
-  g = arctopath(oa, 3);
-  PP[0] = point(g, 0);
-  PP[1] = point(g, 2);
-  if((a1 - a2) * (ap1 - ap2) < 0) {// Handle reflection.
-    dir=!a.direction;
-    oa.init(el, a0, ap1, ap2, a.polarconicroutine, dir);
+  pair F = locate(el.F2) - locate(el.F1);
+  real d = abs(F) > epsgeo ? degrees(F) : a0 + degrees(el.C.coordsys.i);
+  real anglefrom(pair z)
+  {
+    real gle = (degrees(z - C, false) - d)%360;
+    return 360 - gle < epsgeo ? 0 : gle; // Avoid 360 - 1e-14
   }
+  real ap1 = anglefrom(t * point(g, 0));
+  real ap2 = anglefrom(t * point(g, 2));
+  // A transform that reverses the orientation reverses the direction too.
+  bool dir = t.xx * t.yy - t.xy * t.yx < 0 ? !a.direction : a.direction;
+  if(a.angle1 == a.angle2) {// Empty arc or whole ellipse.
+    ap2 = ap1;
+    dir = a.direction;
+  }
+  oa.init(el, a0, ap1, ap2, a.polarconicroutine, dir);
   return oa;
 }
 
