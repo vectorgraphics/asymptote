@@ -167,7 +167,7 @@ void markangle(picture pic=currentpicture, Label L="",
     pair OA = unit(tA);
     pair OB = unit(tB);
     real xoa = degrees(OA, false);
-    real gle = degrees(acos(dot(OA, OB)));
+    real gle = degrees(acos1(dot(OA, OB)));
     if((conj(OA)*OB).y < 0) gle *= -1;
 
     picture lpic;

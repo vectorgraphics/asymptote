@@ -811,18 +811,6 @@ flatguide3[] operator cast(guide3[] g)
   return p;
 }
 
-// A version of asin that tolerates numerical imprecision
-real asin1(real x)
-{
-  return asin(min(max(x,-1),1));
-}
-
-// A version of acos that tolerates numerical imprecision
-real acos1(real x)
-{
-  return acos(min(max(x,-1),1));
-}
-
 struct Controls {
   triple c0,c1;
 

@@ -194,8 +194,7 @@ vertex[][] contour3(triple[][][] v, real[][][] f,
           normal *= sgn(dot(normal,dir));
 
           real angle(triple u, triple v) {
-            real Dot=-dot(u,v);
-            return Dot > 1 ? 0 : Dot < -1 ? pi : acos(Dot);
+            return acos1(-dot(u,v));
           }
 
           real angle0=angle(vec1,vec2);
