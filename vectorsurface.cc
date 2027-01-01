@@ -3900,6 +3900,7 @@ struct LayerBuilder {
     Vec3 color[3];
   };
   vector<Tile> tiles;
+  vector<Tile> degenerate; // Those without area
 
   Index node(const Key& key, const Vec2& z, const Vec3& color) {
     auto p=nodeIndex.find(key);
@@ -3919,7 +3920,9 @@ struct LayerBuilder {
     size_t n=p.size();
     for(size_t k=2; k < n; ++k) {
       Tile T={{p[0],p[k-1],p[k]},{c[0],c[k-1],c[k]}};
-      tiles.push_back(T);
+      bool flat=fabs(cross(nodes[p[0]].z,nodes[p[k-1]].z,nodes[p[k]].z)) <=
+        2.0*areaFuzz;
+      (flat ? degenerate : tiles).push_back(T);
     }
     for(size_t k=0; k < n; ++k) {
       size_t l=(k+1)%n;
@@ -4004,6 +4007,12 @@ void LayerBuilder::mesh(VectorLayer& layer) const
     for(int k=0; k < 3; ++k)
       tileIndex[pairKey(tiles[i].node[k],tiles[i].node[(k+1)%3])].push_back(i);
   vector<char> used(tiles.size(),0);
+
+  // Renderers paint even a triangle without area, as a thin line. This might
+  // fill a crack between its neighbors, but shouldn't obscure them.
+  for(const Tile& T : degenerate)
+    for(int k=0; k < 3; ++k)
+      put(layer,0,nodes[T.node[k]].z,T.color[k]);
 
   // Find an unused tile that contains the given edge, with the same colors.
   // Return in k the remaining vertex.
@@ -4387,6 +4396,9 @@ void VectorMesh::output(VectorLayer& layer, const vector<Index>& members,
   // where the layer meets either a subsequent layer or a hidden triangle
   unordered_map<Index,double> distance;
   vector<Index> beyond; // Triangles on the other side of the seam
+  // The color of this layer at each vertex of the seam, as seen by the given
+  // triangle beyond it, or by any other one (none)
+  unordered_map<Key,Vec3,KeyHash> seam;
 
   // Can this layer be extended underneath triangle i?
   auto extensible=[&](Index i) {
@@ -4417,8 +4429,12 @@ void VectorMesh::output(VectorLayer& layer, const vector<Index>& members,
       Index N=neighbors[3*(size_t) i+k].triangle;
       if(N != none && extensible(N) &&
          nearVisible(i,edge(i,k),0.5*overlap)) {
-        distance[corners[t.c[k]].vertex]=0.0;
-        distance[corners[t.c[(k+1)%3]].vertex]=0.0;
+        for(int l : {k,(k+1)%3}) {
+          Index v=corners[t.c[l]].vertex;
+          distance[v]=0.0;
+          seam.insert(std::make_pair(Key(v,N),color(t,l)));
+          seam.insert(std::make_pair(Key(v,none),color(t,l)));
+        }
         beyond.push_back(N);
       }
     }
@@ -4446,7 +4462,11 @@ void VectorMesh::output(VectorLayer& layer, const vector<Index>& members,
     // The color of this layer near vertex k: if the color of the surface isn't
     // continuous across the seam, extend that of the layer.
     auto shade=[&](int k) {
-      auto p=builder.nodeIndex.find(Key(corners[t.c[order[k]]].vertex,none));
+      Index v=corners[t.c[order[k]]].vertex;
+      auto s=seam.find(Key(v,i));
+      if(s == seam.end()) s=seam.find(Key(v,none));
+      if(s != seam.end()) return s->second;
+      auto p=builder.nodeIndex.find(Key(v,none));
       return p != builder.nodeIndex.end() ? builder.nodes[p->second].color :
       color(t,order[k]);
     };
@@ -4470,6 +4490,7 @@ void VectorMesh::output(VectorLayer& layer, const vector<Index>& members,
     }
     if(q.size() < 3) continue;
 
+    bool paint=true;
     if(t.hidden) {
       // Will the extension be completely covered by subsequent layers?
       uncovered.assign(1,q);
@@ -4483,11 +4504,17 @@ void VectorMesh::output(VectorLayer& layer, const vector<Index>& members,
         if(uncovered.empty()) break;
       }
       bool covered=true;
-      for(const Polygon& u : uncovered)
+      double exposed=0.0;
+      for(const Polygon& u : uncovered) {
         if(!thin(u,0.5*scene.outlineTolerance)) covered=false;
+        exposed += area(u);
+      }
       if(!covered) continue;
       for(Index j : covers[i])
         if(layerOf[j] != none && layerOf[j] > current) needed[j]=1;
+      // As meshes aren't antialiased, even an exposed sliver would be visible.
+      // The base layer already provides the correct color there.
+      paint=exposed <= areaFuzz;
     } else {
       // The extension also covers whatever lies in front of this part of
       // triangle i.
@@ -4504,7 +4531,7 @@ void VectorMesh::output(VectorLayer& layer, const vector<Index>& members,
     for(size_t k=0; k < q.size(); ++k)
       P.push_back(builder.node(keys[k],q[k],c[k]));
     builder.add(P,c);
-    if(!all) {
+    if(paint && !all) {
       P.clear();
       for(size_t k=0; k < q.size(); ++k)
         P.push_back(part.node(keys[k],q[k],c[k]));
