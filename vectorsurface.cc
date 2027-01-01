@@ -405,9 +405,6 @@ public:
 
   vector<Grid::Box> boxes() const;
   template<class F> void overlapping(F f) const;
-  bool coincident(const Triangle& s, const Triangle& t,
-                  const Plane& a, const Plane& b, double scale,
-                  double depth) const;
   // The segments along which each triangle is to be cut
   struct Cut {
     Vec2 a,b;
@@ -1736,21 +1733,6 @@ static void simplify(Polygon& P, double tolerance)
   P.resize(m);
 }
 
-// Is the separation (at most depth, in the direction of view) of triangles s
-// and t of distinct surfaces, contained in the planes a and b, small enough to
-// be attributed to the errors in approximating coincident surfaces?
-bool VectorMesh::coincident(const Triangle& s, const Triangle& t,
-                            const Plane& a, const Plane& b, double scale,
-                            double depth) const
-{
-  if(surface(s) == surface(t)) return false;
-  Vec3 m(-scale*a.gradient.x,-scale*a.gradient.y,1.0);
-  Vec3 n(-scale*b.gradient.x,-scale*b.gradient.y,1.0);
-  double cosine=1.0/std::max(length(m),length(n));
-  return depth*cosine <= 1.5*scene.surfaceTolerance &&
-    dot(unit(m),unit(n)) > 0.98;
-}
-
 // Clip the segment from p to q to the triangle with vertices z, returning in a
 // and b the interval that remains, as fractions of the segment.
 static bool clip(const Vec2 *z, const Vec2& p, const Vec2& q, double& a,
@@ -2438,7 +2420,9 @@ void VectorMesh::findContacts(vector<Contact>& C, Cuts& cuts)
     // Where surfaces are seen nearly edge-on, a triangle might be close to the
     // plane that contains another, but far from the triangle itself.
     if(joined(s,t) && gap(s,t) > reach) continue;
-    if(joined(s,t) && connected(c.i,c.j,c.P)) {
+    // Distinct surfaces might share an edge and yet pass through each other.
+    if(surface(s) == surface(t) && joined(s,t) &&
+       connected(c.i,c.j,c.P)) {
       cutPlanar(c.i,c.j,c.P,cuts);
       continue;
     }
@@ -2611,8 +2595,6 @@ void VectorMesh::cutPlanar(Index i, Index j, const Polygon& P,
     high=std::max(high,d[k]);
   }
   if(low >= -depthFuzz || high <= depthFuzz) return;
-  // Surfaces that coincide shouldn't cut each other to pieces.
-  if(coincident(s,t,a,b,scale,std::max(-low,high))) return;
   Vec2 e[2];
   int n=0;
   for(size_t k=0; k < P.size() && n < 2; ++k) {
@@ -2635,7 +2617,7 @@ void VectorMesh::cutIntersections()
   overlapping([&](Index i, Index j) {
     const Triangle& s=triangles[i];
     const Triangle& t=triangles[j];
-    if(joined(s,t))
+    if(surface(s) == surface(t) && joined(s,t))
       for(int k=0; k < 3; ++k)
         for(int l=0; l < 3; ++l)
           if(corners[s.c[k]].vertex == corners[t.c[l]].vertex) return;
@@ -3103,8 +3085,7 @@ void VectorMesh::compareDepths()
       overlaps.push_back(o);
       return;
     }
-    if(fabs(extreme) <= depthFuzz ||
-       coincident(s,t,a,b,scale,fabs(extreme))) {
+    if(fabs(extreme) <= depthFuzz) {
       // Let later surfaces obscure earlier ones with which they coincide.
       size_t S=surface(s);
       size_t T=surface(t);
