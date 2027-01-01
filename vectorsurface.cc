@@ -422,14 +422,16 @@ public:
     bool regular;  // Is the gradient well defined?
   };
   struct Comparison;
-  // A part of the image where two surfaces that aren't joined lie close
-  // together: the intersection P of triangles i < j
+  // A part of the image where two surfaces, or two parts of one that aren't
+  // connected nearby, lie close together: the intersection P of triangles
+  // i < j
   struct Contact {
     Index i,j;
     Polygon P;
     vector<Separation> s; // Separation at the vertices of P
     bool parallel;        // Are the triangles nearly parallel?
     Index cluster;
+    bool flipped;         // Are i and j reversed with respect to the cluster?
   };
   // Which of two surfaces is in front, according to the order in which they
   // are drawn; CROSSING means that this varies.
@@ -442,6 +444,7 @@ public:
     return component[corners[s.c[0]].patch] ==
       component[corners[t.c[0]].patch];
   }
+  double gap(const Triangle& s, const Triangle& t) const;
   double deviation(const Triangle& t) const;
   struct Segment {
     Vec2 a,b;
@@ -460,6 +463,7 @@ public:
   void link(const vector<Contact>& C, const vector<Segment>& segments,
             Cuts& cuts) const;
   void findContacts(vector<Contact>& C, Cuts& cuts);
+  void cutPlanar(Index i, Index j, const Polygon& P, Cuts& cuts) const;
   bool creased(Index i, int k) const;
   void cutIntersections();
   void discardNoise();
@@ -1576,6 +1580,33 @@ static Polygon polygon(const Vec2 *A)
   return Polygon(A,A+3);
 }
 
+// Return true if two convex polygons lie within the given distance.
+static bool near(const Polygon& P, const Polygon& Q, double distance)
+{
+  const Polygon *R[]={&P,&Q};
+  // Does the line through some edge separate the polygons by this distance?
+  for(int r=0; r < 2; ++r) {
+    const Polygon& A=*R[r];
+    const Polygon& B=*R[1-r];
+    size_t n=A.size();
+    double orientation=0.0;
+    for(size_t i=2; i < n; ++i)
+      orientation += cross(A[0],A[i-1],A[i]);
+    double s=orientation > 0.0 ? 1.0 : -1.0;
+    for(size_t i=0; i < n; ++i) {
+      const Vec2& a=A[i];
+      Vec2 d=A[(i+1)%n]-a;
+      double L=length(d);
+      if(L == 0.0) continue;
+      double closest=DBL_MAX;
+      for(const Vec2& b : B)
+        closest=std::min(closest,-s*cross(d,b-a)/L);
+      if(closest > distance) return false;
+    }
+  }
+  return true;
+}
+
 vector<Grid::Box> VectorMesh::boxes() const
 {
   size_t n=triangles.size();
@@ -1915,6 +1946,38 @@ struct VectorMesh::Comparison {
   }
 };
 
+// Return a lower bound, in bp, for the distance between two triangles.
+double VectorMesh::gap(const Triangle& s, const Triangle& t) const
+{
+  Vec3 a[3],b[3];
+  double scale=DBL_MAX;
+  for(int k=0; k < 3; ++k) {
+    const Vertex& p=vertices[corners[s.c[k]].vertex];
+    const Vertex& q=vertices[corners[t.c[k]].vertex];
+    a[k]=p.v;
+    b[k]=q.v;
+    scale=std::min(scale,std::min(p.scale,q.scale));
+  }
+  const Vec3 directions[]={Vec3(1.0,0.0,0.0),Vec3(0.0,1.0,0.0),
+                           Vec3(0.0,0.0,1.0),
+                           unit(cross(a[1]-a[0],a[2]-a[0])),
+                           unit(cross(b[1]-b[0],b[2]-b[0]))};
+  double greatest=0.0;
+  for(const Vec3& d : directions) {
+    double a0=DBL_MAX,a1=-DBL_MAX,b0=DBL_MAX,b1=-DBL_MAX;
+    for(int k=0; k < 3; ++k) {
+      double x=dot(d,a[k]);
+      double y=dot(d,b[k]);
+      a0=std::min(a0,x);
+      a1=std::max(a1,x);
+      b0=std::min(b0,y);
+      b1=std::max(b1,y);
+    }
+    greatest=std::max(greatest,std::max(a0-b1,b0-a1));
+  }
+  return scale*greatest;
+}
+
 // Return a bound, in bp, for the distance between a triangle and the surface
 // that it approximates.
 double VectorMesh::deviation(const Triangle& t) const
@@ -2235,9 +2298,8 @@ bool VectorMesh::creased(Index i, int k) const
   return false;
 }
 
-// Given pairs of triangles with overlapping bounding boxes that belong to
-// surfaces that aren't joined, determine which lie close together and where
-// they are to be cut.
+// Given pairs of triangles with overlapping bounding boxes, determine which lie
+// close together and where they are to be cut.
 void VectorMesh::findContacts(vector<Contact>& C, Cuts& cuts)
 {
   double scale=0.0;
@@ -2252,6 +2314,104 @@ void VectorMesh::findContacts(vector<Contact>& C, Cuts& cuts)
     if(error[i] < 0.0) error[i]=deviation(triangles[i]);
     return error[i];
   };
+
+  // Where a surface folds over, or its patches are smaller than the error in
+  // approximating them, parts of it that are connected nearby can overlap.
+  // These don't pass through each other.
+  const double vicinity=4.0*scene.surfaceTolerance;
+  vector<Index> first,incident; // Triangles incident to each vertex
+  vector<Index> adjoining;
+  // Find the triangles that share with triangle i a side near the polygon P.
+  auto adjoin=[&](Index i, const Polygon& P) {
+    adjoining.clear();
+    const Triangle& t=triangles[i];
+    for(int k=0; k < 3; ++k) {
+      Index a=corners[t.c[k]].vertex;
+      Index b=corners[t.c[(k+1)%3]].vertex;
+      Polygon side={vertices[a].z,vertices[b].z};
+      if(!near(side,P,vicinity)) continue;
+      if(first[b+1]-first[b] < first[a+1]-first[a]) std::swap(a,b);
+      for(Index l=first[a]; l < first[a+1]; ++l) {
+        const Triangle& u=triangles[incident[l]];
+        if(corners[u.c[0]].vertex == b || corners[u.c[1]].vertex == b ||
+           corners[u.c[2]].vertex == b) adjoining.push_back(incident[l]);
+      }
+    }
+  };
+  // The first triangle found of those connected to a triangle near a square
+  unordered_map<Key,Index,KeyHash> representative;
+  vector<Index> visited,open[2];
+  Index visit=0;
+  // Can one get from triangle i to j without moving much further than vicinity
+  // from their intersection P?
+  auto connected=[&](Index i, Index j, const Polygon& P) {
+    if(first.empty()) {
+      size_t n=triangles.size();
+      first.assign(vertices.size()+1,0);
+      incident.resize(3*n);
+      visited.assign(n,0);
+      for(const Triangle& t : triangles)
+        for(int k=0; k < 3; ++k) ++first[corners[t.c[k]].vertex];
+      Index sum=0;
+      for(Index& f : first) f=sum += f;
+      for(size_t l=0; l < n; ++l)
+        for(int k=0; k < 3; ++k)
+          incident[--first[corners[triangles[l].c[k]].vertex]]=l;
+    }
+
+    double x0=DBL_MAX,y0=DBL_MAX,x1=-DBL_MAX,y1=-DBL_MAX;
+    for(const Vec2& z : P) {
+      x0=std::min(x0,z.x);
+      y0=std::min(y0,z.y);
+      x1=std::max(x1,z.x);
+      y1=std::max(y1,z.y);
+    }
+    if(std::max(x1-x0,y1-y0) <= vicinity) {
+      // There might be many small triangles here, so search only once from each
+      // square of a grid.
+      int64_t x=(int64_t) floor(0.5*(x0+x1)/vicinity);
+      int64_t y=(int64_t) floor(0.5*(y0+y1)/vicinity);
+      if(!representative.count(Key(x,y,i))) {
+        Vec2 z(x*vicinity,y*vicinity);
+        Polygon square={z,z+Vec2(vicinity,0.0),z+Vec2(vicinity,vicinity),
+                        z+Vec2(0.0,vicinity)};
+        representative[Key(x,y,i)]=i;
+        open[0].assign(1,i);
+        while(!open[0].empty()) {
+          Index k=open[0].back();
+          open[0].pop_back();
+          adjoin(k,square);
+          for(Index N : adjoining)
+            if(representative.insert(std::make_pair(Key(x,y,N),i)).second)
+              open[0].push_back(N);
+        }
+      }
+      auto p=representative.find(Key(x,y,j));
+      return p != representative.end() &&
+        p->second == representative[Key(x,y,i)];
+    }
+
+    // Search from both triangles at once, always from the one that has reached
+    // fewer others, until the searches meet.
+    visit += 2;
+    size_t next[2]={0,0};
+    for(int l=0; l < 2; ++l) {
+      open[l].assign(1,l == 0 ? i : j);
+      visited[open[l][0]]=visit+l;
+    }
+    while(next[0] < open[0].size() && next[1] < open[1].size()) {
+      int l=open[0].size() <= open[1].size() ? 0 : 1;
+      adjoin(open[l][next[l]++],P);
+      for(Index N : adjoining) {
+        if(visited[N] == visit+1-l) return true;
+        if(visited[N] == visit+l) continue;
+        visited[N]=visit+l;
+        open[l].push_back(N);
+      }
+    }
+    return false;
+  };
+
   unordered_map<Key,Index,KeyHash> index;
   size_t n=0;
   for(size_t k=0; k < C.size(); ++k) {
@@ -2273,7 +2433,15 @@ void VectorMesh::findContacts(vector<Contact>& C, Cuts& cuts)
       high=std::max(high,h);
     }
     double closest=std::max(low,-high);
-    if(closest > tolerance && closest > bound(c.i)+bound(c.j)) continue;
+    double reach=std::max(tolerance,bound(c.i)+bound(c.j));
+    if(closest > reach) continue;
+    // Where surfaces are seen nearly edge-on, a triangle might be close to the
+    // plane that contains another, but far from the triangle itself.
+    if(joined(s,t) && gap(s,t) > reach) continue;
+    if(joined(s,t) && connected(c.i,c.j,c.P)) {
+      cutPlanar(c.i,c.j,c.P,cuts);
+      continue;
+    }
     for(const Vec2& z : c.P) c.s.push_back(compare(z));
     c.parallel=fabs(dot(unit(compare.s.normal),unit(compare.t.normal))) > 0.98;
     c.cluster=n;
@@ -2283,9 +2451,19 @@ void VectorMesh::findContacts(vector<Contact>& C, Cuts& cuts)
   C.resize(n);
   if(n == 0) return;
 
-  // Gather adjoining contacts into clusters.
-  vector<Index> parent(n);
+  // Gather adjoining contacts into clusters. Within a single surface, the order
+  // of the triangles doesn't indicate which sheet they belong to, so determine
+  // whether this is reversed from one contact to the next.
+  vector<Index> parent(n),count(n,1);
+  vector<char> reversed(n,0); // With respect to the parent
   for(size_t k=0; k < n; ++k) parent[k]=k;
+  auto root=[&](Index k, bool& flipped) {
+    while(parent[k] != k) {
+      if(reversed[k]) flipped=!flipped;
+      k=parent[k];
+    }
+    return k;
+  };
   for(size_t k=0; k < n; ++k) {
     // Move to an adjacent triangle of either surface or both.
     Index N[2][4]={{C[k].i},{C[k].j}};
@@ -2297,18 +2475,27 @@ void VectorMesh::findContacts(vector<Contact>& C, Cuts& cuts)
       for(Index j : N[1]) {
         if(i == none || j == none) continue;
         auto p=index.find(pairKey(i,j));
-        if(p != index.end())
-          parent[findRoot(parent,k)]=findRoot(parent,p->second);
+        if(p == index.end()) continue;
+        bool flipped=i > j;
+        Index a=root(k,flipped);
+        Index b=root(p->second,flipped);
+        if(a == b) continue;
+        if(count[a] > count[b]) std::swap(a,b);
+        parent[a]=b;
+        reversed[a]=flipped;
+        count[b] += count[a];
       }
   }
   vector<double> low(n,0.0),high(n,0.0);
   vector<double> balance(n,0.0); // Area where parallel, less that elsewhere
   for(size_t k=0; k < n; ++k) {
-    Index r=C[k].cluster=findRoot(parent,k);
+    C[k].flipped=false;
+    Index r=C[k].cluster=root(k,C[k].flipped);
     balance[r] += C[k].parallel ? area(C[k].P) : -area(C[k].P);
     for(const Separation& s : C[k].s) {
-      low[r]=std::min(low[r],s.value);
-      high[r]=std::max(high[r],s.value);
+      double h=C[k].flipped ? -s.value : s.value;
+      low[r]=std::min(low[r],h);
+      high[r]=std::max(high[r],h);
     }
   }
 
@@ -2317,24 +2504,33 @@ void VectorMesh::findContacts(vector<Contact>& C, Cuts& cuts)
   vector<Segment> segments,edges;
   for(size_t k=0; k < n; ++k) {
     const Contact& c=C[k];
-    Extent& E=extent[c.cluster];
     double l=low[c.cluster];
     double h=high[c.cluster];
     // Surfaces that are intended to coincide shouldn't cut each other to
-    // pieces, but if one is consistently in front, respect that.
-    if(balance[c.cluster] > 0.0 && -l <= tolerance && h <= tolerance &&
-       (l < -depthFuzz) == (h > depthFuzz)) {
+    // pieces, but if one is consistently in front, respect that, unless they
+    // are joined copies of a surface, too close together to distinguish. A
+    // surface isn't intended to coincide with itself.
+    if(surface(triangles[c.i]) != surface(triangles[c.j]) &&
+       balance[c.cluster] > 0.0 && -l <= tolerance && h <= tolerance &&
+       ((l < -depthFuzz) == (h > depthFuzz) ||
+        (joined(triangles[c.i],triangles[c.j]) &&
+         std::max(-l,h) <= scene.outlineTolerance))) {
       contacts[Key(c.i,c.j)]=LATER;
       continue;
     }
     contacts[Key(c.i,c.j)]=CROSSING;
-    for(const Separation& s : c.s) E.add(s);
+    Extent e;
+    for(const Separation& s : c.s) e.add(s);
     Comparison compare(*this,triangles[c.i],triangles[c.j]);
     for(size_t m=2; m < c.P.size(); ++m) {
       Vec2 z[3]={c.P[0],c.P[m-1],c.P[m]};
       Separation s[3]={c.s[0],c.s[m-1],c.s[m]};
-      trace(compare,z,s,k,E,segments,edges);
+      trace(compare,z,s,k,e,segments,edges);
     }
+    if(c.flipped) std::swap(e.earlier,e.later);
+    Extent& E=extent[c.cluster];
+    E.earlier=std::max(E.earlier,e.earlier);
+    E.later=std::max(E.later,e.later);
 
     // Combine edges that were divided.
     for(size_t i=0; i < edges.size(); ++i) {
@@ -2381,7 +2577,8 @@ void VectorMesh::findContacts(vector<Contact>& C, Cuts& cuts)
   for(size_t k=0; k < n; ++k) {
     Proximity& p=contacts[Key(C[k].i,C[k].j)];
     if(p == CROSSING && !crossing(k))
-      p=extent[C[k].cluster].earlier > narrow ? EARLIER : LATER;
+      p=(extent[C[k].cluster].earlier > narrow) != C[k].flipped ?
+        EARLIER : LATER;
   }
   for(const auto& p : pending) {
     if(!crossing(p.first)) continue;
@@ -2396,59 +2593,56 @@ void VectorMesh::findContacts(vector<Contact>& C, Cuts& cuts)
   link(C,segments,cuts);
 }
 
-// Divide triangles that pass through each other.
+// Divide triangles i and j, with intersection P in the image, where they pass
+// through each other.
+void VectorMesh::cutPlanar(Index i, Index j, const Polygon& P,
+                           Cuts& cuts) const
+{
+  const Triangle& s=triangles[i];
+  const Triangle& t=triangles[j];
+  Plane a(point(s,0),point(s,1),point(s,2));
+  Plane b(point(t,0),point(t,1),point(t,2));
+  double scale=vertices[corners[s.c[0]].vertex].depthscale;
+  double low=0.0,high=0.0;
+  vector<double> d(P.size());
+  for(size_t k=0; k < P.size(); ++k) {
+    d[k]=scale*(a(P[k])-b(P[k]));
+    low=std::min(low,d[k]);
+    high=std::max(high,d[k]);
+  }
+  if(low >= -depthFuzz || high <= depthFuzz) return;
+  // Surfaces that coincide shouldn't cut each other to pieces.
+  if(coincident(s,t,a,b,scale,std::max(-low,high))) return;
+  Vec2 e[2];
+  int n=0;
+  for(size_t k=0; k < P.size() && n < 2; ++k) {
+    size_t l=(k+1)%P.size();
+    if((d[k] > 0.0) != (d[l] > 0.0))
+      e[n++]=interp(P[k],P[l],d[k]/(d[k]-d[l]));
+  }
+  if(n < 2 || length(e[1]-e[0]) < 1.0e-5) return;
+  Cut c={e[0],e[1]};
+  cuts[i].push_back(c);
+  cuts[j].push_back(c);
+}
+
+// Divide triangles along the curves where surfaces pass through each other.
 void VectorMesh::cutIntersections()
 {
   for(size_t i=0; i < triangles.size(); ++i) triangles[i].origin=i;
   Cuts cuts;
   vector<Contact> C;
-  Polygon P;
   overlapping([&](Index i, Index j) {
     const Triangle& s=triangles[i];
     const Triangle& t=triangles[j];
-    if(!joined(s,t)) {
-      Contact c;
-      c.i=i;
-      c.j=j;
-      C.push_back(c);
-      return;
-    }
-    Vec2 A[3],B[3];
-    Point p[3],q[3];
-    for(int k=0; k < 3; ++k) {
-      p[k]=point(s,k);
-      q[k]=point(t,k);
-      for(int l=0; l < 3; ++l)
-        if(corners[s.c[k]].vertex == corners[t.c[l]].vertex) return;
-      A[k]=p[k].z;
-      B[k]=q[k].z;
-    }
-    intersect(A,B,P);
-    if(P.size() < 3 || area(P) < areaFuzz) return;
-    Plane a(p[0],p[1],p[2]);
-    Plane b(q[0],q[1],q[2]);
-    double scale=vertices[corners[s.c[0]].vertex].depthscale;
-    double low=0.0,high=0.0;
-    vector<double> d(P.size());
-    for(size_t k=0; k < P.size(); ++k) {
-      d[k]=scale*(a(P[k])-b(P[k]));
-      low=std::min(low,d[k]);
-      high=std::max(high,d[k]);
-    }
-    if(low >= -depthFuzz || high <= depthFuzz) return;
-    // Surfaces that coincide shouldn't cut each other to pieces.
-    if(coincident(s,t,a,b,scale,std::max(-low,high))) return;
-    Vec2 e[2];
-    int n=0;
-    for(size_t k=0; k < P.size() && n < 2; ++k) {
-      size_t l=(k+1)%P.size();
-      if((d[k] > 0.0) != (d[l] > 0.0))
-        e[n++]=interp(P[k],P[l],d[k]/(d[k]-d[l]));
-    }
-    if(n < 2 || length(e[1]-e[0]) < 1.0e-5) return;
-    Cut c={e[0],e[1]};
-    cuts[i].push_back(c);
-    cuts[j].push_back(c);
+    if(joined(s,t))
+      for(int k=0; k < 3; ++k)
+        for(int l=0; l < 3; ++l)
+          if(corners[s.c[k]].vertex == corners[t.c[l]].vertex) return;
+    Contact c;
+    c.i=i;
+    c.j=j;
+    C.push_back(c);
   });
   findContacts(C,cuts);
   cut(cuts);
@@ -2897,19 +3091,17 @@ void VectorMesh::compareDepths()
     for(const Vec2& z : P) center=center+(1.0/P.size())*z;
     Overlap o={i,j,fabs(extreme)/sqrt(1.0+slope*slope),area(P),
                2.0*area(P)/perimeter(P),center,false,false};
-    if(!joined(s,t)) {
-      auto c=contacts.find(Key(s.origin,t.origin));
-      if(c != contacts.end()) {
-        o.exact=true;
-        double d=c->second == EARLIER ? 1.0 : 0.0;
-        if(c->second == CROSSING) {
-          d=Comparison(*this,s,t)(center).value;
-          o.depth=fabs(d);
-        }
-        if(d <= zero) std::swap(o.front,o.back);
-        overlaps.push_back(o);
-        return;
+    auto c=contacts.find(Key(s.origin,t.origin));
+    if(c != contacts.end()) {
+      o.exact=true;
+      double d=c->second == EARLIER ? 1.0 : 0.0;
+      if(c->second == CROSSING) {
+        d=Comparison(*this,s,t)(center).value;
+        o.depth=fabs(d);
       }
+      if(d <= zero) std::swap(o.front,o.back);
+      overlaps.push_back(o);
+      return;
     }
     if(fabs(extreme) <= depthFuzz ||
        coincident(s,t,a,b,scale,fabs(extreme))) {
@@ -3195,33 +3387,6 @@ static void halfplane(Polygon& P, const Vec2& z, const Vec2& inward)
     d0=d1;
   }
   P.swap(R);
-}
-
-// Return true if two convex polygons lie within the given distance.
-static bool near(const Polygon& P, const Polygon& Q, double distance)
-{
-  const Polygon *R[]={&P,&Q};
-  // Does the line through some edge separate the polygons by this distance?
-  for(int r=0; r < 2; ++r) {
-    const Polygon& A=*R[r];
-    const Polygon& B=*R[1-r];
-    size_t n=A.size();
-    double orientation=0.0;
-    for(size_t i=2; i < n; ++i)
-      orientation += cross(A[0],A[i-1],A[i]);
-    double s=orientation > 0.0 ? 1.0 : -1.0;
-    for(size_t i=0; i < n; ++i) {
-      const Vec2& a=A[i];
-      Vec2 d=A[(i+1)%n]-a;
-      double L=length(d);
-      if(L == 0.0) continue;
-      double closest=DBL_MAX;
-      for(const Vec2& b : B)
-        closest=std::min(closest,-s*cross(d,b-a)/L);
-      if(closest > distance) return false;
-    }
-  }
-  return true;
 }
 
 // Identify the triangles that are completely hidden, and discard overlaps that
