@@ -18,6 +18,11 @@ void checktransform(arc a, transform t)
   assert(near(abs(point(p,0)-point(q,0)),0));
   assert(near(abs(point(p,length(p))-point(q,length(q))),0));
   assert(near(arclength(p),arclength(q)));
+  //   The two paths may approximate the arc with different Bezier nodes, so
+  //   compare where they are rather than how long they are; this also catches an
+  //   arc drawn the wrong way round, which has the same ends and length.
+  for(real x : new real[] {0.25,0.5,0.75})
+    assert(near(abs(relpoint(p,x)-relpoint(q,x)),0,1e-2));
 }
 
 void checklength(arc a)
@@ -34,7 +39,9 @@ transform[] T={shift(2,3),rotate(30),rotate(200,(1,1)),scale(2),scale(-1),
                shift(1,2)*rotate(-75)*yscale(-2)};
 
 real[][] angles={{-60,60},{300,60},{0,90},{90,0},{0,180},{180,270},{270,180},
-                 {270,360},{45,135},{200,100}};
+                 {270,360},{45,135},{200,100},
+                 //   ends that coincide, or stand a whole turn apart
+                 {90,90},{0,360},{-45,315}};
 
 void run(coordsys R, bool lengths)
 {

@@ -2671,6 +2671,27 @@ struct hyperbola
 /*<asyxml><variable type="int" signature="conicnodesfactor"><code></asyxml>*/
 int conicnodesfactor = 1;/*<asyxml></code><documentation>Factor for the node number of all conics.</documentation></variable></asyxml>*/
 
+/* True when 'angle1' and 'angle2' describe a whole conic rather than an arc:
+   setangles() reduces both 'arc(c,r,90,90)' and 'arc(c,r,0,360)' to ends that
+   are a whole turn apart, and the plain 'arc' of the manual draws a full circle
+   for them. */
+private bool wholeconic(real angle1, real angle2)
+{
+  return (angle2 - angle1)%360 == 0;
+}
+
+/* Return the oriented measure in degrees swept from 'angle1' to 'angle2' while
+   turning in the direction 'direction'. */
+private real arcsweep(real angle1, real angle2, bool direction)
+{
+  if(wholeconic(angle1, angle2))
+    return direction ? 360 : -360;
+  real da = angle2 - angle1;
+  if(direction)
+    return angle1 < angle2 ? da : 360 + da;
+  return angle1 < angle2 ? -360 + da : da;
+}
+
 /*<asyxml><variable type="int" signature="circlenodesnumberfactor"><code></asyxml>*/
 int circlenodesnumberfactor = 100;/*<asyxml></code><documentation>Factor for the node number of circles.</documentation></variable></asyxml>*/
 /*<asyxml><function type="int" signature="circlenodesnumber(real)"><code></asyxml>*/
@@ -2684,12 +2705,13 @@ int circlenodesnumber(real r)
   return oi == 0 ? 4 : conicnodesfactor * oi;
 }
 
-/*<asyxml><function type="int" signature="circlenodesnumber(real,real,real)"><code></asyxml>*/
-int circlenodesnumber(real r, real angle1, real angle2)
+/*<asyxml><function type="int" signature="circlenodesnumber(real,real,real,bool)"><code></asyxml>*/
+int circlenodesnumber(real r, real angle1, real angle2, bool dir = CCW)
 {/*<asyxml></code><documentation>Return the number of nodes to draw a circle arc.</documentation></function></asyxml>*/
+  real sweep = abs(arcsweep(angle1, angle2, dir));
   return (r > 0) ?
-    ceil(circlenodesnumber(r) * abs(angle1 - angle2)/360) :
-    ceil(circlenodesnumber(r) * abs((1 - abs(angle1 - angle2)/360)));
+    ceil(circlenodesnumber(r) * sweep/360) :
+    ceil(circlenodesnumber(r) * abs((1 - sweep/360)));
 }
 
 /*<asyxml><variable type="int" signature="ellispenodesnumberfactor"><code></asyxml>*/
@@ -2710,14 +2732,7 @@ int ellipsenodesnumber(real a, real b)
 /*<asyxml><function type="int" signature="ellipsenodesnumber(real,real,real)"><code></asyxml>*/
 int ellipsenodesnumber(real a, real b, real angle1, real angle2, bool dir)
 {/*<asyxml></code><documentation>Return the number of nodes to draw an ellipse arc.</documentation></function></asyxml>*/
-  real d;
-  real da = angle2 - angle1;
-  if(dir) {
-    d = angle1 < angle2 ? da : 360 + da;
-  } else {
-    d = angle1 < angle2 ? -360 + da : da;
-  }
-  int n = floor(ellipsenodesnumber(a, b) * abs(d)/360);
+  int n = floor(ellipsenodesnumber(a, b) * abs(arcsweep(angle1, angle2, dir))/360);
   return n < 5 ? 5 : n;
 }
 
@@ -2790,13 +2805,20 @@ typedef path polarconicroutine(conic co, real angle1, real angle2, int n, bool d
 /*<asyxml><function type="path" signature="arcfromfocus(conic,real,real,int,bool)"><code></asyxml>*/
 path arcfromfocus(conic co, real angle1, real angle2, int n = 400, bool direction = CCW)
 {/*<asyxml></code><documentation>Return the path of the conic section 'co' from angle1 to angle2 in degrees,
-   drawing in the given direction, with n nodes.</documentation></function></asyxml>*/
+   drawing in the given direction, with n nodes.
+   Ends that coincide run a whole conic, which an unbounded one cannot close.</documentation></function></asyxml>*/
   guide op;
   if (n < 1) return op;
   if (angle1 > angle2) {
     path g = arcfromfocus(co, angle2, angle1, n, !direction);
     return g == nullpath ? g : reverse(g);
   }
+  //   Counting clockwise already runs a whole conic from coincident ends, while
+  //   counting counterclockwise would run nothing: the end goes a turn further on.
+  //   Only a bounded conic comes back on itself to close.
+  if(angle1 == angle2 && direction && co.e < 1)
+    angle2 += 360;
+
   point O = projection(co.D) * co.F;
   pair i = unit(locate(co.F) - locate(O));
   pair j = rotate(90) * i;
@@ -3518,10 +3540,16 @@ path arcfromcenter(ellipse el, real angle1, real angle2,
 {/*<asyxml></code><documentation>Return the path of the ellipse 'el' from angle1 to angle2 in degrees,
    drawing in the given direction, with n nodes.
    The angles are mesured relatively to the  axis (C,x-axis) where C is
-   the center of the ellipse.</documentation></function></asyxml>*/
+   the center of the ellipse.
+   Ends that coincide run a whole ellipse, as the plain 'arc' does.</documentation></function></asyxml>*/
   if(degenerate(el)) abort("arcfromcenter: can not convert degenerated ellipse to path.");
   if (angle1 > angle2)
     return reverse(arcfromcenter(el, angle2, angle1, !direction, n));
+  //   Ends that coincide run a whole conic, as the plain 'arc' does.  Counting
+  //   clockwise already does: the branch below measures it from angle2 up to a
+  //   whole turn past angle1.
+  if(angle1 == angle2 && direction)
+    angle2 += 360;
 
   guide op;
   coordsys Rp=coordsys(el);
@@ -3897,13 +3925,13 @@ void draw(picture pic = currentpicture, Label L = "", explicit conic co,
         else abort("draw: unknown conic.");
 }
 
-/*<asyxml><function type="int" signature="conicnodesnumber(conic,real,real)"><code></asyxml>*/
+/*<asyxml><function type="int" signature="conicnodesnumber(conic,real,real,bool)"><code></asyxml>*/
 int conicnodesnumber(conic co, real angle1, real angle2, bool dir = CCW)
 {/*<asyxml></code><documentation>Return the number of node to draw a conic arc.</documentation></function></asyxml>*/
   int oi;
   if(co.e == 0) {
     circle c = (circle)co;
-    oi = circlenodesnumber(c.r, angle1, angle2);
+    oi = circlenodesnumber(c.r, angle1, angle2, dir);
   } else if(co.e < 1) {
     ellipse el = (ellipse)co;
     oi = ellipsenodesnumber(el.a, el.b, angle1, angle2, dir);
@@ -4032,8 +4060,10 @@ real focusToCenter(ellipse el, real a)
 {/*<asyxml></code><documentation>Return the angle relatively to the center of 'el' for the angle 'a'
    given relatively to the focus of 'el'.</documentation></function></asyxml>*/
   pair p = point(fromFocus(el, a, a, 1, CCW), 0);
-  pair c = locate(el.C);
-  real d = degrees(p - c) - el.angle;
+  //   Both angles are measured in the coordinates of the picture: el.angle is
+  //   relative to the i-axis of the current coordinate system, which is not the
+  //   one 'p' and the center are given in.
+  real d = degrees(p - locate(el.C)) - degrees(locate(el.F2) - locate(el.F1), warn=false);
   d = abs(d) < epsgeo ? 0 : d; // Avoid -1e-15
   return d%(sgnd(a) * 360);
 }
@@ -4063,8 +4093,14 @@ real arclength(ellipse el, real angle1, real angle2,
 {/*<asyxml></code><documentation>Return the length of the arc of the ellipse between 'angle1'
    and 'angle2'.
    'angle1' and 'angle2' must be in the interval ]-360;+oo[ if polarconicroutine = fromFocus,
-   ]-oo;+oo[ if polarconicroutine = fromCenter.</documentation></function></asyxml>*/
+   ]-oo;+oo[ if polarconicroutine = fromCenter.
+   Ends that coincide, or stand a whole turn apart, give the length of the whole ellipse.</documentation></function></asyxml>*/
   if(degenerate(el)) return infinity;
+  //   A whole conic is longer than any arc of it, however the angles are written.
+  //   Only a single turn is normalised here, as 'arc' never holds more: a spread
+  //   of several turns goes on adding perimeters.
+  if(abs(angle2 - angle1) <= 360 && wholeconic(angle1, angle2)) return arclength(el);
+
   if(angle1 > angle2) return arclength(el, angle2, angle1, !direction, polarconicroutine);
   //   path g;int n = 1000;
   //   if(el.e == 0) g = arcfromcenter(el, angle1, angle2, n, direction);
@@ -4880,10 +4916,16 @@ polarconicroutine polarconicroutine(conic co)
 }
 
 /*<asyxml><function type="arc" signature="arc(ellipse,real,real,polarconicroutine,bool)"><code></asyxml>*/
+//   The direction is inferred as the prelude's arc(c,r,angle1,angle2) infers it:
+//   counterclockwise when angle2 >= angle1.  The forms taking points rather than
+//   angles keep counting counterclockwise by default, as the prelude's do.
 arc arc(ellipse el, real angle1, real angle2,
         polarconicroutine polarconicroutine = polarconicroutine(el),
-        bool direction = CCW)
-{/*<asyxml></code><documentation>Return the ellipse arc from 'angle1' to 'angle2' with respect to 'polarconicroutine' and rotating in the direction 'direction'.</documentation></function></asyxml>*/
+        bool direction = angle2 >= angle1 ? CCW : CW)
+{/*<asyxml></code><documentation>Return the ellipse arc from 'angle1' to 'angle2' with respect to 'polarconicroutine' and rotating in the direction 'direction',
+   which is counterclockwise when 'angle2 >= angle1'.  Ends that coincide, or stand a whole turn apart, run the whole conic:
+   'degrees()' then measures 360, signed by 'direction'.
+   </documentation></function></asyxml>*/
   arc oa;
   oa.init(el, 0, angle1, angle2, polarconicroutine, direction);
   return oa;
@@ -4891,7 +4933,8 @@ arc arc(ellipse el, real angle1, real angle2,
 
 /*<asyxml><function type="arc" signature="complementary(arc)"><code></asyxml>*/
 arc complementary(arc a)
-{/*<asyxml></code><documentation>Return the complementary of 'a'.</documentation></function></asyxml>*/
+{/*<asyxml></code><documentation>Return the complementary of 'a', the arc with its ends exchanged.
+   The complementary of a whole conic is the whole conic again: there is no empty arc.</documentation></function></asyxml>*/
   arc oa;
   oa.init(a.el, a.angle0, a.angle2, a.angle1, a.polarconicroutine, a.direction);
   return oa;
@@ -4908,14 +4951,16 @@ arc reverse(arc a)
 /*<asyxml><function type="real" signature="degrees(arc)"><code></asyxml>*/
 real degrees(arc a)
 {/*<asyxml></code><documentation>Return the measure in degrees of the oriented arc 'a'.</documentation></function></asyxml>*/
-  real or;
-  real da = a.angle2 - a.angle1;
-  if(a.direction) {
-    or = a.angle1 < a.angle2 ? da : 360 + da;
-  } else {
-    or = a.angle1 < a.angle2 ? -360 + da : da;
-  }
-  return or;
+  return arcsweep(a.angle1, a.angle2, a.direction);
+}
+
+// The two angles 'a' is drawn between: for a whole conic the end stands one
+// full turn past the start, in the direction 'a' turns.
+private real[] arcrange(explicit arc a)
+{
+  return wholeconic(a.angle1, a.angle2) ?
+    new real[] {a.angle1, a.angle1 + (a.direction ? 360 : -360)} :
+    new real[] {a.angle1, a.angle2};
 }
 
 /*<asyxml><function type="real" signature="angle(a)"><code></asyxml>*/
@@ -4932,9 +4977,10 @@ int arcnodesnumber(explicit arc a)
 
 private path arctopath(arc a, int n)
 {
-  if(a.el.e == 0) return arcfromcenter(a.el, a.angle0 + a.angle1, a.angle0 + a.angle2, a.direction, n);
-  if(a.el.e != 1) return a.polarconicroutine(a.el, a.angle1, a.angle2, n, a.direction);
-  return arcfromfocus(a.el, a.angle1, a.angle2, n, a.direction);
+  real[] t = arcrange(a);
+  if(a.el.e == 0) return arcfromcenter(a.el, a.angle0 + t[0], a.angle0 + t[1], a.direction, n);
+  if(a.el.e != 1) return a.polarconicroutine(a.el, t[0], t[1], n, a.direction);
+  return arcfromfocus(a.el, t[0], t[1], n, a.direction);
 }
 
 /*<asyxml><function type="point" signature="angpoint(arc,real)"><code></asyxml>*/
@@ -4981,13 +5027,17 @@ arc operator *(transform t, explicit arc a)
     real gle = (degrees(z - C, false) - d)%360;
     return 360 - gle < epsgeo ? 0 : gle; // Avoid 360 - 1e-14
   }
+  //   The last node is the end of the arc; for a whole conic the path is cyclic
+  //   and stands back on its first node.
   real ap1 = anglefrom(t * point(g, 0));
-  real ap2 = anglefrom(t * point(g, 2));
+  real ap2 = anglefrom(t * point(g, length(g)));
   // A transform that reverses the orientation reverses the direction too.
   bool dir = t.xx * t.yy - t.xy * t.yx < 0 ? !a.direction : a.direction;
-  if(a.angle1 == a.angle2) {// Empty arc or whole ellipse.
+  //   Both ends of a whole conic fall on the same point, but it still turns the
+  //   way 'dir' says: keeping 'a.direction' here would leave the reflected arc of
+  //   'ppoint()' turning the same way for ever.
+  if(a.angle1 == a.angle2) {
     ap2 = ap1;
-    dir = a.direction;
   }
   oa.init(el, a0, ap1, ap2, a.polarconicroutine, dir);
   return oa;
@@ -5047,7 +5097,8 @@ void draw(picture pic = currentpicture, Label L = "", arc a,
 /*<asyxml><function type="real" signature="arclength(arc)"><code></asyxml>*/
 real arclength(arc a)
 {/*<asyxml></code><documentation>The arc length of 'a'.</documentation></function></asyxml>*/
-  return arclength(a.el, a.angle1, a.angle2, a.direction, a.polarconicroutine);
+  real[] t = arcrange(a);
+  return arclength(a.el, t[0], t[1], a.direction, a.polarconicroutine);
 }
 
 private point ppoint(arc a, real x)
@@ -5563,10 +5614,10 @@ struct triangle {/*<asyxml></code><documentation></documentation></asyxml>*/
   real alpha()
   {/*<asyxml></code><documentation>Return the measure (in degrees) of the angle A.
      beta() and gamma() are also defined and return the measure of the angles B and C respectively.</documentation></method></asyxml>*/
-    return degrees(acos((b()^2 + c()^2 - a()^2)/(2b() * c())));
+    return degrees(acos1((b()^2 + c()^2 - a()^2)/(2b() * c())));
   }
-  real beta()  {return degrees(acos((c()^2 + a()^2 - b()^2)/(2c() * a())));}
-  real gamma() {return degrees(acos((a()^2 + b()^2 - c()^2)/(2a() * b())));}
+  real beta()  {return degrees(acos1((c()^2 + a()^2 - b()^2)/(2c() * a())));}
+  real gamma() {return degrees(acos1((a()^2 + b()^2 - c()^2)/(2a() * b())));}
 
   /*<asyxml><method type = "path" signature="Path()"><code></asyxml>*/
   path Path()  // retained for backward compatibility
@@ -5708,7 +5759,7 @@ triangle triangleabc(real a, real b, real c, real angle = 0, point A = (0, 0))
 {/*<asyxml></code><documentation>Return the triangle ABC rotated by 'angle' with BC = a, AC = b and AB = c.</documentation></function></asyxml>*/
   triangle T;
   coordsys R = A.coordsys;
-  T.init(A, A + R.polar(c, radians(angle)), A + R.polar(b, radians(angle) + acos((b^2 + c^2 - a^2)/(2 * b * c))));
+  T.init(A, A + R.polar(c, radians(angle)), A + R.polar(b, radians(angle) + acos1((b^2 + c^2 - a^2)/(2 * b * c))));
   return T;
 }
 
