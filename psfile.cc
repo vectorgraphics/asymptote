@@ -6,9 +6,11 @@
  * Allows identification and removal of redundant commands.
  *****/
 
+#include <algorithm>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
+#include <vector>
 #include <zlib.h>
 
 #include "psfile.h"
@@ -402,55 +404,259 @@ void psfile::gradientshade(bool axial, ColorSpace colorspace,
 
 string filter();
 
-// Output a Gouraud triangle mesh as a compressed binary stream.
+// A Gouraud triangle mesh, with colors given as components of a color space
+struct GouraudMesh {
+  struct Vertex {
+    double x,y;
+    double color[4];
+  };
+
+  // Edge flag 0 begins a new triangle; otherwise the first two vertices are
+  // the last two (flag 1) or the first and last (flag 2) of the preceding one.
+  struct Triangle {
+    size_t v[3];
+    Int flag;
+  };
+
+  typedef std::vector<Triangle> Triangles;
+
+  std::vector<Vertex> vertices;
+  Triangles triangles;
+
+  static bool before(const Vertex& a, const Vertex& b) {
+    return a.x < b.x || (a.x == b.x && a.y < b.y);
+  }
+
+  // Link the vertices into triangles; return false if the flags are invalid.
+  bool link(const array& edges) {
+    size_t size=vertices.size();
+    for(size_t i=0; i < size; ++i) {
+      Triangle t;
+      t.flag=read<Int>(edges,i);
+      if(t.flag == 0) {
+        if(i+2 >= size) return false;
+        t.v[0]=i++;
+        t.v[1]=i++;
+      } else {
+        if(triangles.empty() || t.flag < 0 || t.flag > 2) return false;
+        const Triangle& last=triangles.back();
+        t.v[0]=last.v[t.flag == 1 ? 1 : 0];
+        t.v[1]=last.v[2];
+      }
+      t.v[2]=i;
+      triangles.push_back(t);
+    }
+    return true;
+  }
+
+  // Return the portion of the given triangles, in the same order, where the
+  // coordinate x (or y) is at most c, if sign=1, or at least c, if sign=-1.
+  Triangles clip(const Triangles& T, double Vertex::*x, double c, double sign)
+  {
+    Triangles result;
+    bool whole=false; // Was all of the preceding triangle retained?
+    for(const Triangle& t : T) {
+      double d[3];
+      int inside=0;
+      for(int k=0; k < 3; ++k) {
+        d[k]=sign*(vertices[t.v[k]].*x-c);
+        if(d[k] <= 0.0) ++inside;
+      }
+      if(inside == 3) {
+        result.push_back(t);
+        if(!whole) result.back().flag=0;
+        whole=true;
+        continue;
+      }
+      whole=false;
+      if(inside == 0) continue;
+      size_t P[4];
+      size_t n=0;
+      for(int k=0; k < 3; ++k) {
+        int l=(k+1)%3;
+        if(d[k] <= 0.0) P[n++]=t.v[k];
+        if((d[k] <= 0.0) == (d[l] <= 0.0)) continue;
+        // Cut an edge at the same point for both of the triangles it bounds.
+        Vertex a=vertices[t.v[k]],b=vertices[t.v[l]];
+        if(before(b,a)) std::swap(a,b);
+        double f=(c-a.*x)/(b.*x-a.*x);
+        Vertex z;
+        z.x=a.x+f*(b.x-a.x);
+        z.y=a.y+f*(b.y-a.y);
+        z.*x=c;
+        for(int m=0; m < 4; ++m)
+          z.color[m]=a.color[m]+f*(b.color[m]-a.color[m]);
+        P[n++]=vertices.size();
+        vertices.push_back(z);
+      }
+      for(size_t k=2; k < n; ++k) {
+        Triangle u={{P[0],P[k-1],P[k]},k == 2 ? 0 : 2};
+        result.push_back(u);
+      }
+    }
+    return result;
+  }
+
+  // Cut a mesh along horizontal and vertical lines into pieces that have at
+  // most limit triangles. As each piece retains the order of the triangles,
+  // those that overlap are painted correctly.
+  void split(const Triangles& T, size_t limit, std::vector<Triangles>& pieces)
+  {
+    size_t n=T.size();
+    if(n > limit) {
+      bbox b;
+      for(const Triangle& t : T)
+        for(size_t v : t.v) b.add(pair(vertices[v].x,vertices[v].y));
+      // Allow for the triangles that will be cut.
+      size_t count=(size_t) ceil(1.05*n/limit);
+      size_t middle=(size_t) ((double) n*(count/2)/count);
+      // Let the pieces overlap slightly, in bp, so that roundoff error can't
+      // leave a crack between them. Anything more would be visible, since the
+      // pixels on the boundary of an antialiased clipping path are blended
+      // with the background once for each piece that contains them.
+      const double overlap=0.02;
+      bool wide=b.right-b.left >= b.top-b.bottom;
+      std::vector<double> center(n);
+      // Cut across the longer side of the mesh or, if most of the triangles
+      // extend along that side, across the other one.
+      for(bool first : {true,false}) {
+        double Vertex::*x=wide == first ? &Vertex::x : &Vertex::y;
+        for(size_t i=0; i < n; ++i) {
+          const Triangle& t=T[i];
+          center[i]=(vertices[t.v[0]].*x+vertices[t.v[1]].*x+
+                     vertices[t.v[2]].*x)/3.0;
+        }
+        std::nth_element(center.begin(),center.begin()+middle,center.end());
+        double c=center[middle];
+        Triangles A=clip(T,x,c+0.5*overlap,1.0);
+        Triangles B=clip(T,x,c-0.5*overlap,-1.0);
+        if(std::max(A.size(),B.size()) <= 0.9*n) {
+          split(A,limit,pieces);
+          split(B,limit,pieces);
+          return;
+        }
+      }
+    }
+    pieces.push_back(T);
+  }
+};
+
+// Output a Gouraud triangle mesh as compressed binary streams.
 void psfile::gouraudstream(ColorSpace colorspace, const array& pens,
                            const array& vertices, const array& edges)
 {
+  // Evince prints each triangle as an uncompressed patch of 153 bytes. On at
+  // least one printer, a mesh of 165548 triangles then came out black, whereas
+  // one of 29989 was correct.
+  const size_t maxtriangles=30000;
+
   size_t size=pens.size();
   size_t ncomponents=ColorComponents[colorspace];
-  bbox b;
-  for(size_t i=0; i < size; i++)
-    b += read<pair>(vertices,i);
-  double width=std::max(b.right-b.left,1.0e-3);
-  double height=std::max(b.top-b.bottom,1.0e-3);
-
-  beginImage((7+ncomponents)*size);
-  const double scale=16777215.0;
-  auto writeCoordinate=[&](double x) {
-    uint32_t n=(uint32_t) (scale*std::min(std::max(x,0.0),1.0)+0.5);
-    for(int shift=16; shift >= 0; shift -= 8)
-      writeByte((n >> shift) & 0xff);
-  };
+  GouraudMesh mesh;
+  mesh.vertices.reserve(size);
   for(size_t i=0; i < size; i++) {
-    writeByte(read<Int>(edges,i));
     pair z=read<pair>(vertices,i);
-    writeCoordinate((z.getx()-b.left)/width);
-    writeCoordinate((z.gety()-b.bottom)/height);
     pen *p=read<pen *>(pens,i);
     p->convert();
     if(!p->promote(colorspace))
       reportError(inconsistent);
-    write(p,ncomponents);
+    GouraudMesh::Vertex v={z.getx(),z.gety(),{0.0,0.0,0.0,0.0}};
+    switch(ncomponents) {
+      case 1:
+        v.color[0]=p->gray();
+        break;
+      case 3:
+        v.color[0]=p->red();
+        v.color[1]=p->green();
+        v.color[2]=p->blue();
+        break;
+      case 4:
+        v.color[0]=p->cyan();
+        v.color[1]=p->magenta();
+        v.color[2]=p->yellow();
+        v.color[3]=p->black();
+        break;
+      default:
+        break;
+    }
+    mesh.vertices.push_back(v);
   }
 
-  *out << "/mesh currentfile " << filter()
-       << " filter /ReusableStreamDecode filter" << newl;
-  writeCompressed(buffer,count);
-  delete[] buffer;
-  *out << "def" << newl
-       << "<< /ShadingType 4" << newl
-       << "/ColorSpace /Device" << ColorDeviceSuffix[colorspace] << newl
-       << "/BitsPerCoordinate 24" << newl
-       << "/BitsPerComponent 8" << newl
-       << "/BitsPerFlag 8" << newl
-       << "/Decode [" << b.left << " " << b.left+width << " "
-       << b.bottom << " " << b.bottom+height;
-  for(size_t i=0; i < ncomponents; ++i)
-    *out << " 0 1";
-  *out << "]" << newl
-       << "/DataSource mesh" << newl
-       << ">>" << newl
-       << "shfill" << newl;
+  auto output=[&](const std::vector<size_t>& index,
+                  const std::vector<Int>& flags) {
+    size_t n=index.size();
+    bbox b;
+    for(size_t i : index) b.add(pair(mesh.vertices[i].x,mesh.vertices[i].y));
+    double width=std::max(b.right-b.left,1.0e-3);
+    double height=std::max(b.top-b.bottom,1.0e-3);
+
+    beginImage((7+ncomponents)*n);
+    const double scale=16777215.0;
+    auto writeCoordinate=[&](double x) {
+      uint32_t n=(uint32_t) (scale*std::min(std::max(x,0.0),1.0)+0.5);
+      for(int shift=16; shift >= 0; shift -= 8)
+        writeByte((n >> shift) & 0xff);
+    };
+    for(size_t i=0; i < n; i++) {
+      const GouraudMesh::Vertex& v=mesh.vertices[index[i]];
+      writeByte(flags[i]);
+      writeCoordinate((v.x-b.left)/width);
+      writeCoordinate((v.y-b.bottom)/height);
+      for(size_t k=0; k < ncomponents; ++k)
+        writeByte(byte(v.color[k]));
+    }
+
+    *out << "/mesh currentfile " << filter()
+         << " filter /ReusableStreamDecode filter" << newl;
+    writeCompressed(buffer,count);
+    delete[] buffer;
+    *out << "def" << newl
+         << "<< /ShadingType 4" << newl
+         << "/ColorSpace /Device" << ColorDeviceSuffix[colorspace] << newl
+         << "/BitsPerCoordinate 24" << newl
+         << "/BitsPerComponent 8" << newl
+         << "/BitsPerFlag 8" << newl
+         << "/Decode [" << b.left << " " << b.left+width << " "
+         << b.bottom << " " << b.bottom+height;
+    for(size_t i=0; i < ncomponents; ++i)
+      *out << " 0 1";
+    *out << "]" << newl
+         << "/DataSource mesh" << newl
+         << ">>" << newl
+         << "shfill" << newl;
+  };
+
+  // The pieces overlap, which is visible where a blend mode applies to each of
+  // them, or an opacity: there is no transparency group in the SVG format, for
+  // which the mesh is converted to an image anyway.
+  string blend=size > 0 ? read<pen *>(pens,0)->blend() : "";
+  bool splittable=(blend == "Compatible" || blend == "Normal") &&
+    settings::getSetting<string>("outformat") != "svg";
+
+  std::vector<size_t> index;
+  std::vector<Int> flags;
+  // A mesh has at least as many vertices as triangles.
+  if(splittable && size > maxtriangles && mesh.link(edges) &&
+     mesh.triangles.size() > maxtriangles) {
+    std::vector<GouraudMesh::Triangles> pieces;
+    mesh.split(mesh.triangles,maxtriangles,pieces);
+    for(const GouraudMesh::Triangles& T : pieces) {
+      index.clear();
+      flags.clear();
+      for(const GouraudMesh::Triangle& t : T)
+        for(int k=t.flag == 0 ? 0 : 2; k < 3; ++k) {
+          index.push_back(t.v[k]);
+          flags.push_back(t.flag);
+        }
+      output(index,flags);
+    }
+  } else {
+    for(size_t i=0; i < size; ++i) {
+      index.push_back(i);
+      flags.push_back(read<Int>(edges,i));
+    }
+    output(index,flags);
+  }
 }
 
 // Some PDF viewers disregard the opacity of a shading, but not that of a
